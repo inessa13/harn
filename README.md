@@ -1,38 +1,16 @@
 # harn
 
-Оркестратор SDD-задач для Codex, Telegram и GitLab. Поведение сервиса описано в [ТЗ на MVP](docs/mvp.md). Разработка самого harn ведётся через OpenSpec в этом репозитории.
+Оркестратор разработки по спецификациям (SDD) для Codex и Telegram. В топике команда ставит задачу для одного или нескольких репозиториев и утверждает спецификацию. Codex реализует изменение, а harn проверяет результат и публикует ссылки на pull requests в том же топике. ТЗ на MVP охватывает GitHub.com и Bitbucket Cloud.
 
-## Работа в Codex
+## Метарепозиторий
 
-Откройте каталог `harn` как проект в Codex. Из родительского `self` можно запустить `codex -C ./harn`. В чате CLI наберите `$` и выберите навык. В приложении Codex навыки доступны в разделе Skills. [Навыки Codex](https://developers.openai.com/codex/skills/)
+Метарепозиторий проекта harn — [selfmeta на Bitbucket](https://bitbucket.org/davo/selfmeta).
 
-| Задача | Что написать в чате Codex |
-| --- | --- |
-| Обсудить первый change | `$openspec-explore Разбери сценарии add-task-intake` |
-| Внести замечание в спеку | `$openspec-update-change add-task-intake` и текст замечания |
-| Начать реализацию после ревью | `$openspec-apply-change add-task-intake` |
-| Завершить принятое изменение | `$openspec-archive-change add-task-intake` |
-| Подготовить следующее изменение | `$openspec-propose` и описание задачи |
+Для каждого развёртывания адрес метарепозитория задаётся через `HARN_META_REPO_URL`. Из его файла `projects.toml` оркестратор читает алиасы проектов, URL репозиториев и целевые ветки. Утверждённые спецификации задач он сохраняет в том же метарепозитории.
 
-[Первое изменение](openspec/changes/add-task-intake/proposal.md) охватывает приём заявки из Telegram до регистрации задачи в SQLite. Рядом лежат требования со сценариями, дизайн и список работ.
+## Структура проекта
 
-## OpenSpec CLI
+- [docs/](docs/) — документация проекта.
+- [openspec/](openspec/) — спецификации и изменения по SDD по самому проекту.
 
-Для установки через npm требуется Node.js 22.20.0 или новее. На новой машине установите ту же версию CLI. [Установка OpenSpec](https://github.com/Fission-AI/OpenSpec/blob/main/install.md)
-
-```sh
-npm install --global @fission-ai/openspec@2.4.1
-```
-
-Команды для проверки из корня проекта:
-
-```sh
-openspec status --change add-task-intake
-openspec validate --all --strict
-```
-
-Проектные навыки находятся в `.agents/skills/`, выбор области задан в [конфигурации](openspec/config.yaml). Команда для воспроизведения настройки в корне проекта:
-
-```sh
-openspec init --tools codex --scope project --profile core --language Russian
-```
+При запуске Codex из `self/` общие навыки OpenSpec доступны в `self/.agents/skills/`.

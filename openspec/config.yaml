@@ -5,7 +5,9 @@ context: |
   All artifacts must be written in Russian.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
   Здесь проектируется сам harn. Согласованное техническое задание находится в docs/mvp.md.
-  Спецификации задач, которые будет выполнять развёрнутый сервис, хранятся отдельно, в GitLab.
+  MVP работает с GitHub.com и Bitbucket Cloud (bitbucket.org).
+  Адрес метарепозитория задаётся в настройках развёртывания. Относительно его корня
+  harn читает каталог projects.toml и сохраняет утверждённые редакции в openspec/changes/task-<id>/.
 skillsScope: project
 
 # Per-artifact rules (optional)
