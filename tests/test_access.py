@@ -2,6 +2,7 @@ import subprocess
 from dataclasses import replace
 
 import pytest
+from pydantic import ValidationError
 
 from harn.catalog import CatalogUnavailable, load_catalog
 from harn.config import Settings
@@ -44,3 +45,26 @@ def test_reads_committed_catalog_from_repository(tmp_path):
         "api": {"url": "https://github.com/test/api"},
         "ui": {},
     }
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bitbucket.org/example/meta.git",
+        "ssh://git@example.org:2222/team/meta.git",
+        "git@example.org:team/meta.git",
+    ],
+)
+def test_git_repository_transports(url):
+    settings = Settings(
+        _env_file=None, chat_id=-42, allowed_user_ids=[7], bot_token="test", meta_repo_url=url
+    )
+    assert str(settings.meta_repo_url) == url
+
+
+@pytest.mark.parametrize("url", ["http://example.org/meta", "file:///tmp/meta", "/tmp/meta"])
+def test_rejects_unsupported_repository_transports(url):
+    with pytest.raises(ValidationError, match="meta_repo_url"):
+        Settings(
+            _env_file=None, chat_id=-42, allowed_user_ids=[7], bot_token="test", meta_repo_url=url
+        )

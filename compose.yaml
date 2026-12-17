@@ -1,0 +1,30 @@
+services:
+  harn:
+    build: .
+    restart: unless-stopped
+    environment:
+      HARN_BOT_TOKEN: ${HARN_BOT_TOKEN:?Укажите токен бота}
+      HARN_CHAT_ID: ${HARN_CHAT_ID:?Укажите ID форум-группы}
+      HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Укажите ID участников}
+      HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Укажите адрес метарепозитория}
+      HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
+      GIT_SSH_COMMAND: >-
+        ssh -o BatchMode=yes -o IdentitiesOnly=yes -i /run/secrets/meta_key
+        -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/run/secrets/known_hosts
+    volumes:
+      - harn-data:/var/lib/harn
+      - type: bind
+        source: ${HARN_SSH_KEY_PATH:-/dev/null}
+        target: /run/secrets/meta_key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HARN_SSH_KNOWN_HOSTS_PATH:-/dev/null}
+        target: /run/secrets/known_hosts
+        read_only: true
+        bind:
+          create_host_path: false
+
+volumes:
+  harn-data:
