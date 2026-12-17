@@ -16,11 +16,18 @@
 ## 3. Validate and review numbered revisions
 
 - [x] 3.1 Capture the shared change, require all artifacts and run strict validation on the captured files. Persist the immutable snapshot, SHA-256, summary and revision number. Test missing or malformed artifacts, links outside the change, failed validation and byte-for-byte reconstruction after restart.
-- [x] 3.2 Deliver the summary and full snapshot in the original topic with its revision-bound approval control. Test a large snapshot, partial delivery and reopening SQLite after a send failure. Verify that redelivery reads the saved bytes after an edit to the workspace.
+- [x] 3.2 Deliver the initial summary and ZIP review in the original topic with its revision-bound approval control. Test a large snapshot, partial delivery and reopening SQLite after a send failure. Verify that redelivery reads the saved bytes after an edit to the workspace.
 - [x] 3.3 Accept feedback on the current displayed revision, invalidate its button and resume the saved session. Verify that a second validated revision reports the edits and that replying to the superseded revision cannot schedule another run. Document how to review the files and request changes.
+- [ ] 3.4 Replace ZIP review delivery with the revision card and an in-topic paginated reader. Verify long files, relative paths, switching between files and opening a superseded revision. Verify that all pages and approval use the stored snapshot after edits to the workspace.
+- [ ] 3.5 Require UTF-8 for new snapshots. Show unreadable legacy paths on the card and allow feedback while approval is unavailable. On upgrade, redeliver the current pending review with the same revision and hash, retire the old ZIP approval and preserve recorded approvals. Cover restart after summary delivery and restart during card delivery.
 
 ## 4. Hand off the approved revision
 
 - [x] 4.1 Handle the approval callback by checking actor, group, topic, displayed message, state, revision and snapshot hash. Persist the approval and enter `RECORDING_SPEC` atomically. Test rollback, duplicate clicks, a stale or mismatched binding, unauthorized approval and feedback racing with approval. Document the resulting state and what the displayed approval covers.
-- [ ] 4.2 Exercise the full path in a test topic with GitHub and Bitbucket checkouts. Start from an existing prepared task, answer a question, request an edit to v1, approve v2 and compare the displayed bytes and hash with the saved approval. Restart during a run and during delivery. Verify the task ID, session, both clean bases and single approval, then run the full test suite and strict OpenSpec validation.
-  The Docker integration test exercises this path with the pinned Codex CLI, a local model upstream and simulated Telegram updates. Live acceptance uses the [test forum procedure](../../../docs/telegram.md#verify-approval-in-a-test-forum).
+- [ ] 4.2 Exercise the full path in a test topic with GitHub and Bitbucket checkouts. Start from an existing prepared task, answer a question, request an edit to v1, approve v2 and compare the bytes used by the Telegram reader and the card hash with the saved approval. Restart during a run and during delivery. Verify the task ID, session, both clean bases and single approval, then run the full test suite and strict OpenSpec validation.
+  Update the Docker integration test and the [test forum procedure](../../../docs/telegram.md#verify-approval-in-a-test-forum) to exercise card review and recovery. On a phone, read a long v1, switch files, request an edit and approve v2.
+
+## 5. Select the forum model
+
+- [ ] 5.1 Validate `HARN_DRAFT_MODELS` and persist the General selection. Update the Telegram menu, help and configuration guide. Test display from a task topic, restart, repeated callback updates, removal from the configured list and attempts to change the model from a task topic or unauthorized account.
+- [ ] 5.2 Persist the effective model at reservation and use it for a new or resumed Codex run and for retries. Change the selection during a running operation and verify that it retains its model while the next reservation uses the new selection.

@@ -4,15 +4,16 @@
 
 ### Requirement: Command discovery
 
-harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat` and `/retry` with English descriptions in the configured forum group's command menu. In any topic of that group, including General, `/help` SHALL explain the six commands, where to use them and how to submit a task.
+harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat`, `/retry` and `/model` with English descriptions in the configured forum group's command menu. In any topic of that group, including General, `/help` SHALL explain the listed commands, where to use them and how to submit a task.
 
 #### Scenario: A member needs their first task
 
 - **WHEN** an authorized member opens the group's command menu and selects `/help` in General
-- **THEN** the six menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
+- **THEN** the listed menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
 - **AND** the reply directs the member to a dedicated topic for task registration and inspection
 - **AND** help explains that `/clearchat` removes tracked messages under 48 hours old in a dedicated topic and requires the bot to have deletion rights
 - **AND** help describes `/retry` as resuming failed preparation or specification drafting, or starting a pre-upgrade prepared task in its dedicated topic
+- **AND** help explains where `/model` displays the current choice and where members can change it
 
 ### Requirement: Command access and addressing
 
@@ -84,7 +85,7 @@ For a task in `SPEC_DRAFTING`, `/details` SHALL explain that its workspace is re
 #### Scenario: A member inspects a revision awaiting review
 
 - **WHEN** the member sends `/details` in a task's topic while its current revision is waiting for approval
-- **THEN** harn identifies the revision and explains how to approve or reply with feedback
+- **THEN** harn identifies the revision and explains how to read the saved files, approve an eligible revision or reply with feedback
 
 ### Requirement: Retry failed specification drafting
 
@@ -95,3 +96,33 @@ An allowlisted member SHALL be able to send `/retry` without arguments in the de
 - **WHEN** the failed run followed an answer to a clarification and two members send `/retry`
 - **THEN** one drafting attempt resumes the task with the accepted answer and its saved session
 - **AND** the recorded project bases and revision history are preserved
+
+### Requirement: Show and select the forum model
+
+`/model` SHALL show one effective model for the configured forum. In General it SHALL offer buttons to select a model and in dedicated task topics it SHALL show the choice. harn SHALL accept changes only through General from a personal account on the existing allowlist. It SHALL validate each button against the currently configured models and persist the selection in SQLite. A repeated callback update SHALL have no additional effect.
+
+#### Scenario: A member changes the model in General
+
+- **WHEN** an allowlisted member selects an available model in General
+- **THEN** `/model` shows that model in General and in task topics, including after restart
+- **AND** replaying the same callback update after a later selection cannot restore the earlier choice
+
+#### Scenario: A stale button or unauthorized caller attempts selection
+
+- **WHEN** a callback comes from a task topic, another forum or a sender outside the allowlist, or selects a model no longer available
+- **THEN** the callback cannot change the forum selection
+
+### Requirement: Configure available forum models
+
+`HARN_DRAFT_MODELS` SHALL accept a JSON array of available model IDs containing the default in `HARN_DRAFT_MODEL`. When the array is omitted, the default SHALL be the sole available model.
+
+#### Scenario: No available-model list is configured
+
+- **WHEN** the deployment sets `HARN_DRAFT_MODEL` and omits `HARN_DRAFT_MODELS`
+- **THEN** the configured default is the only available model
+
+#### Scenario: A previously selected model is removed
+
+- **WHEN** the active configuration no longer includes the saved selection
+- **THEN** harn displays and reserves future operations with `HARN_DRAFT_MODEL`
+- **AND** operations with an existing model reservation continue with their saved model

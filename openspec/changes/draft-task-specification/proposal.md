@@ -8,7 +8,9 @@ Preparation leaves the team with clean checkouts and an empty shared change. The
 
 - Start a drafting run for a prepared task, automatically after new preparation or by topic `/retry` for tasks already waiting in `SPEC_DRAFTING` on upgrade. Give Codex read-only access to the registered project checkouts and write access to the shared change and its task session.
 - Post clarification questions together, accept an authorized reply and resume the same Codex thread. A task waiting for a member releases the worker.
-- Validate a completed draft with OpenSpec, publish its summary and complete snapshot, and bind “Approve vN” to that revision. Feedback reopens drafting and immediately invalidates the displayed approval.
+- Validate a completed draft with OpenSpec and publish its summary and review card. Members can use **Read vN** to browse the saved files in Telegram and **Approve vN** to approve that snapshot. Feedback withdraws approval for the revision and resumes drafting.
+- Upgrade pending ZIP reviews to cards with the saved revision number and hash.
+- Add `/model` to show the forum-wide model and let allowlisted members change it in General. Reserve every drafting operation with a fixed model.
 - Persist approval of the displayed bytes and hand off to `RECORDING_SPEC`. Writing the approved commit to the meta-repository and starting implementation belong to the subsequent stage.
 
 ## Capabilities
@@ -21,7 +23,7 @@ Preparation leaves the team with clean checkouts and an empty shared change. The
 
 - `task-workspace` updates the successful preparation notice when automatic drafting becomes available.
 - `task-intake` routes replies to an active question or revision through the drafting workflow.
-- `telegram-task-commands` reports drafting progress and extends stage-specific retry to failed drafting runs.
+- `telegram-task-commands` reports drafting progress, extends retry to failed drafting runs and exposes forum model selection.
 
 ## Impact
 

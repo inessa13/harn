@@ -35,23 +35,46 @@ When the agent returns questions, harn SHALL enter `WAITING_CLARIFICATION`, post
 
 ### Requirement: Display a validated revision
 
-Before offering approval, harn SHALL require a successful run, a valid drafting result, `proposal.md`, `design.md`, nonempty delta specs under `specs/` and `tasks.md` for the shared change. It SHALL require a successful `openspec validate task-<id> --strict`. It SHALL retain the validated file paths and bytes as an immutable numbered revision, enter `WAITING_APPROVAL` and send the revision summary, complete snapshot and bound “Approve vN” button to the topic.
+harn SHALL capture a numbered immutable SQLite snapshot after a successful run, valid drafting result and successful `openspec validate task-<id> --strict`. The shared change SHALL contain `proposal.md`, `design.md`, `tasks.md` and nonempty delta specs under `specs/`. Every newly captured file SHALL be readable as UTF-8.
 
-#### Scenario: A revision is larger than a text message
+#### Scenario: A draft passes validation
 
-- **WHEN** validation passes and the snapshot exceeds the Telegram message limit
-- **THEN** members can retrieve the complete files with their relative paths and see the summary and approval for the same revision
-- **AND** delivery retry uses the saved snapshot even if the workspace changes
+- **WHEN** a completed draft passes validation
+- **THEN** harn saves the relative paths and exact file bytes, summary and SHA-256 as the next revision and enters `WAITING_APPROVAL`
+
+### Requirement: Read a saved review in Telegram
+
+harn SHALL send the revision summary and a card showing its number, SHA-256, **Read vN** and, when eligible, **Approve vN** in the original topic. The reader SHALL use the saved SQLite snapshot bound to the card.
+
+#### Scenario: A member reads a long specification on a phone
+
+- **WHEN** an allowlisted member taps **Read vN** on a review card in the task's topic
+- **THEN** the bot opens a file list with relative paths in that topic
+- **AND** selecting a path displays the file in pages, with **Previous**, **Next** and **Files** as applicable
+- **AND** navigation edits the same reader message and uses the SQLite snapshot identified by the card's revision and hash, even if the workspace has changed
+- **AND** an unauthorized member or a callback in another topic cannot retrieve the snapshot
 
 #### Scenario: A member requests an edit
 
-- **WHEN** an allowlisted member replies to the current revision with feedback before approval
-- **THEN** harn immediately invalidates its approval button and schedules a continuation with the feedback
-- **AND** a subsequent validated draft is displayed as the next revision with a summary of the changes
+- **WHEN** an allowlisted member replies to the current revision's summary or review card with feedback before approval
+- **THEN** harn immediately invalidates approval, withdraws its button and schedules one continuation with the feedback
+- **AND** the earlier revision remains readable and a subsequent validated draft is displayed as the next revision with a summary of the changes
+
+#### Scenario: A pending ZIP review survives an upgrade
+
+- **WHEN** harn upgrades with a task in `WAITING_APPROVAL` and its pending review was published as a ZIP or awaits delivery
+- **THEN** harn publishes a card with the saved revision number and hash without starting another Codex run
+- **AND** the prior ZIP button cannot approve the revision, existing approvals remain recorded, and an interrupted card delivery resumes from SQLite
+
+#### Scenario: A saved revision contains an unreadable file
+
+- **WHEN** a saved legacy snapshot contains a file that cannot be read as UTF-8
+- **THEN** the review card identifies its relative path and allows members to request an edit
+- **AND** readable files remain available and approval is offered only once a readable revision is published
 
 ### Requirement: Accept approval of the displayed snapshot
 
-harn SHALL accept approval only from an authorized personal account in the original group and topic for the current review. It SHALL bind the action to the task, revision number and snapshot hash. A single SQLite transaction SHALL record the revision, hash, member ID and UTC approval time and enter `RECORDING_SPEC` for the later meta-repository write.
+harn SHALL accept approval only from an authorized personal account in the original group and topic from the current review card. It SHALL bind the action to the task, revision number and snapshot hash. A single SQLite transaction SHALL record the revision, hash, member ID and UTC approval time and enter `RECORDING_SPEC` for the later meta-repository write.
 
 #### Scenario: Approval races with feedback or a repeated click
 
@@ -74,3 +97,13 @@ harn SHALL recover the active run by its persisted ID, save its terminal result 
 - **WHEN** the worker claims a completed draft but required files are missing or strict validation fails
 - **THEN** the task enters `FAILED`, the topic and details identify the drafting failure, and approval is unavailable
 - **AND** an accepted retry uses the saved workspace and resumes the thread when one was recorded
+
+### Requirement: Fix the model at drafting reservation
+
+harn SHALL resolve the effective forum model when reserving a drafting run and persist it with the reservation. It SHALL use that model when dispatching or recovering the run, including a Codex continuation or a drafting attempt queued by `/retry`.
+
+#### Scenario: A member changes the model during drafting
+
+- **WHEN** a member changes the forum model while a run is reserved or running
+- **THEN** that run finishes using its saved model, including across a restart
+- **AND** the next reservation resolves the new selection even if its inputs were queued earlier
