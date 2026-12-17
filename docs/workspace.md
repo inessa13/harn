@@ -21,18 +21,24 @@ verification_command = "npm ci && npm test"
 
 An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. Keep credentials out of repository URLs. For GitHub, use an SSH URL or configure a credential helper inside the service for private HTTPS repositories.
 
-For Bitbucket Cloud, harn opens HTTPS repository URLs over SSH for both catalog reads and task preparation. For example, it opens `https://bitbucket.org/davo/personal_site` as `git@bitbucket.org:davo/personal_site.git`. The key at `HARN_SSH_KEY_PATH` needs read access to each repository. The file at `HARN_SSH_KNOWN_HOSTS_PATH` must contain the verified host key for `bitbucket.org`. To check access to the project's target branch from the running service, use its SSH URL.
+For Bitbucket Cloud, harn opens HTTPS repository URLs over SSH for both catalog reads and task preparation. For example, it opens `https://bitbucket.org/davo/personal_site` as `git@ssh.bitbucket.org:davo/personal_site.git`. The key at `HARN_SSH_KEY_PATH` needs read access to each repository. The file at `HARN_SSH_KNOWN_HOSTS_PATH` must contain a verified host key for `ssh.bitbucket.org` (port 22). When upgrading, check the entry for that exact hostname against the published fingerprints. [Bitbucket Cloud SSH host keys](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)
+
+To check access to the project's target branch from the running service, use its SSH URL.
 
 ```sh
 docker compose exec -T harn git ls-remote --exit-code \
-  git@bitbucket.org:davo/personal_site.git refs/heads/develop
+  git@ssh.bitbucket.org:davo/personal_site.git refs/heads/develop
 ```
+
+For example, a failure for alias `ui` can report `git ls-remote (SSH) git@ssh.bitbucket.org:example/ui.git HEAD. Check the project path and read access for the service's SSH identity.` Bitbucket can give the same response for a wrong path and for missing read access. Even when the meta-repository is readable, check the named project's path and permissions. The service log, topic notice and `/details` carry the same reason.
 
 ## Recover a failed preparation
 
 Read the topic notification or send `/details` to see the stage, affected alias and cause. Correct the missing catalog setting, restore access to the saved SHA, or inspect the reported path. Back up operator edits before moving a conflicting checkout aside. The worker checks existing origins, local branches, SHAs and working trees. It rebuilds interrupted clones in its private `.harn-staging/` directory.
 
-Send `/retry` in the original topic from any allowlisted personal account. The task keeps its ID and recorded bases. A remote branch may advance while the task is stopped. The prepared checkout still uses the saved SHA. Once all checkouts and the shared OpenSpec change are ready, `/status` shows `SPEC_DRAFTING`. The latest failure remains visible in `/details`.
+Send `/retry` in the original topic from any allowlisted personal account. At the start of the retry the worker fetches the selected meta-repository branch. It checks every registered alias and repository URL and updates each verification image and command from the same catalog revision, including projects already checked out. If the refresh fails, harn logs a warning and uses the last readable revision for that branch when available. You can retry directly after publishing a correction.
+
+The task keeps its ID. Each project with a recorded base keeps its branch and SHA even if the remote advanced or the catalog now selects a different branch. The old failure disappears from `/details` as soon as the retry is accepted. Once all checkouts and the shared OpenSpec change are ready, `/status` shows `SPEC_DRAFTING`.
 
 ## Verify on EC2 in the test forum
 
@@ -51,7 +57,7 @@ Send `/retry` in the original topic from any allowlisted personal account. The t
      "SELECT alias, branch, sha FROM project_bases WHERE task_id=42 ORDER BY alias;"
    ```
 
-4. Add the missing command to the test catalog and publish the correction on the selected meta-repository branch. As an allowlisted member, send `/retry` in the original topic. Check for the acknowledgment and then `Task #42 · SPEC_DRAFTING`. Repeat the query and compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
+4. Add the missing command and change the first project's verification image. Publish both corrections on the selected meta-repository branch, then send `/retry` in the original topic. Check for the acknowledgment and one `Task #42 · SPEC_DRAFTING` notice. Use `/details` to confirm the workspace is ready and this version does not start drafting automatically. Query `verification_image` and `verification_command` in `project_bases` to confirm both corrections. Compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
 5. Run the following on the host as the workspace owner (root with the default image), with the OpenSpec CLI on its path. Substitute the configured workspace path and task ID. Check that each alias is present, each branch is `ai/task-42`, each HEAD matches its SQLite SHA and each status output is empty. OpenSpec on the host must list exactly one active change named `task-42`.
 
    ```sh

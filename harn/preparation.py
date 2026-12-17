@@ -41,12 +41,13 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
     local_branch = f"ai/task-{job.task_id}"
     bases = await store.project_bases(job.task_id)
     try:
+        retrying = job.attempt > 1
+        catalog = await asyncio.to_thread(load_catalog, settings) if retrying else None
         root = await asyncio.to_thread(task_directory, settings.workspace_root, job.task_id)
-        catalog = None
         for project, url in job.projects.items():
             path = await asyncio.to_thread(checkout_path, root, project)
             base = bases.get(project)
-            if base is None or not await asyncio.to_thread(path.exists):
+            if retrying or base is None or not await asyncio.to_thread(path.exists):
                 if catalog is None:
                     catalog = await asyncio.to_thread(load_catalog, settings)
                 target, image, command = project_settings(catalog, project, url)

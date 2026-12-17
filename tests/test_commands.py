@@ -8,6 +8,7 @@ from aiogram.methods import SendMessage
 
 from harn.catalog import CatalogUnavailable
 from harn.commands import CHAT_HINT, EXAMPLE, REPOS_USAGE
+from harn.storage import ExecutionFailure
 from harn.telegram import deliver_one, handle_update, register_menu
 from tests.fixtures import event
 
@@ -178,6 +179,49 @@ async def test_details_legacy_and_failures(settings, store, bot, catalog):
     await handle_update(event(4, "/status"), settings, store)
     await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs["text"] == "Task #1 · FAILED"
+    # Earlier releases left latest_failure populated after a successful retry.
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = 1")
+    await handle_update(event(5, "/details"), settings, store)
+    await deliver_one(bot, store)
+    text = bot.send_message.await_args.kwargs["text"]
+    assert "Task #1 · SPEC_DRAFTING\nCreated: unknown" in text
+    assert "workspace is ready" in text and "does not start specification drafting automatically" in text
+    assert "Latest execution failure" not in text and "latest reason" not in text
+
+
+async def test_details_follow_state_across_retry_and_restart(settings, store, open_store, bot):
+    async def details(update_id):
+        await handle_update(event(update_id, "/details"), settings, store)
+        assert await deliver_one(bot, store)
+        return bot.send_message.await_args.kwargs["text"]
+
+    await handle_update(event(1), settings, store)
+    await deliver_one(bot, store)
+    job = await store.claim_preparation()
+    await store.finish_preparation(job, ExecutionFailure("PREPARING", "First failure", "api"))
+    assert "Reason: First failure" in await details(2)
+
+    await handle_update(event(3, "/retry"), settings, store)
+    await deliver_one(bot, store)
+    for update_id in (4, 5):
+        if update_id == 5:
+            await store.engine.dispose()
+            store = await open_store()
+        text = await details(update_id)
+        assert "Task #1 · PREPARING" in text
+        assert "Latest execution failure" not in text and "First failure" not in text
+
+    job = await store.claim_preparation()
+    await store.finish_preparation(job, ExecutionFailure("PREPARING", "Second failure"))
+    text = await details(6)
+    assert "Reason: Second failure" in text and "First failure" not in text
+    await handle_update(event(7, "/retry"), settings, store)
+    await deliver_one(bot, store)
+    await store.finish_preparation(await store.claim_preparation(), None)
+    text = await details(8)
+    assert "Task #1 · SPEC_DRAFTING" in text
+    assert "Latest execution failure" not in text and "Second failure" not in text
 
 
 async def test_long_details_queued_in_full_across_restart(settings, store, open_store, bot):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
@@ -9,6 +10,10 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from .intake import IncomingMessage
+
+
+log = logging.getLogger(__name__)
+DRAFTING_NOTICE = "The workspace is ready. This version does not start specification drafting automatically."
 
 
 @dataclass(frozen=True)
@@ -268,19 +273,23 @@ class Store:
             where = "WHERE id = ? AND state = 'PREPARING' AND preparation_attempt = ?"
             key = (job.task_id, job.attempt)
             if failure is None:
-                await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' " + where, key)
-                return
-            details = json.dumps({"stage": failure.stage, "reason": failure.reason, "project": failure.project})
-            changed = await conn.exec_driver_sql(
-                "UPDATE tasks SET state = 'FAILED', latest_failure = ? " + where, (details, *key),
-            )
-            if changed.rowcount:
+                changed = await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' " + where, key)
+                reply = f"Task #{job.task_id} · SPEC_DRAFTING\n{DRAFTING_NOTICE}"
+            else:
+                details = json.dumps({"stage": failure.stage, "reason": failure.reason, "project": failure.project})
+                changed = await conn.exec_driver_sql(
+                    "UPDATE tasks SET state = 'FAILED', latest_failure = ? " + where, (details, *key),
+                )
                 project = f" ({failure.project})" if failure.project is not None else ""
                 reply = f"Task #{job.task_id} failed during PREPARING{project}: {failure.reason}"
-                await conn.exec_driver_sql(
-                    "INSERT INTO preparation_events (task_id, attempt, reply) VALUES (?, ?, ?)",
-                    (*key, reply),
-                )
+            if not changed.rowcount:
+                return
+            await conn.exec_driver_sql(
+                "INSERT INTO preparation_events (task_id, attempt, reply) VALUES (?, ?, ?)",
+                (*key, reply),
+            )
+        if failure is None:
+            log.info("Task #%s: PREPARING → SPEC_DRAFTING", job.task_id)
 
     async def retry_preparation(self, message: IncomingMessage, registration_hint: str) -> None:
         async with self.engine.begin() as conn:

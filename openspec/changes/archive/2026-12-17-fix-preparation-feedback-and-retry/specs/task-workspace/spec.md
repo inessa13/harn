@@ -24,7 +24,7 @@ When preparation cannot resolve a remote ref, harn SHALL identify the alias, `gi
 #### Scenario: The meta-repository is readable but a Bitbucket project is inaccessible
 
 - **WHEN** the meta-repository was fetched over SSH, the catalog lists a Bitbucket project by HTTPS URL and the lookup for that project reports a missing or inaccessible repository
-- **THEN** the diagnostic identifies SSH and the target project's `git@bitbucket.org:<workspace>/<repo>.git` address, alias and requested ref
+- **THEN** the diagnostic identifies SSH and the target project's `git@ssh.bitbucket.org:<workspace>/<repo>.git` address, alias and requested ref
 - **AND** it directs the member to check both the project path and read access for the configured SSH identity when the provider leaves those causes ambiguous
 
 #### Scenario: SSH reports a specific failure

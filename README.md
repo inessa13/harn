@@ -35,7 +35,7 @@ docker compose logs -f harn
 | `HARN_BOT_TOKEN` | Bot token from @BotFather |
 | `HARN_CHAT_ID` | Negative numeric chat ID of the authorized forum group |
 | `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can register tasks and issue commands. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |
-| `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@bitbucket.org:davo/selfmeta.git` or `ssh://git@bitbucket.org/davo/selfmeta.git`. |
+| `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@ssh.bitbucket.org:davo/selfmeta.git` or `ssh://git@ssh.bitbucket.org/davo/selfmeta.git`. |
 | `HARN_META_REPO_BRANCH` | Meta-repository branch, for example `develop` for selfmeta. Leave it empty or unset to follow the remote HEAD. |
 | `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
 | `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |

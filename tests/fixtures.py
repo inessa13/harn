@@ -8,7 +8,7 @@ CATALOG = {
     "ui": {"url": "https://bitbucket.org/example/ui"},
     "local": {},
 }
-GIT_URLS = {"api": CATALOG["api"]["url"], "ui": "git@bitbucket.org:example/ui.git"}
+GIT_URLS = {"api": CATALOG["api"]["url"], "ui": "git@ssh.bitbucket.org:example/ui.git"}
 
 
 def event(

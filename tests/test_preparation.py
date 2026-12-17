@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import sqlite3
 import subprocess
 import threading
@@ -11,6 +12,7 @@ from aiogram.methods import SendMessage
 from sqlalchemy.exc import IntegrityError
 
 from harn import preparation, workspace
+from harn.catalog import load_catalog
 from harn.preparation import prepare_one, project_settings
 from harn.storage import ExecutionFailure
 from harn.telegram import deliver_one, handle_update
@@ -55,6 +57,32 @@ def projects(tmp_path, settings, monkeypatch):
 def state(db_path):
     with sqlite3.connect(db_path) as db:
         return db.execute("SELECT id, state, preparation_attempt FROM tasks ORDER BY id").fetchall()
+
+
+@pytest.fixture
+def publish_catalog(projects, tmp_path, monkeypatch, settings):
+    """Serve the Bitbucket meta-repository from a local Git remote."""
+    remote = tmp_path / "meta"
+    remote.mkdir()
+    settings.meta_repo_url = "https://bitbucket.org/example/meta"
+    settings.meta_repo_branch = "catalog"
+    git(remote, "init", "-q", "-b", "main")
+    commit(remote, "initial")
+    git(remote, "checkout", "-qb", settings.meta_repo_branch)
+    git(remote, "config", "--global", f"url.{remote.as_uri()}.insteadOf", "git@ssh.bitbucket.org:example/meta.git")
+    monkeypatch.setattr(preparation, "load_catalog", load_catalog)
+    monkeypatch.setattr("harn.telegram.load_catalog", load_catalog)
+
+    def publish():
+        lines = []
+        for alias, fields in projects.items():
+            lines.append(f"[projects.{alias}]")
+            lines.extend(f"{key} = {json.dumps(value)}" for key, value in fields.items())
+        (remote / "projects.toml").write_text("\n".join(lines))
+        git(remote, "add", "projects.toml")
+        git(remote, "-c", "user.name=Tests", "-c", "user.email=test@example.org", "commit", "-qm", "catalog")
+
+    return publish
 
 
 def listed_changes(root):
@@ -153,6 +181,67 @@ async def test_preparation_and_restart(settings, store, db_path, tmp_path, monke
 
 
 @pytest.mark.asyncio
+async def test_retry_refreshes_existing_checkouts(settings, store, open_store, projects, tmp_path, publish_catalog):
+    publish_catalog()
+    await handle_update(event(1, "repos: api, ui\nRefresh both projects"), settings, store)
+    with patch.object(preparation, "ensure_scaffold", side_effect=WorkspaceError("Conflicting scaffold")):
+        await prepare_one(settings, store)
+    assert (await store.task(-42, 10)).state == "FAILED"
+    saved = await store.project_bases(1)
+    # A checkout created before the SSH hostname migration still matches the updated catalog.
+    git(settings.workspace_root / "1/repos/ui", "remote", "set-url", "origin", "git@bitbucket.org:example/ui.git")
+    projects["ui"]["url"] = GIT_URLS["ui"]
+    for alias, entry in projects.items():
+        entry.update(target_branch="another-branch", verification_image=f"{alias}:2", verification_command="test")
+        commit(tmp_path / alias, "later")
+    publish_catalog()
+    await handle_update(event(2, "/retry"), settings, store)
+    await store.engine.dispose()
+    store = await open_store()
+
+    checkout = preparation.prepare_checkout
+
+    def advance_catalog(root, alias, base, branch):
+        checkout(root, alias, base, branch)
+        if alias == "api":
+            projects["ui"]["verification_command"] = "newer command"
+            publish_catalog()
+
+    with patch.object(preparation, "prepare_checkout", advance_catalog), patch.object(
+        preparation, "load_catalog", wraps=load_catalog
+    ) as refresh:
+        await prepare_one(settings, store)
+    refresh.assert_called_once_with(settings)
+    assert (await store.task(-42, 10)).state == "SPEC_DRAFTING"
+    bases = await store.project_bases(1)
+    for alias in projects:
+        assert (bases[alias].branch, bases[alias].sha) == (saved[alias].branch, saved[alias].sha)
+        assert git(settings.workspace_root / "1/repos" / alias, "rev-parse", "HEAD") == saved[alias].sha
+        assert (bases[alias].verification_image, bases[alias].verification_command) == (f"{alias}:2", "test")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "reason"), [
+    ("remove", "registered alias"), ("url", "registered repository URL"), ("verification_command", "nonblank"),
+])
+async def test_retry_revalidates_existing_checkout(change, reason, settings, store, projects):
+    await handle_update(event(1), settings, store)
+    with patch.object(preparation, "ensure_scaffold", side_effect=WorkspaceError("Conflicting scaffold")):
+        await prepare_one(settings, store)
+    assert (settings.workspace_root / "1/repos/api/.git").is_dir()
+    if change == "remove":
+        del projects["api"]
+    elif change == "url":
+        projects["api"]["url"] = projects["ui"]["url"]
+    else:
+        projects["api"][change] = " "
+    await handle_update(event(2, "/retry"), settings, store)
+    await prepare_one(settings, store)
+    task = await store.task(-42, 10)
+    assert task.state == "FAILED" and task.failure.project == "api" and reason in task.failure.reason
+
+
+@pytest.mark.asyncio
 async def test_retry_fetches_saved_bitbucket_commit_over_ssh(settings, store, projects, tmp_path):
     await handle_update(event(1, "repos: ui\nPrepare UI"), settings, store)
     with patch.object(preparation, "prepare_checkout", side_effect=WorkspaceError("Clone unavailable.")):
@@ -204,8 +293,72 @@ async def test_missing_target_branch(settings, store, projects):
     projects["api"]["target_branch"] = "absent"
     await handle_update(event(2, "/retry"), settings, store)
     await prepare_one(settings, store)
-    assert "'absent' does not exist" in (await store.task(-42, 10)).failure.reason
+    reason = (await store.task(-42, 10)).failure.reason
+    assert f"git ls-remote (HTTPS) {GIT_URLS['api']} refs/heads/absent" in reason
+    assert "'absent' does not exist" in reason
     assert await store.project_bases(1) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stderr", "cause"), [
+    ("Permission denied (publickey).", "SSH authentication failed. Check the SSH identity used by the service."),
+    ("Host key verification failed.", "SSH host key verification failed. Check the service's trusted host keys."),
+    ("The requested repository either does not exist or you do not have access.",
+     "Check the project path and read access for the service's SSH identity."),
+    ("Connection timed out", "The remote lookup timed out."),
+    ("Unrecognized service response", "Git exited with code 128. The cause of the lookup failure could not be determined."),
+])
+async def test_bitbucket_project_lookup_diagnostic(
+    stderr, cause, settings, store, db_path, projects, publish_catalog, monkeypatch, tmp_path, bot, caplog,
+):
+    publish_catalog()
+    marker = "fixture-only-credential"
+    # Run Git's SSH transport against a local stand-in for Bitbucket.
+    for directory in ("meta", "ui"):
+        git(tmp_path, "config", "--global", "--unset", f"url.{(tmp_path / directory).as_uri()}.insteadOf")
+    ssh = tmp_path / "ssh"
+    ssh.write_text("""#!/bin/sh
+case "$*" in
+    *"git@ssh.bitbucket.org git-upload-pack 'example/meta.git'") exec git-upload-pack "$TEST_META_REPO" ;;
+    *"git@ssh.bitbucket.org git-upload-pack 'example/ui.git'") echo "$TEST_SSH_ERROR" >&2; exit 1 ;;
+    *) exit 2 ;;
+esac
+""")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "ssh")
+    monkeypatch.setenv("GIT_SSH_COMMAND", str(ssh))
+    monkeypatch.setenv("GIT_SSH_VARIANT", "ssh")
+    monkeypatch.setenv("TEST_META_REPO", str(tmp_path / "meta"))
+    monkeypatch.setenv("TEST_SSH_ERROR", f"{stderr}\n{marker}")
+    await handle_update(event(1, "repos: ui\nPrepare UI"), settings, store)
+    assert await deliver_one(bot, store)
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered."
+    assert await prepare_one(settings, store)
+    reason = f"git ls-remote (SSH) git@ssh.bitbucket.org:example/ui.git HEAD. {cause}"
+    task = await store.task(-42, 10)
+    assert task.state == "FAILED" and task.failure == ExecutionFailure("PREPARING", reason, "ui")
+    assert any("ui" in line and reason in line for line in caplog.messages)
+    assert await deliver_one(bot, store)
+    notice = bot.send_message.await_args.kwargs
+    assert notice["chat_id"] == -42 and notice["message_thread_id"] == 10
+    assert f"PREPARING (ui): {reason}" in notice["text"]
+    await handle_update(event(2, "/details"), settings, store)
+    assert await deliver_one(bot, store)
+    assert f"Repository: ui\nReason: {reason}" in bot.send_message.await_args.kwargs["text"]
+    assert marker not in caplog.text and marker not in str(bot.send_message.await_args_list)
+    with sqlite3.connect(db_path) as db:
+        assert marker not in "\n".join(db.iterdump())
+
+
+@pytest.mark.parametrize(("error", "cause"), [
+    (subprocess.CalledProcessError(128, "git", stderr=b"fatal: Authentication failed for fixture-only-credential"),
+     "HTTPS authentication failed. Check the service's Git credentials."),
+    (subprocess.TimeoutExpired("git", 300, stderr=b"fixture-only-credential"), "The remote lookup timed out."),
+])
+def test_https_lookup_diagnostic(error, cause):
+    with patch.object(workspace, "_run_git", side_effect=error), pytest.raises(WorkspaceError) as caught:
+        workspace.resolve_branch(GIT_URLS["api"], "")
+    assert str(caught.value) == f"git ls-remote (HTTPS) {GIT_URLS['api']} HEAD. {cause}"
 
 
 @pytest.mark.asyncio
@@ -312,6 +465,8 @@ async def test_atomic_failure_and_retry(settings, store, db_path, projects):
     failure = ExecutionFailure("PREPARING", "Failed")
     with pytest.raises(IntegrityError):
         await store.finish_preparation(job, failure)
+    with pytest.raises(IntegrityError):
+        await store.finish_preparation(job, None)
     assert state(db_path) == [(1, "PREPARING", 1)] and (await store.task(-42, 10)).failure is None
     with sqlite3.connect(db_path) as db:
         db.execute("DROP TRIGGER reject")
@@ -325,6 +480,58 @@ async def test_atomic_failure_and_retry(settings, store, db_path, projects):
         await handle_update(event(2, "/retry"), settings, store)
     assert not await store.was_processed(2)
     assert state(db_path) == [(1, "FAILED", 1)]
+
+
+@pytest.mark.asyncio
+async def test_retry_after_catalog_correction_and_handoff_restart(
+    settings, store, projects, publish_catalog, tmp_path, bot, caplog, open_store,
+):
+    del projects["ui"]["verification_command"]
+    publish_catalog()
+    await handle_update(event(1, "repos: api, ui\nPrepare both"), settings, store)
+    await deliver_one(bot, store)
+    await prepare_one(settings, store)
+    await deliver_one(bot, store)
+    await handle_update(event(2, "/details"), settings, store)
+    await deliver_one(bot, store)
+    original = bot.send_message.await_args.kwargs["text"]
+    assert "Task #1 · FAILED" in original and "Repository: ui" in original and "verification_command" in original
+    saved = (await store.project_bases(1))["api"]
+
+    projects["ui"]["verification_command"] = "npm test"
+    projects["api"].update(verification_image="python:3.13", target_branch="trunk")
+    publish_catalog()
+    commit(tmp_path / "api", "later")
+    await handle_update(event(3, "/retry"), settings, store)
+    await deliver_one(bot, store)
+    await handle_update(event(4, "/details"), settings, store)
+    await deliver_one(bot, store)
+    pending = bot.send_message.await_args.kwargs["text"]
+    assert "Task #1 · PREPARING" in pending and "verification_command" not in pending
+    job = await store.claim_preparation()
+    caplog.set_level(logging.INFO)
+    assert await prepare_one(settings, store)
+    await store.engine.dispose()
+    store = await open_store()
+    await store.finish_preparation(job, None)
+    assert not await prepare_one(settings, store)
+    assert sum("Task #1: PREPARING → SPEC_DRAFTING" in line for line in caplog.messages) == 1
+    bases = await store.project_bases(1)
+    assert (bases["api"].branch, bases["api"].sha) == (saved.branch, saved.sha)
+    assert git(settings.workspace_root / "1/repos/api", "rev-parse", "HEAD") == saved.sha
+    assert bases["api"].verification_image == "python:3.13"
+    assert bases["ui"].verification_command == "npm test"
+    assert await deliver_one(bot, store)
+    notice = bot.send_message.await_args.kwargs
+    assert notice["chat_id"] == -42 and notice["message_thread_id"] == 10
+    heading, explanation = notice["text"].split("\n")
+    assert heading == "Task #1 · SPEC_DRAFTING" and "workspace is ready" in explanation
+    assert "does not start specification drafting automatically" in explanation
+    assert not await deliver_one(bot, store)
+    await handle_update(event(5, "/details"), settings, store)
+    await deliver_one(bot, store)
+    details = bot.send_message.await_args.kwargs["text"]
+    assert explanation in details and "Latest execution failure" not in details
 
 
 @pytest.mark.asyncio
@@ -437,6 +644,9 @@ async def test_upgrade_prepares_original_new_task_without_update(db_path, open_s
     assert await prepare_one(settings, store)
     task = await store.task(-42, 12)
     assert (task.id, task.state, task.description, task.projects) == (42, "SPEC_DRAFTING", "Legacy task", urls)
+    notice = await store.next_reply(119)
+    assert notice.preparation_event and notice.thread_id == 12 and "workspace is ready" in notice.text
+    await store.set_next_attempt(notice, None)
     assert await store.next_reply(119) is None
     assert (await store.next_reply(120)).text == "Task #42 registered."
     assert listed_changes(settings.workspace_root / "42") == ["task-42"]

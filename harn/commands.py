@@ -3,7 +3,7 @@ import json
 from aiogram.types import BotCommand
 
 from .catalog import project_url
-from .storage import Task
+from .storage import DRAFTING_NOTICE, Task
 
 
 COMMANDS = [
@@ -81,7 +81,9 @@ def task_details(task: Task) -> str:
         f"Repositories: {', '.join(task.projects)}",
         f"Description:\n{task.description}",
     ]
-    if task.failure:
+    if task.state == "SPEC_DRAFTING":
+        fields.append(DRAFTING_NOTICE)
+    if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:
             fields.append(f"Repository: {task.failure.project}")

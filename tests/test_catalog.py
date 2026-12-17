@@ -39,8 +39,11 @@ def remote(tmp_path, settings, monkeypatch):
     ("https://bitbucket.org/example/ui/", GIT_URLS["ui"]),
     ("https://bitbucket.org/example/ui.git", GIT_URLS["ui"]),
     ("https://bitbucket.org/example/ui.git/", GIT_URLS["ui"]),
-    ("git@bitbucket.org:example/ui.git", "git@bitbucket.org:example/ui.git"),
-    ("ssh://git@bitbucket.org/example/ui.git", "ssh://git@bitbucket.org/example/ui.git"),
+    ("git@bitbucket.org:example/ui.git", GIT_URLS["ui"]),
+    (GIT_URLS["ui"], GIT_URLS["ui"]),
+    ("ssh://git@bitbucket.org/example/ui.git", "ssh://git@ssh.bitbucket.org/example/ui.git"),
+    ("ssh://git@ssh.bitbucket.org/example/ui.git", "ssh://git@ssh.bitbucket.org/example/ui.git"),
+    ("git@bitbucket.org.example:example/ui.git", "git@bitbucket.org.example:example/ui.git"),
     ("https://github.com/example/api", "https://github.com/example/api"),
     ("https://bitbucket.org.example/ui", "https://bitbucket.org.example/ui"),
 ])
@@ -61,7 +64,7 @@ def test_bitbucket_catalog_refreshes_existing_https_cache_over_ssh(remote, setti
     assert load_catalog(settings) == {"cached": {}}
 
     publish(remote, "[projects.updated]")
-    git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", "git@bitbucket.org:example/meta.git")
+    git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", "git@ssh.bitbucket.org:example/meta.git")
     assert load_catalog(settings) == {"updated": {}}
     remote.rename(remote.with_suffix(".offline"))
     assert load_catalog(settings) == {"updated": {}}
