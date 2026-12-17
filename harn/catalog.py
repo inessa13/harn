@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 from .config import Settings
+from .git_urls import git_remote_url
 
 
 log = logging.getLogger(__name__)
@@ -57,7 +58,7 @@ def load_catalog(settings: Settings) -> dict[str, dict]:
                     _git(repo, "init", "--bare")
                 if branch:
                     _git(repo, "check-ref-format", ref)
-                _git(repo, "fetch", "--depth=1", "--no-tags", "--", url, ref)
+                _git(repo, "fetch", "--depth=1", "--no-tags", "--", git_remote_url(url), ref)
                 sha = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode("ascii").strip()
                 projects = _read_projects(repo, sha)
                 _git(repo, "update-ref", LAST_GOOD, sha)

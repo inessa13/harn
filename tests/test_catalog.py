@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 import sys
@@ -7,8 +8,9 @@ import pytest
 
 from harn import preparation
 from harn.catalog import CatalogUnavailable, load_catalog
+from harn.git_urls import git_remote_url
 from harn.telegram import deliver_one, handle_update
-from tests.fixtures import CATALOG, event
+from tests.fixtures import CATALOG, GIT_URLS, event
 
 
 def git(repo, *args):
@@ -27,8 +29,42 @@ def remote(tmp_path, settings, monkeypatch):
     repo.mkdir()
     git(repo, "init", "-qb", "main")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     git(repo, "config", "--global", f"url.{repo.as_uri()}.insteadOf", str(settings.meta_repo_url))
     return repo
+
+
+@pytest.mark.parametrize(("url", "expected"), [
+    ("https://bitbucket.org/example/ui", GIT_URLS["ui"]),
+    ("https://bitbucket.org/example/ui/", GIT_URLS["ui"]),
+    ("https://bitbucket.org/example/ui.git", GIT_URLS["ui"]),
+    ("https://bitbucket.org/example/ui.git/", GIT_URLS["ui"]),
+    ("git@bitbucket.org:example/ui.git", "git@bitbucket.org:example/ui.git"),
+    ("ssh://git@bitbucket.org/example/ui.git", "ssh://git@bitbucket.org/example/ui.git"),
+    ("https://github.com/example/api", "https://github.com/example/api"),
+    ("https://bitbucket.org.example/ui", "https://bitbucket.org.example/ui"),
+])
+def test_git_remote_url(url, expected):
+    assert git_remote_url(url) == expected
+
+
+def test_bitbucket_catalog_refreshes_existing_https_cache_over_ssh(remote, settings):
+    settings.meta_repo_url = "https://bitbucket.org/example/meta"
+    settings.meta_repo_branch = "main"
+    publish(remote, "[projects.cached]")
+    # Seed the cache created by a deployment that fetched over HTTPS.
+    key = hashlib.sha256(f"{settings.meta_repo_url}\0refs/heads/main".encode()).hexdigest()
+    cache = settings.database_path.parent / "catalog" / key / "meta.git"
+    cache.mkdir(parents=True)
+    git(cache, "init", "--bare")
+    git(cache, "fetch", remote.as_uri(), "refs/heads/main:refs/harn/last-good")
+    assert load_catalog(settings) == {"cached": {}}
+
+    publish(remote, "[projects.updated]")
+    git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", "git@bitbucket.org:example/meta.git")
+    assert load_catalog(settings) == {"updated": {}}
+    remote.rename(remote.with_suffix(".offline"))
+    assert load_catalog(settings) == {"updated": {}}
 
 
 def test_selected_branch_and_remote_head_have_separate_snapshots(remote, settings, caplog):
@@ -140,7 +176,7 @@ async def test_intake_and_preparation_refresh_independently(remote, settings, st
     entries = []
     for alias in ("api", "ui"):
         url = CATALOG[alias]["url"]
-        git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", url)
+        git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", GIT_URLS[alias])
         entries.append(f'[projects.{alias}]\nurl = "{url}"\n')
     publish(remote, "".join(entries))
     await handle_update(event(2, "repos: api, ui\nCheck both projects"), settings, store, bot)

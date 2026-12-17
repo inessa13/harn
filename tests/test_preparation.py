@@ -15,7 +15,7 @@ from harn.preparation import prepare_one, project_settings
 from harn.storage import ExecutionFailure
 from harn.telegram import deliver_one, handle_update
 from harn.workspace import WorkspaceError, repository_identity
-from tests.fixtures import CATALOG, event
+from tests.fixtures import CATALOG, GIT_URLS, event
 
 
 def git(repo, *args):
@@ -35,13 +35,14 @@ def projects(tmp_path, settings, monkeypatch):
     entries = {}
     git_config = tmp_path / "gitconfig"
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(git_config))
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
     for alias in ("api", "ui"):
         url = CATALOG[alias]["url"]
         remote = tmp_path / alias
         remote.mkdir()
         git(remote, "init", "-q", "-b", "trunk")
         commit(remote, "initial")
-        git(remote, "config", "--global", f"url.{remote.as_uri()}.insteadOf", url)
+        git(remote, "config", "--global", f"url.{remote.as_uri()}.insteadOf", GIT_URLS[alias])
         entries[alias] = dict(url=url, verification_image="python:3.12", verification_command="exit 17")
     git(tmp_path / "api", "checkout", "-qb", "develop")
     commit(tmp_path / "api", "development")
@@ -142,12 +143,38 @@ async def test_preparation_and_restart(settings, store, db_path, tmp_path, monke
         assert git(repo, "rev-parse", "HEAD") == base.sha
         assert git(repo, "symbolic-ref", "--short", "HEAD") == "ai/task-1"
         assert git(repo, "status", "--porcelain") == ""
-        assert git(repo, "config", "remote.origin.url") == projects[alias]["url"]
+        assert base.url == projects[alias]["url"]
+        assert git(repo, "config", "remote.origin.url") == GIT_URLS[alias]
         assert git(tmp_path / alias, "branch", "--list", "ai/*") == ""
     assert not list((root / ".harn-staging/repos").iterdir())
     assert await prepare_one(settings, store)
     assert not await prepare_one(settings, store)
     assert state(db_path) == [(1, "SPEC_DRAFTING", 1), (2, "SPEC_DRAFTING", 1)]
+
+
+@pytest.mark.asyncio
+async def test_retry_fetches_saved_bitbucket_commit_over_ssh(settings, store, projects, tmp_path):
+    await handle_update(event(1, "repos: ui\nPrepare UI"), settings, store)
+    with patch.object(preparation, "prepare_checkout", side_effect=WorkspaceError("Clone unavailable.")):
+        await prepare_one(settings, store)
+    task = await store.task(-42, 10)
+    saved = (await store.project_bases(task.id))["ui"]
+    assert task.state == "FAILED" and task.projects["ui"] == saved.url == CATALOG["ui"]["url"]
+
+    # The next clone cannot include the pinned SHA through an advertised branch.
+    remote = tmp_path / "ui"
+    git(remote, "checkout", "--orphan", "replacement")
+    commit(remote, "replacement")
+    git(remote, "branch", "-D", saved.branch)
+    git(remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+    await handle_update(event(2, "/retry"), settings, store)
+    await prepare_one(settings, store)
+    assert (await store.task(-42, 10)).state == "SPEC_DRAFTING"
+    assert (await store.project_bases(task.id))["ui"] == saved
+    repo = settings.workspace_root / str(task.id) / "repos/ui"
+    assert git(repo, "rev-parse", "HEAD") == saved.sha
+    assert git(repo, "config", "remote.origin.url") == GIT_URLS["ui"]
 
 
 @pytest.mark.asyncio

@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .git_urls import git_remote_url
 from .storage import ProjectBase
 
 
@@ -53,7 +54,7 @@ def resolve_branch(url: str, target: str) -> tuple[str, str]:
         ref = f"refs/heads/{target}"
         git("check-ref-format", ref, failure=f"Invalid target branch '{target}'.")
         requested = ref
-    output = git("ls-remote", "--symref", "--", url, requested,
+    output = git("ls-remote", "--symref", "--", git_remote_url(url), requested,
                  failure="Could not read the remote references. Check repository access.")
     refs = []
     for line in output.splitlines():
@@ -149,11 +150,12 @@ def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> 
             shutil.rmtree(clone)
     if not clone.exists():
         reason = f"Could not clone the repository for saved commit {base.sha}. Check repository read access."
-        git("clone", "--no-checkout", "--origin", "origin", "--", base.url, str(clone), failure=reason)
+        url = git_remote_url(base.url)
+        git("clone", "--no-checkout", "--origin", "origin", "--", url, str(clone), failure=reason)
         try:
             git("cat-file", "-e", f"{base.sha}^{{commit}}", cwd=clone, failure="Object absent.")
         except WorkspaceError:
-            git("fetch", "--no-tags", "origin", base.sha, cwd=clone,
+            git("fetch", "--no-tags", "--", url, base.sha, cwd=clone,
                 failure=f"Could not fetch saved commit {base.sha}. Restore it on the remote and retry.")
         git("checkout", "-B", branch, base.sha, cwd=clone, failure=checkout_error)
     verify_checkout(clone, base, branch)

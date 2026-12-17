@@ -14,19 +14,18 @@ verification_image = "python:3.12"
 verification_command = "python -m unittest discover"
 
 [projects.ui]
-url = "git@bitbucket.org:example/ui.git"
+url = "https://bitbucket.org/example/ui"
 verification_image = "node:22"
 verification_command = "npm ci && npm test"
 ```
 
-An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. HTTPS, SSH and Git's `git@host:owner/repo.git` syntax are accepted for GitHub.com and Bitbucket Cloud. Keep credentials out of URLs. Use the mounted SSH key and verified host keys for SSH remotes, or configure a credential helper inside the service for private HTTPS remotes. If an existing catalog uses HTTPS page URLs for private repositories, Git can read them over SSH using standard `insteadOf` configuration. For example, add these settings under `services.harn.environment` in a local Compose override when the mounted key has access to both hosts.
+An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. Keep credentials out of repository URLs. For GitHub, use an SSH URL or configure a credential helper inside the service for private HTTPS repositories.
 
-```yaml
-GIT_CONFIG_COUNT: "2"
-GIT_CONFIG_KEY_0: "url.git@github.com:.insteadOf"
-GIT_CONFIG_VALUE_0: "https://github.com/"
-GIT_CONFIG_KEY_1: "url.git@bitbucket.org:.insteadOf"
-GIT_CONFIG_VALUE_1: "https://bitbucket.org/"
+For Bitbucket Cloud, harn opens HTTPS repository URLs over SSH for both catalog reads and task preparation. For example, it opens `https://bitbucket.org/davo/personal_site` as `git@bitbucket.org:davo/personal_site.git`. The key at `HARN_SSH_KEY_PATH` needs read access to each repository. The file at `HARN_SSH_KNOWN_HOSTS_PATH` must contain the verified host key for `bitbucket.org`. To check access to the project's target branch from the running service, use its SSH URL.
+
+```sh
+docker compose exec -T harn git ls-remote --exit-code \
+  git@bitbucket.org:davo/personal_site.git refs/heads/develop
 ```
 
 ## Recover a failed preparation
