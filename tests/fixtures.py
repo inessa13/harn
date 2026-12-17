@@ -11,6 +11,22 @@ CATALOG = {
 GIT_URLS = {"api": CATALOG["api"]["url"], "ui": "git@ssh.bitbucket.org:example/ui.git"}
 
 
+def write_change(task_root, task_id):
+    change = task_root / "openspec" / "changes" / f"task-{task_id}"
+    capability = change / "specs/shared/spec-workflow"
+    capability.mkdir(parents=True, exist_ok=True)
+    (task_root / "openspec/config.yaml").write_text("schema: spec-driven\n")
+    (change / "proposal.md").write_text("## Why\n\nSupport release review.\n\n## What Changes\n\n- Publish revisions.\n")
+    (change / "design.md").write_text("## Decisions\n\nStore numbered revisions.\n")
+    (change / "tasks.md").write_text("## 1. Review\n\n- [ ] 1.1 Publish the review.\n")
+    (capability / "spec.md").write_text(
+        "## ADDED Requirements\n\n### Requirement: Publish a revision\n"
+        "The system SHALL publish a review.\n\n#### Scenario: Ready\n"
+        "- **WHEN** a draft is ready\n- **THEN** the team receives a revision\n"
+    )
+    return change
+
+
 def event(
     number, text="repos: api\nSample request", *, chat_id=-42, user_id=7, thread_id=10, is_topic=True,
     is_forum=True, is_bot=False, sender_chat=None, message_id=None, date=None, **fields,

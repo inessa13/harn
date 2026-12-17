@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 
 from .config import Settings
 from .draft_runs import DraftQueue, Run
+from .revisions import RevisionError, capture
 from .storage import Store
 from .workspace import WorkspaceError, checkout_path
 
@@ -44,6 +45,7 @@ def codex_command(run: Run, model: str) -> list[str]:
         f"Draft the shared OpenSpec change in openspec/changes/task-{run.task_id}/. "
         f"Read the selected projects under repos/: {json.dumps(run.projects)}. "
         "Use English and produce proposal.md, design.md, specs and tasks.md. "
+        "When revising a draft, summarize the edits made in response to the member's feedback. "
         'Return only JSON: {"questions":["..."]} if clarification is needed, '
         'or {"summary":"..."} when the draft is ready for review.\n\n' + run.input
     )
@@ -198,7 +200,11 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None
             raise thread_error
         if not thread_id:
             raise DraftError("Codex did not report a thread ID.")
-        await queue.finish(run, result=draft_result(output))
+        result = draft_result(output)
+        snapshot = None
+        if "summary" in result:
+            snapshot = await asyncio.to_thread(capture, runtime.settings.workspace_root, run.task_id)
+        await queue.finish(run, result=result, snapshot=snapshot)
     elif expired:
         if status != "created":
             await asyncio.to_thread(container.stop, timeout=5)
@@ -208,7 +214,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None
 async def process_run(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None:
     try:
         await reconcile(queue, runtime, run)
-    except DraftError as exc:
+    except (DraftError, RevisionError) as exc:
         await queue.finish(run, error=str(exc))
         log.warning("Task #%s drafting failed: %s", run.task_id, exc)
 
@@ -227,6 +233,21 @@ async def run_drafting(settings: Settings, store: Store) -> None:
         await schedule(settings, DraftQueue(store.engine))
 
 
+async def adopt_review(settings: Settings, queue: DraftQueue) -> None:
+    saved = await queue.pending_review()
+    if saved is None:
+        return
+    result = json.loads(saved.result)
+    try:
+        snapshot = await asyncio.to_thread(capture, settings.workspace_root, saved.task_id)
+    except RevisionError as exc:
+        await queue.save_result(saved.run_id, saved.task_id, result, str(exc), None, legacy=True)
+        log.warning("Task #%s saved draft failed validation: %s", saved.task_id, exc)
+    else:
+        await queue.save_result(saved.run_id, saved.task_id, result, None, snapshot, legacy=True)
+        log.info("Task #%s saved draft queued for review", saved.task_id)
+
+
 async def schedule(settings: Settings, queue: DraftQueue) -> None:
     client = None
     delay = 1
@@ -234,6 +255,7 @@ async def schedule(settings: Settings, queue: DraftQueue) -> None:
         while True:
             run = None
             try:
+                await adopt_review(settings, queue)
                 run = await queue.next_run(int(time()), RUN_SECONDS)
                 if run:
                     if client is None:

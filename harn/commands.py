@@ -94,6 +94,12 @@ def task_details(task: Task) -> str:
             "completed": "The drafting result is saved.",
         }
         fields.append(messages[task.drafting])
+    if task.state == "WAITING_APPROVAL":
+        if task.snapshot_sent:
+            fields.append(f"Review the archive for v{task.revision}. Choose Approve v{task.revision} "
+                          "or reply to this revision with requested edits.")
+        else:
+            fields.append(f"Revision v{task.revision} is waiting for delivery to this topic.")
     if task.state == "WAITING_CLARIFICATION":
         fields.append("Reply to the current question message to continue drafting." if task.prompt_sent
                       else "The clarification questions are waiting for delivery to this topic.")

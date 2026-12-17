@@ -26,6 +26,10 @@ Verify the API response
 
 For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
 
+## Review a specification
+
+In `WAITING_APPROVAL`, the bot posts a numbered summary and a ZIP in the original topic. Open the ZIP to read every file using its relative path. The document caption includes the SHA-256 of the downloadable bytes. For changes, use Telegram’s Reply action on the current summary or ZIP after the ZIP arrives. The first accepted feedback withdraws that revision’s approval control and continues its Codex session. The revised files arrive with the next version number. A restart resumes pending delivery from SQLite.
+
 ## Verify intake in a test forum group
 
 1. In @BotFather, select `/setprivacy`, choose the test bot and select `Disable`. If the bot is already in the group, remove it and add it again to apply the setting. Give it permission to send messages in the topic. [Telegram privacy mode](https://core.telegram.org/bots/features#privacy-mode)

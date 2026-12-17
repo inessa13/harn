@@ -15,9 +15,9 @@
 
 ## 3. Validate and review numbered revisions
 
-- [ ] 3.1 Capture the shared change, require all artifacts and run strict validation on the captured files. Persist the immutable snapshot, SHA-256, summary and revision number. Test missing or malformed artifacts, links outside the change, failed validation and byte-for-byte reconstruction after restart.
-- [ ] 3.2 Deliver the summary and full snapshot in the original topic with its revision-bound approval control. Test a large snapshot, partial delivery and reopening SQLite after a send failure. Verify that redelivery reads the saved bytes after an edit to the workspace.
-- [ ] 3.3 Accept feedback on the current displayed revision, invalidate its button and resume the saved session. Verify that a second validated revision reports the edits and that replying to the superseded revision cannot schedule another run. Document how to review the files and request changes.
+- [x] 3.1 Capture the shared change, require all artifacts and run strict validation on the captured files. Persist the immutable snapshot, SHA-256, summary and revision number. Test missing or malformed artifacts, links outside the change, failed validation and byte-for-byte reconstruction after restart.
+- [x] 3.2 Deliver the summary and full snapshot in the original topic with its revision-bound approval control. Test a large snapshot, partial delivery and reopening SQLite after a send failure. Verify that redelivery reads the saved bytes after an edit to the workspace.
+- [x] 3.3 Accept feedback on the current displayed revision, invalidate its button and resume the saved session. Verify that a second validated revision reports the edits and that replying to the superseded revision cannot schedule another run. Document how to review the files and request changes.
 
 ## 4. Hand off the approved revision
 

@@ -13,19 +13,20 @@ from uuid import uuid4
 import docker
 import pytest
 
-from harn.draft_runs import DraftQueue, enqueue_continuation
+from harn.draft_runs import DraftQueue
 from harn.drafting import RuntimeRunner, process_run, worker_mounts
-from harn.telegram import handle_update
+from harn.telegram import deliver_one, handle_update
 from harn.workspace import ensure_scaffold, task_directory
-from tests.fixtures import event
+from tests.fixtures import event, write_change
 
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires built worker and proxy images")
 @pytest.mark.asyncio
-async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp_path, catalog):
+async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp_path, catalog, bot):
     settings.workspace_root = tmp_path / "workspaces"
     root = task_directory(settings.workspace_root, 1)
     ensure_scaffold(root, 1)
+    write_change(root, 1)
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
         subprocess.run(["git", "init", "--quiet", checkout], check=True)
@@ -122,7 +123,9 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             if run.resume_thread:
                 assert run.resume_thread == thread
             else:
-                async with store.engine.begin() as conn:
-                    assert await enqueue_continuation(conn, 1, "Use the release branch")
+                while await deliver_one(bot, store):
+                    pass
+                await handle_update(event(2, "Use the release branch", reply_to_message=event(800).message),
+                                    settings, store)
                 run = await queue.next_run(int(time()), 120)
                 assert run.resume_thread == thread

@@ -43,6 +43,8 @@ class Task:
     failure: ExecutionFailure | None
     drafting: str | None = None
     prompt_sent: bool = False
+    revision: int | None = None
+    snapshot_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -222,7 +224,11 @@ class Store:
                           AS drafting,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
-                                                 ORDER BY rowid DESC LIMIT 1)) AS prompt_sent
+                                                 ORDER BY rowid DESC LIMIT 1)) AS prompt_sent,
+                          (SELECT MAX(revision) FROM draft_revisions WHERE task_id = tasks.id) AS revision,
+                          EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'snapshot' AND e.message_id IS NOT NULL
+                                 AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
+                                                 ORDER BY rowid DESC LIMIT 1)) AS snapshot_sent
                    FROM tasks WHERE chat_id = ? AND thread_id = ?""",
                 (chat_id, thread_id),
             )
@@ -231,7 +237,7 @@ class Store:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
             return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
-                        failure, row.drafting, bool(row.prompt_sent))
+                        failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.snapshot_sent))
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -355,15 +361,19 @@ class Store:
     async def answer_prompt(self, message: IncomingMessage, reply_to: int) -> bool:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            task_id = (await conn.exec_driver_sql("""
-                SELECT t.id FROM tasks t JOIN draft_runs r ON r.task_id = t.id
+            prompt = (await conn.exec_driver_sql("""
+                SELECT t.id, r.run_id, t.state FROM tasks t JOIN draft_runs r ON r.task_id = t.id
                 JOIN draft_events e ON e.run_id = r.run_id
-                WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_CLARIFICATION'
-                  AND e.kind = 'question' AND e.message_id = ?
+                WHERE t.chat_id = ? AND t.thread_id = ? AND e.message_id = ?
+                  AND ((t.state = 'WAITING_CLARIFICATION' AND e.kind = 'question')
+                    OR (t.state = 'WAITING_APPROVAL' AND e.kind IN ('summary','snapshot')
+                        AND EXISTS (SELECT 1 FROM draft_events s WHERE s.run_id = r.run_id
+                                    AND s.kind = 'snapshot' AND s.message_id IS NOT NULL)))
                   AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
-            """, (message.chat_id, message.thread_id, reply_to))).scalar_one_or_none()
-            if task_id is None or not message.text.strip():
+            """, (message.chat_id, message.thread_id, reply_to))).first()
+            if prompt is None or not message.text.strip():
                 return False
+            task_id = prompt.id
             inserted = await conn.exec_driver_sql("""
                 INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
                 VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
@@ -373,7 +383,25 @@ class Store:
                 if not await draft_runs.enqueue_continuation(conn, task_id, message.text):
                     raise RuntimeError("Current drafting prompt has no resumable session.")
                 await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = ?", (task_id,))
+                if prompt.state == "WAITING_APPROVAL":
+                    await self.retire_button(conn, prompt.run_id)
             return True
+
+    @staticmethod
+    async def retire_button(conn: AsyncConnection, run_id: str) -> None:
+        await conn.exec_driver_sql(
+            "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'retire', '')", (run_id,)
+        )
+
+    async def revision_delivery(self, event_id: int):
+        async with self.engine.connect() as conn:
+            return (await conn.exec_driver_sql("""
+                SELECT v.task_id, v.revision, v.approval_key, s.message_id,
+                       CASE WHEN e.kind = 'snapshot' THEN v.archive END AS archive
+                FROM draft_events e JOIN draft_revisions v ON v.run_id = e.run_id
+                JOIN draft_events s ON s.run_id = v.run_id AND s.kind = 'snapshot'
+                WHERE e.id = ?
+            """, (event_id,))).one()
 
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
@@ -408,7 +436,9 @@ class Store:
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
-                    WHERE e.next_attempt_at <= ?
+                    WHERE e.next_attempt_at <= ? AND (e.kind != 'snapshot' OR EXISTS (
+                        SELECT 1 FROM draft_events summary WHERE summary.run_id = r.run_id
+                        AND summary.kind = 'summary' AND summary.message_id IS NOT NULL))
                 ) ORDER BY next_attempt_at, event, id LIMIT 1
             """,
                 (now, now, now),
@@ -426,7 +456,7 @@ class Store:
             sql = "UPDATE draft_events SET next_attempt_at = ? WHERE id = ?"
         await conn.exec_driver_sql(sql, (timestamp, reply.id))
 
-    async def set_next_attempt(self, reply: PendingReply, timestamp: int) -> None:
+    async def set_next_attempt(self, reply: PendingReply, timestamp: int | None) -> None:
         async with self.engine.begin() as conn:
             await self._schedule_reply(conn, reply, timestamp)
 
@@ -505,6 +535,17 @@ class Store:
     async def advance_cleanup(self, job: Cleanup, ids: list[int], *, rejected: bool = False) -> None:
         async with self.engine.begin() as conn:
             if not rejected:
+                # A successful cleanup may remove the only message a member can
+                # answer. Reissue the active prompt after the cleanup cutoff.
+                await conn.exec_driver_sql("""
+                    UPDATE draft_events SET message_id = NULL, next_attempt_at = 0
+                    WHERE message_id = ? AND run_id = (
+                        SELECT r.run_id FROM tasks t JOIN draft_runs r ON r.task_id = t.id
+                        WHERE t.chat_id = ? AND t.thread_id = ?
+                          AND ((t.state = 'WAITING_CLARIFICATION' AND draft_events.kind = 'question')
+                            OR (t.state = 'WAITING_APPROVAL' AND draft_events.kind IN ('summary','snapshot')))
+                        ORDER BY r.rowid DESC LIMIT 1)
+                """, [(message_id, job.chat_id, job.thread_id) for message_id in ids])
                 await conn.exec_driver_sql(
                     "DELETE FROM topic_messages WHERE chat_id = ? AND thread_id = ? AND message_id = ?",
                     [(job.chat_id, job.thread_id, message_id) for message_id in ids],

@@ -6,11 +6,12 @@ from time import time
 from aiogram import Bot
 from aiogram.exceptions import (
     TelegramAPIError,
+    TelegramBadRequest,
     TelegramNetworkError,
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import BotCommandScopeChat, BufferedInputFile, Update
+from aiogram.types import BotCommandScopeChat, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from sqlalchemy.exc import OperationalError
 
 from .catalog import CatalogUnavailable, load_catalog
@@ -180,7 +181,24 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
         destination = {"chat_id": reply.chat_id}
         if reply.thread_id != 1:
             destination["message_thread_id"] = reply.thread_id
-        if len(reply.text) > TEXT_LIMIT:
+        if reply.source == "retire":
+            revision = await store.revision_delivery(reply.id)
+            try:
+                await bot.edit_message_reply_markup(chat_id=reply.chat_id, message_id=revision.message_id,
+                                                    reply_markup=None)
+            except TelegramBadRequest as exc:
+                if not any(reason in exc.message.lower() for reason in ("message is not modified", "message to edit not found")):
+                    raise
+            await store.set_next_attempt(reply, None)
+            return True
+        if reply.source == "snapshot":
+            revision = await store.revision_delivery(reply.id)
+            button = InlineKeyboardButton(text=f"Approve v{revision.revision}",
+                                          callback_data=f"approve:{revision.approval_key}")
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
+            document = BufferedInputFile(revision.archive, filename=f"task-{revision.task_id}-v{revision.revision}.zip")
+            sent = await bot.send_document(**destination, document=document, caption=reply.text, reply_markup=keyboard)
+        elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
             document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
             sent = await bot.send_document(**destination, document=document)
         else:

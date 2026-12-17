@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from .revisions import Snapshot, binding
+
 
 async def migrate(conn: AsyncConnection) -> None:
     await conn.exec_driver_sql("""
@@ -51,6 +53,14 @@ async def migrate(conn: AsyncConnection) -> None:
             id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES draft_runs(run_id),
             kind TEXT NOT NULL, reply TEXT NOT NULL, message_id INTEGER,
             next_attempt_at INTEGER DEFAULT 0, UNIQUE(run_id, kind)
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS draft_revisions (
+            task_id INTEGER NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
+            run_id TEXT NOT NULL UNIQUE REFERENCES draft_runs(run_id), summary TEXT NOT NULL,
+            archive BLOB NOT NULL, sha256 TEXT NOT NULL, approval_key TEXT NOT NULL UNIQUE,
+            PRIMARY KEY(task_id, revision)
         )
     """)
     # Old workers saved the result before removing the container. Adopt only the
@@ -168,27 +178,61 @@ class DraftQueue:
                     "UPDATE draft_sessions SET thread_id = ? WHERE task_id = ?", (thread_id, run.task_id)
                 )
 
-    async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None) -> None:
+    async def pending_review(self):
+        """Older releases cleaned completed runs before they could publish a revision."""
+        async with self.engine.connect() as conn:
+            return (await conn.exec_driver_sql("""
+                SELECT r.run_id, r.task_id, r.result FROM tasks t JOIN draft_runs r ON t.id = r.task_id
+                WHERE t.state = 'SPEC_DRAFTING' AND r.state = 'completed'
+                  AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
+                ORDER BY r.rowid LIMIT 1
+            """)).first()
+
+    async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None,
+                     snapshot: Snapshot | None = None) -> None:
+        await self.save_result(run.run_id, run.task_id, result, error, snapshot)
+
+    async def save_result(self, run_id: str, task_id: int, result: dict | None, error: str | None,
+                          snapshot: Snapshot | None, *, legacy: bool = False) -> None:
         async with self.engine.begin() as conn:
             changed = await conn.exec_driver_sql("""
                 UPDATE draft_runs SET failed_from = CASE WHEN ? IS NOT NULL THEN state END,
-                                      state = ?, result = ?, error = ?
-                WHERE run_id = ? AND state IN ('reserved', 'launched')
+                                      state = ?, result = COALESCE(?, result), error = ?
+                WHERE run_id = ? AND task_id = ?
+                  AND ((? = 0 AND state IN ('reserved', 'launched')) OR (? AND state = 'completed'))
+                  AND rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
+                  AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND state = 'SPEC_DRAFTING')
             """, (error, "failed" if error else "completed", json.dumps(result) if result else None,
-                  error, run.run_id))
+                  error, run_id, task_id, legacy, legacy, task_id, task_id))
             if not changed.rowcount:
                 return
             if result and "questions" in result:
-                await ask_questions(conn, run.run_id, run.task_id, result["questions"])
+                await ask_questions(conn, run_id, task_id, result["questions"])
+            elif snapshot is not None:
+                revision = (await conn.exec_driver_sql(
+                    "SELECT COALESCE(MAX(revision), 0) + 1 FROM draft_revisions WHERE task_id = ?", (task_id,)
+                )).scalar_one()
+                digest = snapshot.digest
+                summary = result["summary"]
+                await conn.exec_driver_sql("""
+                    INSERT INTO draft_revisions(task_id, revision, run_id, summary, archive, sha256, approval_key)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (task_id, revision, run_id, summary, snapshot.data, digest, binding(run_id, revision, digest)))
+                await conn.exec_driver_sql("UPDATE tasks SET state = 'WAITING_APPROVAL' WHERE id = ?", (task_id,))
+                await conn.exec_driver_sql(
+                    "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)",
+                    [(run_id, "summary", f"Task #{task_id} · revision v{revision}\n{summary}"),
+                     (run_id, "snapshot", f"Task #{task_id} · revision v{revision}\nSHA-256: {digest}")],
+                )
             if error:
                 await conn.exec_driver_sql(
                     "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'failure', ?)",
-                    (run.run_id, f"Task #{run.task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
+                    (run_id, f"Task #{task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
                 )
                 failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
                 await conn.exec_driver_sql(
                     "UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?",
-                    (failure, run.task_id),
+                    (failure, task_id),
                 )
 
     async def cleaned(self, run: Run) -> None:

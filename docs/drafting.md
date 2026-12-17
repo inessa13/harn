@@ -21,6 +21,12 @@ SELECT task_id, run_id, state, thread_id, datetime(deadline, 'unixepoch') AS dea
 FROM draft_runs ORDER BY rowid;
 ```
 
+## Validate and deliver a revision
+
+After a successful summary, the orchestrator copies the task's change and runs OpenSpec 2.4.1 strict validation on the copy. It requires a nonempty proposal, design, tasks and delta specs. Validation failures are recorded against the task and explained in its topic. The SQLite revision stores the archive, SHA-256 and summary. Delivery and redelivery read these saved bytes.
+
+On upgrade, the scheduler processes the latest completed run for each task still in `SPEC_DRAFTING`. A saved summary uses the files currently in its workspace. A saved question goes to its topic. Both reuse the existing run and Codex thread. A task with no run still waits for its topic's `/retry`.
+
 ## Recover Docker socket access
 
 Save service logs with `docker compose logs --no-color harn > drafting.log`. To save the latest attempt for a task, substitute its ID below.
