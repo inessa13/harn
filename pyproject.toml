@@ -1,0 +1,22 @@
+[project]
+name = "harn"
+version = "0.1.0"
+description = "Приём заявок на разработку в Telegram"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aiogram>=3.13,<4",
+    "SQLAlchemy[asyncio]>=2.0.38,<3",
+    "aiosqlite>=0.20,<1",
+    "pydantic-settings>=2.5,<3",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

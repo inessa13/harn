@@ -55,4 +55,29 @@ python3.12 -m venv .venv
 
 4. Остановите процесс, снова запустите его с той же базой и повторите сообщение в том же топике. Подтверждение должно содержать прежний номер. Повторите SQL-запрос и убедитесь, что для этого топика по-прежнему одна строка.
 
-Локальные автотесты запускаются командой `.venv/bin/python -m unittest discover -s tests -v`.
+## Локальные тесты
+
+Выполните команды из корня `harn`. Для теста каталога понадобится Git.
+
+**Через uv**
+
+```sh
+uv sync --locked --python 3.12 --group dev
+uv run --locked pytest -v
+```
+
+**Через pip**
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
+.venv/bin/python -m pytest -v
+```
+
+После изменения зависимостей в `pyproject.toml` обновите lock-файл и оба экспорта для pip.
+
+```sh
+uv lock
+uv export --locked --no-dev --no-emit-project -o requirements.txt
+uv export --locked --only-group dev -o requirements-dev.txt
+```
