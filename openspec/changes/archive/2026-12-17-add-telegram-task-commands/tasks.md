@@ -26,4 +26,4 @@
 
 ## 5. Verify the upgrade end to end
 
-- [ ] 5.1 Run the full pytest suite and exercise the test forum flow in `docs/telegram.md`. Discover all five commands in the menu, inspect a pre-upgrade task, register a new task, restart harn and confirm its ID and creation time. In a disposable test topic, verify that an allowlisted ordinary member can clear tracked messages and still use `/status`. Check that an unauthorized account receives no reply.
+- [x] 5.1 Run the full pytest suite and exercise the test forum flow in `docs/telegram.md`. Discover all five commands in the menu, inspect a pre-upgrade task, register a new task, restart harn and confirm its ID and creation time. In a disposable test topic, verify that an allowlisted ordinary member can clear tracked messages and still use `/status`. Check that an unauthorized account receives no reply.
