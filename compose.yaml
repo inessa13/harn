@@ -3,10 +3,10 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      HARN_BOT_TOKEN: ${HARN_BOT_TOKEN:?Укажите токен бота}
-      HARN_CHAT_ID: ${HARN_CHAT_ID:?Укажите ID форум-группы}
-      HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Укажите в .env JSON-массив с личным Telegram ID хотя бы одного участника}
-      HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Укажите адрес метарепозитория}
+      HARN_BOT_TOKEN: ${HARN_BOT_TOKEN:?Set the bot token}
+      HARN_CHAT_ID: ${HARN_CHAT_ID:?Set the forum group ID}
+      HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Set a JSON array in .env with at least one Telegram user ID}
+      HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Set the meta-repository URL}
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-
         ssh -o BatchMode=yes -o IdentitiesOnly=yes -i /run/secrets/meta_key

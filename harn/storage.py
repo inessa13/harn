@@ -40,7 +40,7 @@ class Store:
                         UNIQUE(chat_id, thread_id)
                     )
                 """)
-                # Эта же запись служит очередью ответа для обработанного update.
+                # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
                         update_id INTEGER PRIMARY KEY,
@@ -101,7 +101,7 @@ class Store:
                     task_id,
                     message.chat_id,
                     message.thread_id,
-                    f"Задача №{task_id} зарегистрирована.",
+                    f"Task #{task_id} registered.",
                 ),
             )
             return task_id

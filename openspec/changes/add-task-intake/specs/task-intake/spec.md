@@ -2,63 +2,63 @@
 
 ## Purpose
 
-Доверенный участник регистрирует задачу для одного или нескольких репозиториев одним сообщением и получает её идентификатор в том же Telegram-топике.
+An authorized member registers a task for one or more repositories with a single message and receives its ID in the same Telegram topic.
 
 ## ADDED Requirements
 
-### Requirement: Доступ к созданию задачи
+### Requirement: Access to task creation
 
-harn SHALL принимать заявки только от участников с разрешённым числовым Telegram user ID в отдельном топике настроенной форум-группы.
+harn SHALL accept requests only from members with an authorized numeric Telegram user ID in a dedicated topic of the configured forum group.
 
-#### Scenario: Сообщение за пределами разрешённого контекста
+#### Scenario: Message outside the authorized context
 
-- **WHEN** корректную заявку отправили из другой группы, вне отдельного топика или от пользователя вне списка доступа
-- **THEN** карточка задачи не создаётся
+- **WHEN** a valid request comes from another group, from outside a dedicated topic or from a user outside the allowlist
+- **THEN** harn creates no task record
 
-### Requirement: Регистрация задачи по описанию и алиасам
+### Requirement: Register a task from its description and project aliases
 
-harn SHALL принимать заявку с одним или несколькими алиасами после `repos:` в первой строке и непустым описанием на следующих строках. Для регистрации каждый алиас должен иметь запись с URL в таблице `[projects]` файла `projects.toml` настроенного метарепозитория. Бот сообщает ID созданной задачи в исходном топике.
+harn SHALL accept a request with one or more aliases after `repos:` on the first line and a nonempty description on the following lines. Registration requires each alias to have an entry with a URL in the `[projects]` table of the configured meta-repository's `projects.toml`. The bot reports the new task ID in the original topic.
 
-#### Scenario: Один репозиторий
+#### Scenario: Single repository
 
-- **WHEN** доверенный участник в свободном топике отправляет строку `repos: service-a` и описание ниже, а в каталоге для `service-a` указан URL
-- **THEN** создаётся одна задача в состоянии `NEW` с проектом `service-a` и переданным описанием
-- **AND** бот сообщает ID задачи в этом топике
+- **WHEN** an authorized member sends `repos: service-a` followed by a description in a topic with no task, and the catalog contains a URL for `service-a`
+- **THEN** harn creates one task in the `NEW` state with project `service-a` and the supplied description
+- **AND** the bot reports the task ID in that topic
 
-#### Scenario: Репозитории GitHub и Bitbucket в одной заявке
+#### Scenario: GitHub and Bitbucket repositories in one request
 
-- **WHEN** доверенный участник в свободном топике указывает два алиаса с URL в каталоге, один для GitHub, второй для Bitbucket, и непустое описание
-- **THEN** создаётся одна задача в состоянии `NEW` с обоими проектами и переданным описанием
-- **AND** участник получает её ID в том же топике
+- **WHEN** an authorized member submits a nonempty description and two aliases with catalog URLs, one for GitHub and one for Bitbucket, in a topic with no task
+- **THEN** harn creates one task in the `NEW` state with both projects and the supplied description
+- **AND** the member receives its ID in the same topic
 
-#### Scenario: Неполная заявка
+#### Scenario: Incomplete request
 
-- **WHEN** в заявке пропущен список репозиториев или описание
-- **THEN** бот сообщает причину в топике, и топик остаётся свободным для исправленной заявки
+- **WHEN** a request omits the repository list or the description
+- **THEN** the bot explains the reason in the topic, and the topic remains available for a corrected request
 
-#### Scenario: Неизвестный алиас
+#### Scenario: Unknown alias
 
-- **WHEN** в заявке `repos: service-a, service-b` для `service-a` указан URL, а `service-b` отсутствует в каталоге
-- **THEN** бот сообщает в топике, что алиас `service-b` неизвестен, и карточка не создаётся
-- **AND** участник может отправить исправленную заявку в том же топике
+- **WHEN** a request specifies `repos: service-a, service-b`, the catalog provides a URL for `service-a` and has no entry for `service-b`
+- **THEN** the bot reports in the topic that `service-b` is unknown, and harn creates no task record
+- **AND** the member can submit a corrected request in the same topic
 
-#### Scenario: Известный алиас без URL
+#### Scenario: Known alias without a URL
 
-- **WHEN** в заявке `repos: service-a, service-b` для `service-a` указан URL, а запись `service-b` в каталоге пуста (`{}`)
-- **THEN** бот сообщает в топике, что для `service-b` не задан URL, и карточка не создаётся
-- **AND** исправленная заявка с одним `service-a` и описанием создаёт в том же топике одну задачу в состоянии `NEW`
+- **WHEN** a request specifies `repos: service-a, service-b`, the catalog provides a URL for `service-a` and the entry for `service-b` is empty (`{}`)
+- **THEN** the bot reports in the topic that `service-b` has no URL, and harn creates no task record
+- **AND** a corrected request with just `service-a` and a description creates one task in the `NEW` state in the same topic
 
-### Requirement: Одна задача на топик
+### Requirement: One task per topic
 
-harn SHALL сохранять связь между задачей и парой `(chat_id, message_thread_id)` при конкурирующих заявках, повторной доставке и перезапуске.
+harn SHALL preserve the association between a task and its `(chat_id, message_thread_id)` pair across concurrent requests, redelivery and restarts.
 
-#### Scenario: Повтор после рестарта
+#### Scenario: Redelivery after a restart
 
-- **WHEN** Telegram повторно доставляет уже принятую заявку после перезапуска harn
-- **THEN** топику соответствует тот же ID, описание и список репозиториев
+- **WHEN** Telegram redelivers a previously accepted request after harn restarts
+- **THEN** the topic retains the same task ID, description and repository list
 
-#### Scenario: Два сообщения в одном топике
+#### Scenario: Two messages in the same topic
 
-- **WHEN** два участника одновременно отправляют по корректной заявке в свободный топик
-- **THEN** в хранилище появляется одна карточка по одной из заявок
-- **AND** подтверждения в топике указывают на одну задачу
+- **WHEN** two members simultaneously submit valid requests in a topic with no task
+- **THEN** harn stores one task record from one of the requests
+- **AND** both confirmations in the topic refer to the same task

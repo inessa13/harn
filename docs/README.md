@@ -1,3 +1,3 @@
-# Документация harn
+# harn documentation
 
-- [ТЗ на MVP](mvp.md) — жизненный цикл задачи, требования к оркестратору и критерии приёмки.
+The [MVP specification](mvp.md) defines the task lifecycle, orchestrator requirements and acceptance criteria.

@@ -1,18 +1,56 @@
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+
+from harn import __main__ as startup
+
+
+STARTUP_MESSAGE = "harn started. Starting Telegram polling."
+
+
+@pytest.fixture
+def startup_env(monkeypatch, db_path):
+    monkeypatch.setenv("HARN_BOT_TOKEN", "123:offline")
+    monkeypatch.setenv("HARN_ALLOWED_USER_IDS", "[7]")
+    monkeypatch.setenv("HARN_CHAT_ID", "-42")
+    monkeypatch.setenv("HARN_META_REPO_URL", "https://example.org/meta")
+    monkeypatch.setenv("HARN_DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(startup, "poll_updates", AsyncMock())
+    monkeypatch.setattr(startup, "deliver_replies", AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_successful_startup_logs_once(startup_env, caplog):
+    with caplog.at_level(logging.INFO):
+        await startup.main()
+
+    startup.poll_updates.assert_awaited_once()
+    startup.deliver_replies.assert_awaited_once()
+    levels = [record.levelno for record in caplog.records if record.getMessage() == STARTUP_MESSAGE]
+    assert levels == [logging.INFO]
+
+
+@pytest.mark.asyncio
+async def test_database_init_failure_skips_startup_log(startup_env, db_path, caplog):
+    db_path.parent.touch()  # A file blocks creation of the database directory.
+    with caplog.at_level(logging.INFO), pytest.raises(FileExistsError):
+        await startup.main()
+
+    assert STARTUP_MESSAGE not in caplog.messages
 
 
 @pytest.mark.parametrize(
     ("setting", "value", "hint"),
     [
-        ("HARN_ALLOWED_USER_IDS", "[]", "например [123456789]"),
-        ("HARN_ALLOWED_USER_IDS", "[invalid-json", "например [123456789]"),
-        ("HARN_ALLOWED_USER_IDS", "[0]", "например [123456789]"),
-        ("HARN_CHAT_ID", None, "отрицательный числовой ID форум-группы"),
+        ("HARN_ALLOWED_USER_IDS", "[]", "for example [123456789]"),
+        ("HARN_ALLOWED_USER_IDS", "[invalid-json", "for example [123456789]"),
+        ("HARN_ALLOWED_USER_IDS", "[0]", "for example [123456789]"),
+        ("HARN_CHAT_ID", None, "negative numeric chat ID"),
     ],
 )
 def test_invalid_startup_settings(tmp_path, setting, value, hint):
@@ -37,7 +75,7 @@ def test_invalid_startup_settings(tmp_path, setting, value, hint):
     assert result.returncode == 2
     assert result.stdout == ""
     [message] = result.stderr.splitlines()
-    assert message.startswith(f"Ошибка настройки {setting}.")
+    assert message.startswith(f"Invalid setting {setting}.")
     assert hint in message
     assert "Traceback" not in message
     assert token not in message

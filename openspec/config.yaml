@@ -1,13 +1,13 @@
 schema: spec-driven
 
 context: |
-  Language: Russian
-  All artifacts must be written in Russian.
+  Language: English
+  All artifacts must be written in English.
   Keep OpenSpec structural headings and SHALL/MUST keywords in English.
-  Здесь проектируется сам harn. Согласованное техническое задание находится в docs/mvp.md.
-  MVP работает с GitHub.com и Bitbucket Cloud (bitbucket.org).
-  Адрес метарепозитория задаётся в настройках развёртывания. Относительно его корня
-  harn читает каталог projects.toml и сохраняет утверждённые редакции в openspec/changes/task-<id>/.
+  This project defines harn itself. The agreed MVP requirements are in docs/mvp.md.
+  The MVP supports GitHub.com and Bitbucket Cloud (bitbucket.org).
+  Each deployment configures its meta-repository URL. Relative to that repository's root,
+  harn reads projects.toml and stores approved revisions under openspec/changes/task-<id>/.
 skillsScope: project
 
 # Per-artifact rules (optional)

@@ -11,6 +11,9 @@ from .storage import Store
 from .telegram import deliver_replies, poll_updates
 
 
+log = logging.getLogger(__name__)
+
+
 async def main() -> None:
     try:
         settings = Settings()
@@ -24,10 +27,15 @@ async def main() -> None:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
                 group.create_task(deliver_replies(bot, store))
+                log.info("harn started. Starting Telegram polling.")
         finally:
             await store.engine.dispose()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname).1s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     asyncio.run(main())

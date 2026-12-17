@@ -41,11 +41,11 @@ class Settings(BaseSettings):
 
 
 _SETTING_HINTS = {
-    "allowed_user_ids": "Укажите хотя бы один личный Telegram ID в .env, например [123456789].",
-    "bot_token": "Укажите в .env токен Telegram-бота от @BotFather.",
-    "chat_id": "Укажите в .env отрицательный числовой ID форум-группы.",
-    "meta_repo_url": "Укажите в .env HTTPS- или SSH-адрес метарепозитория.",
-    "database_path": "Укажите в .env путь к файлу SQLite.",
+    "allowed_user_ids": "Set at least one Telegram user ID in .env, for example [123456789].",
+    "bot_token": "Set the Telegram bot token from @BotFather in .env.",
+    "chat_id": "Set the forum group's negative numeric chat ID in .env.",
+    "meta_repo_url": "Set the meta-repository's HTTPS or SSH URL in .env.",
+    "database_path": "Set the path to the SQLite database file in .env.",
 }
 
 
@@ -54,9 +54,9 @@ def settings_error_message(error: Exception) -> str:
         issue = error.errors(include_input=False, include_context=False, include_url=False)[0]
         field = issue["loc"][0]
     elif isinstance(error, SettingsError) and isinstance(error.__cause__, JSONDecodeError):
-        # Единственная настройка, которую источник окружения декодирует как JSON.
+        # The environment settings source decodes only this field as JSON.
         field = "allowed_user_ids"
     else:
-        return "Ошибка чтения настроек. Проверьте доступ к .env и кодировку UTF-8."
+        return "Could not read settings. Check that .env is readable and uses UTF-8."
 
-    return f"Ошибка настройки HARN_{field.upper()}. {_SETTING_HINTS[field]}"
+    return f"Invalid setting HARN_{field.upper()}. {_SETTING_HINTS[field]}"

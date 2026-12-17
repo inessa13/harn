@@ -2,21 +2,21 @@
 
 ## Context
 
-harn начинает с одного процесса polling и локальной SQLite. Одному топику соответствуют многие входящие сообщения, и Telegram может повторить доставку update. Условия регистрации определены в [спецификации](specs/task-intake/spec.md).
+harn starts with one polling process and a local SQLite database. A topic can receive many messages, and Telegram can redeliver an update. The [task intake specification](specs/task-intake/spec.md) defines the registration criteria.
 
 ## Goals / Non-Goals
 
-Карточка и её ID должны переживать рестарт процесса. Граница этого изменения — сохранение `NEW` и подтверждение в чате. Следующий этап машины состояний будет читать принятые задачи из хранилища.
+The task record and its ID must survive a process restart. This change saves the task in the `NEW` state and confirms it in the chat. The next stage of the state machine will read accepted tasks from storage.
 
 ## Decisions
 
-- Адаптер aiogram извлекает числовые идентификаторы и текст. Обработчик регистрации сверяет группу и участника с настройками доступа. Ядро получает обычные значения Python, чтобы тесты и другие адаптеры могли передавать заявку напрямую.
-- Адрес метарепозитория задаётся через `HARN_META_REPO_URL`. Источник алиасов — таблица `[projects]` в файле `projects.toml` в корне этого репозитория.
-- После `repos:` указывают один алиас или список через запятую. Обработчик удаляет окружающие пробелы и проверяет все алиасы до создания карточки. Если запись отсутствует или в ней не задан `url`, бот называет алиас и причину, а топик остаётся свободным. При успешной проверке в SQLite сохраняются выбранные проекты и исходное описание со второй строки.
-- SQLite обеспечивает уникальность пары `(chat_id, message_thread_id)` и Telegram `update_id`. Карточка, факт обработки и намерение отправить подтверждение записываются одной транзакцией. При конфликте топика обработчик читает существующий ID. Такая схема работает и при двух одновременных обработчиках.
-- Сетевой вызов Telegram выполняется после коммита. При сбое отправки повторяется уведомление с сохранённым ID. Позиция polling продвигается после устойчивой записи принятой заявки.
+- The aiogram adapter extracts numeric IDs and text. The registration handler checks the group and sender against the access settings. The core accepts plain Python values so tests and other adapters can submit requests directly.
+- `HARN_META_REPO_URL` specifies the meta-repository. The `[projects]` table in its root `projects.toml` file defines the aliases.
+- The `repos:` header accepts one alias or a comma-separated list. The handler trims surrounding whitespace and checks every alias before creating a task record. If an entry is missing or has no `url`, the bot identifies the alias and the reason. The topic remains available for a corrected request. On success, SQLite stores the selected projects and the original description starting on the second line.
+- SQLite enforces uniqueness for both the `(chat_id, message_thread_id)` pair and the Telegram `update_id`. One transaction saves the task record, marks the update as processed and queues the confirmation. On a topic conflict, the handler reads the existing task ID. This also handles two concurrent handlers.
+- The handler calls Telegram after the transaction commits. If delivery fails, it retries the notification with the stored task ID. The polling offset advances once the accepted request has been committed.
 
 ## Risks / Trade-offs
 
-- Для приёма обычных сообщений оператор отключает privacy mode бота и проверяет заявку в отдельном топике тестовой форум-группы. [Telegram Bots FAQ](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
-- Если Telegram принял подтверждение, но соединение оборвалось до ответа, повторная отправка может продублировать сообщение. Оба подтверждения должны указывать на одну карточку.
+- To receive ordinary text messages, the operator disables the bot's privacy mode and verifies a request in a dedicated topic of a test forum group. [Telegram Bots FAQ](https://core.telegram.org/bots/faq#what-messages-will-my-bot-get)
+- If Telegram accepts a confirmation and the connection drops before the response arrives, a retry can send a duplicate message. Both confirmations must refer to the same task.

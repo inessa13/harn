@@ -1,23 +1,23 @@
 # harn
 
-Оркестратор разработки по спецификациям (SDD) для Codex и Telegram. В топике команда ставит задачу для одного или нескольких репозиториев и утверждает спецификацию. Codex реализует изменение, а harn проверяет результат и публикует ссылки на pull requests в том же топике. ТЗ на MVP охватывает GitHub.com и Bitbucket Cloud.
+harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the change. harn verifies the result and posts links to the pull requests in the same topic. The MVP specification covers GitHub.com and Bitbucket Cloud.
 
-## Метарепозиторий
+## Meta-repository
 
-Метарепозиторий проекта harn — [selfmeta на Bitbucket](https://bitbucket.org/davo/selfmeta).
+The harn project's meta-repository is [selfmeta on Bitbucket](https://bitbucket.org/davo/selfmeta).
 
-Для каждого развёртывания адрес метарепозитория задаётся через `HARN_META_REPO_URL`. Из его файла `projects.toml` оркестратор читает алиасы проектов, URL репозиториев и целевые ветки. Утверждённые спецификации задач он сохраняет в том же метарепозитории.
+Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs and target branches from `projects.toml` in that repository. It stores approved task specifications in the same repository.
 
-## Структура проекта
+## Project structure
 
-- [docs/](docs/) — документация проекта.
-- [openspec/](openspec/) — спецификации и изменения по SDD по самому проекту.
+- [docs/](docs/) contains the project documentation.
+- [openspec/](openspec/) contains the specifications and proposed changes for harn itself.
 
-При запуске Codex из `self/` общие навыки OpenSpec доступны в `self/.agents/skills/`.
+When you run Codex from `self/`, the shared OpenSpec skills are available in `self/.agents/skills/`.
 
-## Деплой через Docker Compose
+## Deploy with Docker Compose
 
-На сервере с Docker Engine и Docker Compose выполните из корня `harn` команды первого запуска. В редакторе заполните `.env` по таблице ниже.
+On a server with Docker Engine and Docker Compose, run the following commands from the root of `harn`. When the editor opens, fill in `.env` using the table below.
 
 ```sh
 cp -n .env.example .env
@@ -27,54 +27,54 @@ docker compose up -d --build
 docker compose logs -f harn
 ```
 
-| Поле | Что указать |
+| Setting | Value |
 | --- | --- |
-| `HARN_BOT_TOKEN` | Токен бота от @BotFather |
-| `HARN_CHAT_ID` | Отрицательный числовой ID разрешённой форум-группы |
-| `HARN_ALLOWED_USER_IDS` | Личные Telegram ID участников, которым разрешено создавать задачи. Укажите хотя бы одно положительное число в JSON-массиве. Например, для одного участника формат записи — `[123456789]`. Подставьте его настоящий ID. |
-| `HARN_META_REPO_URL` | Адрес Git по HTTPS или SSH, например `git@bitbucket.org:davo/selfmeta.git` или `ssh://git@bitbucket.org/davo/selfmeta.git`. Файл `projects.toml` должен находиться в корне основной ветки |
-| `HARN_SSH_KEY_PATH` | Для SSH — абсолютный путь на сервере к закрытому ключу с доступом на чтение метарепозитория |
-| `HARN_SSH_KNOWN_HOSTS_PATH` | Для SSH — абсолютный путь к файлу `known_hosts` с проверенным ключом Git-сервера |
+| `HARN_BOT_TOKEN` | Bot token from @BotFather |
+| `HARN_CHAT_ID` | Negative numeric chat ID of the authorized forum group |
+| `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can create tasks. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |
+| `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@bitbucket.org:davo/selfmeta.git` or `ssh://git@bitbucket.org/davo/selfmeta.git`. The default branch must contain `projects.toml` at its root. |
+| `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository |
+| `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host key of the Git server |
 
-При SSH подготовьте оба файла перед запуском. Ограничьте права на закрытый ключ командой `chmod 600` и используйте ключ, пригодный для работы без ввода пароля. Compose монтирует оба файла только для чтения. При HTTPS оставьте поля путей пустыми.
+For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. For HTTPS, leave both path settings empty.
 
-В контейнере работает один процесс `python -m harn`. Compose хранит SQLite в именованном томе `harn-data` по пути `/var/lib/harn/orchestrator.db`. При пересоздании контейнера с тем же Compose-проектом база сохраняется. Политика перезапуска — `unless-stopped`.
+The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Recreating the container under the same Compose project preserves the database. The restart policy is `unless-stopped`.
 
-Для запуска без Docker установите Python 3.12 и Git, заполните настройки приложения в `.env` и выполните `uv run --locked --no-dev python -m harn`. Путь SQLite задаёт `HARN_DATABASE_PATH`. При SSH локальный Git использует настройки SSH вашей учётной записи.
+To run without Docker, install Python 3.12 and Git, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration.
 
-Сервис принимает заявки через polling. Для бота с ранее настроенным webhook сначала отключите webhook, сохранив ожидающие обновления. [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
+The service polls Telegram for incoming requests. If the bot already has a webhook, disable it and retain pending updates before starting the service. [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
 
-## Проверка в тестовой форум-группе
+## Verify intake in a test forum group
 
-1. В @BotFather выберите `/setprivacy`, тестового бота и `Disable`. Если бот уже в группе, удалите и снова добавьте его, чтобы настройка применилась. Дайте ему возможность отправлять сообщения в топик. [Privacy Mode в Telegram](https://core.telegram.org/bots/features#privacy-mode)
-2. Запустите harn с настройками тестовой группы. С разрешённой учётной записи создайте отдельный топик и отправьте туда обычное сообщение из двух строк. Подставьте алиас с заполненным `url` из каталога.
+1. In @BotFather, select `/setprivacy`, choose the test bot and select `Disable`. If the bot is already in the group, remove it and add it again to apply the setting. Give it permission to send messages in the topic. [Telegram privacy mode](https://core.telegram.org/bots/features#privacy-mode)
+2. Start harn with the test group's settings. From an authorized account, create a dedicated topic and send the following two lines as a single text message. Use a catalog alias with a populated `url`.
 
    ```text
-   repos: <алиас>
-   Проверка приёма заявки
+   repos: <alias>
+   Verify task intake
    ```
 
-3. Запишите номер из ответа «Задача №… зарегистрирована». В Compose откройте базу командой `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. При локальном запуске откройте файл из `HARN_DATABASE_PATH`. Выполните запрос. У карточки должны совпасть номер, группа и топик, а состояние должно быть `NEW`.
+3. Record the ID from the reply, for example `Task #42 registered.`. With Compose, open the database using `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. For a local deployment, open the file specified by `HARN_DATABASE_PATH`. Run the query below. Check that the ID matches the reply, the chat and topic IDs match the test topic, and the state is `NEW`.
 
    ```sql
    SELECT id, chat_id, thread_id, state FROM tasks
-   WHERE description = 'Проверка приёма заявки';
+   WHERE description = 'Verify task intake';
    ```
 
-4. Перезапустите процесс с той же базой (в Compose выполните `docker compose restart harn`) и повторите сообщение в том же топике. Подтверждение должно содержать прежний номер. Повторите запрос из шага 3 и убедитесь, что для этого топика по-прежнему одна строка.
+4. Restart the process with the same database. With Compose, run `docker compose restart harn`. Send the same message in the same topic and confirm that the reply contains the original ID. Repeat the query from step 3 and verify that the topic still has one row.
 
-## Локальные тесты
+## Run tests locally
 
-Выполните команды из корня `harn`. Для теста каталога понадобится Git.
+Run these commands from the root of `harn`. The catalog test requires Git.
 
-**Через uv**
+**With uv**
 
 ```sh
 uv sync --locked --python 3.12 --group dev
 uv run --locked pytest -v
 ```
 
-**Через pip**
+**With pip**
 
 ```sh
 python3.12 -m venv .venv
@@ -82,7 +82,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m pytest -v
 ```
 
-После изменения зависимостей в `pyproject.toml` обновите lock-файл и оба экспорта для pip.
+After changing dependencies in `pyproject.toml`, update the lockfile and both pip exports.
 
 ```sh
 uv lock

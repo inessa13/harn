@@ -19,7 +19,7 @@ async def register(store, message):
 
 @pytest.mark.parametrize("aliases", [["api"], ["api", "ui"]])
 async def test_registration_survives_reopen(store, db_path, aliases):
-    description = "  Для задачи\nнужны изменения.\n"
+    description = "  This task\nrequires changes.\n"
     message = IncomingMessage(1, -42, 11, 7, f"repos: {', '.join(aliases)}\n{description}")
     task_id = await register(store, message)
     await store.engine.dispose()
@@ -33,7 +33,7 @@ async def test_registration_survives_reopen(store, db_path, aliases):
         ).fetchone()
     assert (state, text) == ("NEW", description)
     assert json.loads(projects) == {alias: CATALOG[alias]["url"] for alias in aliases}
-    assert update == (task_id, -42, 11, f"Задача №{task_id} зарегистрирована.", 0)
+    assert update == (task_id, -42, 11, f"Task #{task_id} registered.", 0)
 
 
 async def test_failure_to_queue_confirmation_rolls_back_task(store, db_path):
@@ -44,31 +44,31 @@ async def test_failure_to_queue_confirmation_rolls_back_task(store, db_path):
             END
         """)
     with pytest.raises(IntegrityError):
-        await register(store, IncomingMessage(1, -42, 10, 7, "repos: api\nОписание"))
+        await register(store, IncomingMessage(1, -42, 10, 7, "repos: api\nSample request"))
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT count(*) FROM tasks").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM processed_updates").fetchone() == (0,)
 
 
 async def test_replayed_update_keeps_original_task_and_reply(store, db_path, open_store):
-    message = IncomingMessage(17, -42, 20, 7, "repos: api, ui\nИсходный текст")
+    message = IncomingMessage(17, -42, 20, 7, "repos: api, ui\nOriginal text")
     task_id = await register(store, message)
     await store.engine.dispose()
     reopened = await open_store()
-    replay = replace(message, text="repos: ui\nИзменённый текст")
+    replay = replace(message, text="repos: ui\nUpdated text")
     assert await register(reopened, replay) == task_id
     with sqlite3.connect(db_path) as db:
         [(saved_id, description, projects)] = db.execute("SELECT id, description, projects FROM tasks")
         assert (saved_id, description, list(json.loads(projects))) == (
-            task_id, "Исходный текст", ["api", "ui"]
+            task_id, "Original text", ["api", "ui"]
         )
         assert db.execute("SELECT task_id FROM processed_updates").fetchall() == [(task_id,)]
 
 
 async def test_competing_updates_in_one_topic(store, db_path):
     messages = [
-        IncomingMessage(21, -42, 30, 7, "repos: api\nПервое описание"),
-        IncomingMessage(22, -42, 30, 9, "repos: ui\nВторое описание"),
+        IncomingMessage(21, -42, 30, 7, "repos: api\nFirst description"),
+        IncomingMessage(22, -42, 30, 9, "repos: ui\nSecond description"),
     ]
     first, second = await asyncio.gather(*(register(store, message) for message in messages))
     assert first == second
@@ -78,7 +78,7 @@ async def test_competing_updates_in_one_topic(store, db_path):
         )
         assert task_id == first
         assert (author, description, list(json.loads(projects))) in [
-            (7, "Первое описание", ["api"]), (9, "Второе описание", ["ui"])
+            (7, "First description", ["api"]), (9, "Second description", ["ui"])
         ]
         assert db.execute(
             "SELECT update_id, task_id FROM processed_updates ORDER BY update_id"

@@ -10,7 +10,7 @@ class CatalogUnavailable(Exception):
 
 
 def load_catalog(repository_url: str) -> dict[str, dict]:
-    """Прочитать projects.toml из HEAD основной ветки без запуска checkout."""
+    """Read projects.toml from the default branch at HEAD without checking out the repository."""
     try:
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / "meta.git"
@@ -42,7 +42,7 @@ def load_catalog(repository_url: str) -> dict[str, dict]:
         if not isinstance(projects, dict) or not all(
             isinstance(v, dict) for v in projects.values()
         ):
-            raise ValueError("Некорректная таблица [projects]")
+            raise ValueError("Invalid [projects] table")
         return projects
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
-        raise CatalogUnavailable("Не удалось прочитать каталог проектов") from exc
+        raise CatalogUnavailable("Could not read the project catalog") from exc

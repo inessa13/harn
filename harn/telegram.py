@@ -22,26 +22,36 @@ log = logging.getLogger(__name__)
 
 async def handle_update(update: Update, settings: Settings, store: Store) -> None:
     message = update.message
-    if (
-        message is None
-        or message.text is None
-        or not message.chat.is_forum
-        or not message.is_topic_message
-        or message.from_user is None
-        or message.from_user.is_bot
-        or message.sender_chat is not None
-    ):
+    if message is None:
+        log.info("Skipped update update_id=%s — no message", update.update_id)
         return
     incoming = IncomingMessage(
         update.update_id,
         message.chat.id,
         message.message_thread_id,
-        message.from_user.id,
-        message.text,
+        message.from_user.id if message.from_user else None,
+        message.text or "",
     )
-    if not incoming.is_allowed(settings.chat_id, settings.allowed_user_ids):
-        return
-    if await store.was_processed(incoming.update_id):
+    log.info(
+        "Received message update_id=%s chat_id=%s thread_id=%s user_id=%s",
+        incoming.update_id, incoming.chat_id, incoming.thread_id, incoming.user_id,
+    )
+    if message.sender_chat is not None:
+        reason = "sent on behalf of a chat"
+    elif message.from_user is None:
+        reason = "missing sender"
+    elif message.from_user.is_bot:
+        reason = "sent by a bot"
+    elif message.text is None:
+        reason = "message has no text"
+    elif not message.chat.is_forum or not message.is_topic_message:
+        reason = "outside a dedicated forum topic"
+    else:
+        reason = incoming.access_denial_reason(settings.chat_id, settings.allowed_user_ids)
+    if reason is None and await store.was_processed(incoming.update_id):
+        reason = "update already processed"
+    if reason is not None:
+        log.info("Skipped message update_id=%s — %s", incoming.update_id, reason)
         return
 
     try:
@@ -50,13 +60,18 @@ async def handle_update(update: Update, settings: Settings, store: Store) -> Non
         projects = request.projects(catalog)
     except InvalidRequest as exc:
         await store.reject(incoming, str(exc))
+        log.info("Request rejected update_id=%s — %s", incoming.update_id, exc.log_reason)
     except CatalogUnavailable:
-        log.warning("Каталог проектов недоступен для update %s", incoming.update_id)
+        log.warning("Project catalog unavailable update_id=%s", incoming.update_id)
         await store.reject(
-            incoming, "Каталог проектов временно недоступен. Повторите заявку позже."
+            incoming, "The project catalog is temporarily unavailable. Please try again later."
         )
     else:
-        await store.register(incoming, request.description, projects)
+        task_id = await store.register(incoming, request.description, projects)
+        if task_id is None:
+            log.info("Skipped message update_id=%s — update already processed", incoming.update_id)
+        else:
+            log.info("Request accepted update_id=%s task_id=%s", incoming.update_id, task_id)
 
 
 async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
@@ -66,14 +81,14 @@ async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
             updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message"])
             for update in updates:
                 await handle_update(update, settings, store)
-                # Telegram подтвердит update при следующем getUpdates с этим смещением.
+                # The next getUpdates call with this offset acknowledges the update.
                 offset = update.update_id + 1
             if not updates:
                 offset = None
         except TelegramRetryAfter as exc:
             await asyncio.sleep(exc.retry_after)
         except (TelegramNetworkError, TelegramServerError, OperationalError) as exc:
-            log.warning("Повтор polling после %s", type(exc).__name__)
+            log.warning("Retrying polling after %s", type(exc).__name__)
             await asyncio.sleep(3)
 
 
@@ -89,7 +104,7 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
     except TelegramAPIError as exc:
         delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
         log.warning(
-            "Повтор доставки для update %s через %s с (%s)",
+            "Retrying delivery for update_id=%s in %s seconds (%s)",
             reply.update_id,
             delay,
             type(exc).__name__,
@@ -106,5 +121,5 @@ async def deliver_replies(bot: Bot, store: Store) -> None:
             if not await deliver_one(bot, store):
                 await asyncio.sleep(1)
         except OperationalError:
-            log.warning("SQLite временно недоступна для доставки")
+            log.warning("SQLite temporarily unavailable for reply delivery")
             await asyncio.sleep(3)

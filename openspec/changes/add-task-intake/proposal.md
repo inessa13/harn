@@ -2,22 +2,22 @@
 
 ## Why
 
-Чтобы запустить работу по задаче, команда должна передать описание и список репозиториев через один Telegram-топик. Оркестратору нужен устойчивый идентификатор задачи, который сохраняется при повторной доставке сообщения и после перезапуска сервиса.
+To start a task, the team needs to submit its description and repository list in a single Telegram topic. The orchestrator needs a task ID that survives both message redelivery and service restarts.
 
 ## What Changes
 
-- Бот принимает сообщение с заголовком `repos:` и описанием в отдельном топике разрешённой форум-группы.
-- Участник получает в том же топике номер созданной задачи либо подсказку, как исправить запрос.
-- Две заявки в одном топике или повторное получение Telegram update оставляют одну карточку.
+- The bot accepts a message with a `repos:` header and a description in a dedicated topic of the authorized forum group.
+- The team member receives the new task ID or instructions for correcting the request in the same topic.
+- Two requests in the same topic or redelivery of a Telegram update result in one task record.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `task-intake` — приём описания задачи, проверка доступа и проектов, привязка карточки к топику.
+- `task-intake` accepts a task description, checks member access and project aliases, and associates the task record with the topic.
 
 ### Modified Capabilities
 
 ## Impact
 
-Первый срез затрагивает адаптер Telegram, регистрацию задачи в ядре, конфигурацию доступа и SQLite. Он заканчивается сохранённой задачей в состоянии `NEW`. Подготовка репозиториев и запуск Codex начинаются в следующем изменении. [ТЗ проекта](../../../docs/mvp.md)
+This change covers the Telegram adapter, task registration in the core, access configuration and SQLite storage. It ends with a saved task in the `NEW` state. The next change covers repository preparation and running Codex. [MVP specification](../../../docs/mvp.md)

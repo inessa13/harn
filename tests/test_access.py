@@ -15,7 +15,7 @@ def test_deployment_settings_and_access(monkeypatch):
     monkeypatch.setenv("HARN_BOT_TOKEN", "test")
     monkeypatch.setenv("HARN_META_REPO_URL", "https://example.org/meta")
     settings = Settings(_env_file=None)
-    message = IncomingMessage(1, -42, 10, 7, "repos: api\nЗадача")
+    message = IncomingMessage(1, -42, 10, 7, "repos: api\nTask")
     assert message.is_allowed(settings.chat_id, settings.allowed_user_ids)
     for fields in (
         {"chat_id": -43},

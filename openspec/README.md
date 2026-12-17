@@ -1,5 +1,5 @@
-# OpenSpec для harn
+# OpenSpec for harn
 
-- [changes/](changes/) — предложения, требования и задачи по отдельным изменениям.
-- [specs/](specs/) — принятые спецификации поведения harn.
-- [config.yaml](config.yaml) — настройки OpenSpec для проекта.
+- [changes/](changes/) contains proposals, requirements and tasks for individual changes.
+- [specs/](specs/) contains the accepted specifications for harn's behavior.
+- [config.yaml](config.yaml) configures OpenSpec for this project.

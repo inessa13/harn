@@ -1,16 +1,16 @@
 # Tasks
 
-## 1. Ввод и права доступа
+## 1. Input and access control
 
-- [x] 1.1 Подключить настройки группы и числовых ID участников. Читать алиасы из таблицы `[projects]` файла `projects.toml` метарепозитория, заданного через `HARN_META_REPO_URL`. Проверить отклонение заявки из чужой группы, вне топика и от неизвестного пользователя.
-- [x] 1.2 Разобрать заголовок `repos:` и описание. Проверить успешную регистрацию с одним проектом и с парой GitHub и Bitbucket. Покрыть пустой список, пустое описание и два случая в заявке с несколькими проектами — неизвестный алиас и известный алиас без `url`.
+- [x] 1.1 Configure the group and numeric user IDs. Read aliases from the `[projects]` table in the `projects.toml` file of the meta-repository specified by `HARN_META_REPO_URL`. Test that the handler rejects requests from another group, outside a dedicated topic or from an unauthorized user.
+- [x] 1.2 Parse the `repos:` header and description. Test registration with one project and with a GitHub and Bitbucket pair. Cover an empty list, an empty description, and multi-project requests that contain an unknown alias or a known alias without a `url`.
 
-## 2. Регистрация в SQLite
+## 2. SQLite registration
 
-- [x] 2.1 Сохранить карточку в состоянии `NEW`, обработанный update и намерение отправить подтверждение одной транзакцией. Проверить чтение исходного текста и обоих проектов после повторного открытия БД.
-- [x] 2.2 Обработать повторную доставку и конфликт по идентификаторам топика. Проверить, что повтор update после рестарта и две конкурентные заявки в один топик оставляют одну карточку с тем же ID.
+- [x] 2.1 Save the task in the `NEW` state, mark the update as processed and queue the confirmation in one transaction. Reopen the database and verify the original text and both projects.
+- [x] 2.2 Handle redelivery and conflicts on topic IDs. Verify that replaying an update after a restart or sending two concurrent requests in one topic leaves one task record with the same ID.
 
-## 3. Подключение Telegram
+## 3. Telegram integration
 
-- [x] 3.1 Подключить обработчик к polling и доставку подтверждения в исходный топик. Для неизвестного алиаса и записи без `url` проверить текст ответа с алиасом и причиной, отсутствие карточки и успешную регистрацию исправленной заявки в том же топике. Проверить повторную доставку подтверждения после сбоя отправки.
-- [ ] 3.2 Описать отключение privacy mode бота и проверить приём обычного сообщения с заявкой в отдельном топике тестовой форум-группы при этой настройке. Сопоставить ID из подтверждения с карточкой в SQLite и убедиться, что после рестарта ID сохраняется.
+- [x] 3.1 Connect the handler to polling and deliver confirmations to the original topic. For an unknown alias and an entry without a `url`, check that the reply identifies the alias and reason, that no task record is created, and that a corrected request succeeds in the same topic. Test confirmation delivery after a failed send.
+- [ ] 3.2 Document how to disable the bot's privacy mode and verify that it receives an ordinary task request in a dedicated topic of a test forum group with that setting. Match the ID in the confirmation to the SQLite task record and verify that it survives a restart.

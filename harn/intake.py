@@ -12,16 +12,22 @@ class IncomingMessage:
     text: str
 
     def is_allowed(self, chat_id: int, allowed_users: frozenset[int]) -> bool:
-        return (
-            self.chat_id == chat_id
-            and self.thread_id is not None
-            and self.thread_id > 1
-            and self.user_id in allowed_users
-        )
+        return self.access_denial_reason(chat_id, allowed_users) is None
+
+    def access_denial_reason(self, chat_id: int, allowed_users: frozenset[int]) -> str | None:
+        if self.chat_id != chat_id:
+            return "chat ID does not match HARN_CHAT_ID"
+        if self.thread_id is None or self.thread_id <= 1:
+            return "outside a dedicated forum topic"
+        if self.user_id not in allowed_users:
+            return "user is not in HARN_ALLOWED_USER_IDS"
+        return None
 
 
 class InvalidRequest(ValueError):
-    pass
+    def __init__(self, message: str, *, log_reason: str) -> None:
+        super().__init__(message)
+        self.log_reason = log_reason
 
 
 @dataclass(frozen=True)
@@ -33,21 +39,24 @@ class TaskRequest:
     def parse(cls, text: str) -> TaskRequest:
         header, _, description = text.partition("\n")
         if not header.startswith("repos:"):
-            raise InvalidRequest("Укажите в первой строке repos: и алиасы проектов через запятую.")
+            raise InvalidRequest(
+                "Start the first line with 'repos:' followed by comma-separated project aliases.",
+                log_reason="missing 'repos:' header",
+            )
         aliases = [item.strip() for item in header.removeprefix("repos:").split(",")]
         if not all(aliases):
-            raise InvalidRequest("Укажите алиас каждого проекта после repos:.")
+            raise InvalidRequest("Enter a project alias after 'repos:' and after each comma.", log_reason="empty project alias")
         if not description.strip():
-            raise InvalidRequest("Добавьте описание задачи со второй строки.")
+            raise InvalidRequest("Add a task description starting on the second line.", log_reason="missing task description")
         return cls(tuple(dict.fromkeys(aliases)), description)
 
     def projects(self, catalog: dict[str, dict]) -> dict[str, str]:
         selected = {}
         for alias in self.aliases:
             if alias not in catalog:
-                raise InvalidRequest(f"Неизвестный алиас «{alias}».")
+                raise InvalidRequest(f"Unknown project alias '{alias}'.", log_reason="unknown project alias")
             url = catalog[alias].get("url")
             if not isinstance(url, str) or not url.strip():
-                raise InvalidRequest(f"Для алиаса «{alias}» не задан URL.")
+                raise InvalidRequest(f"Project '{alias}' has no URL.", log_reason="project has no URL")
             selected[alias] = url.strip()
         return selected
