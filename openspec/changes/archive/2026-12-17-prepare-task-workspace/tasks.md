@@ -25,3 +25,5 @@
 ## 5. Verify the deployment flow
 
 - [ ] 5.1 Run the full pytest suite and the documented Compose flow in a test forum with one GitHub and one Bitbucket repository. Use a pre-upgrade `NEW` task, observe a missing-setting failure, fix it, issue `/retry` and recreate the service. Verify the final state, persisted checkouts, branches, SHAs and shared OpenSpec change.
+
+Archived with partial deployment acceptance. All 134 pytest tests passed. In the reported Telegram run, the task reached `SPEC_DRAFTING` after a manual `/repos` refresh. Recovery with `/retry` alone is tracked in `fix-preparation-feedback-and-retry`. Persistence of both checkouts, their saved branches and SHAs, and the shared change after recreating the service remains unverified.
