@@ -9,9 +9,9 @@
 
 ## 2. Deliver questions and resume drafting
 
-- [ ] 2.1 Extend durable topic delivery with the current prompt and sent message ID. Queue one message for all questions with the transition to `WAITING_CLARIFICATION`. Test restart before delivery, a failed send, and a second prepared task starting while the first awaits an answer.
-- [ ] 2.2 Route an allowlisted member's reply to the current prompt to the saved thread. Cover replies from another member, stale messages, another topic, unauthorized senders, concurrent answers and replay of the accepted update. Document the reply interaction in the Telegram guide.
-- [ ] 2.3 Update the workspace handoff, upgrade pending notices, and show queued, running, waiting and failed drafting states in the existing topic commands. Extend `/retry` to rerun a failed drafting operation. Verify that preparation retry still works, a drafting retry preserves the workspace, and an ineligible retry leaves the task untouched. Update the help, menu and recovery guide.
+- [x] 2.1 Extend durable topic delivery with the current prompt and sent message ID. Queue one message for all questions with the transition to `WAITING_CLARIFICATION`. Test restart before delivery, a failed send, and a second prepared task starting while the first awaits an answer.
+- [x] 2.2 Route an allowlisted member's reply to the current prompt to the saved thread. Cover replies from another member, stale messages, another topic, unauthorized senders, concurrent answers and replay of the accepted update. Document the reply interaction in the Telegram guide.
+- [x] 2.3 Update the workspace handoff, upgrade pending notices, and show queued, running, waiting and failed drafting states in the existing topic commands. Extend `/retry` to rerun a failed drafting operation. Verify that preparation retry still works, a drafting retry preserves the workspace, and an ineligible retry leaves the task untouched. Update the help, menu and recovery guide.
 
 ## 3. Validate and review numbered revisions
 

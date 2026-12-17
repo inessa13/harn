@@ -14,7 +14,7 @@ Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose
 
 Successful preparation queues the first run. Tasks already prepared when upgrading wait for an allowlisted member to send `/retry` in their topic. Repeating the command or restarting the service preserves the same reservation. Failed preparation still uses the original retry workflow.
 
-The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions and summaries are available to operators in `draft_runs.result` for this stage. To inspect progress, run this query against the orchestrator database.
+The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions go to the task topic. A drafting failure appears in the topic and in `/details`. Fix its cause and send `/retry` to repeat the saved input in the same workspace and session. To inspect progress, run this query against the orchestrator database.
 
 ```sql
 SELECT task_id, run_id, state, thread_id, datetime(deadline, 'unixepoch') AS deadline_utc, result, error

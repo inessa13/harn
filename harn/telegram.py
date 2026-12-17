@@ -129,6 +129,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 incoming = replace(incoming, thread_id=1)
             await handle_command(incoming, settings, store, bot or update.bot, message.message_id)
             return
+        if message.reply_to_message and await store.answer_prompt(incoming, message.reply_to_message.message_id):
+            return
         if not incoming.text.startswith("repos:") and await store.task(incoming.chat_id, incoming.thread_id):
             await store.queue_reply(incoming, CHAT_HINT)
             return

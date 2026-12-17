@@ -206,8 +206,9 @@ async def test_restart_and_collection(ending, error, settings, store, catalog, o
     assert await queue.next_run(now, 600) is None
     if error:
         await handle_update(event(2, "/retry"), settings, store)
-        assert (await store.task(-42, 10)).state == "FAILED"
-        assert await queue.next_run(now, 600) is None
+        assert (await store.task(-42, 10)).state == "SPEC_DRAFTING"
+        retry = await queue.next_run(now, 600)
+        assert retry.input == run.input and retry.resume_thread == thread_id
 
 
 @pytest.mark.asyncio

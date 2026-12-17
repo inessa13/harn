@@ -46,6 +46,34 @@ async def migrate(conn: AsyncConnection) -> None:
     """)
 
 
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS draft_events (
+            id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES draft_runs(run_id),
+            kind TEXT NOT NULL, reply TEXT NOT NULL, message_id INTEGER,
+            next_attempt_at INTEGER DEFAULT 0, UNIQUE(run_id, kind)
+        )
+    """)
+    # Old workers saved the result before removing the container. Adopt only the
+    # latest result for tasks still at the handoff, including already-cleaned runs.
+    rows = (await conn.exec_driver_sql("""
+        SELECT r.run_id, r.task_id, r.result FROM draft_runs r JOIN tasks t ON t.id = r.task_id
+        WHERE t.state = 'SPEC_DRAFTING' AND r.state = 'completed'
+          AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
+    """)).all()
+    for row in rows:
+        result = json.loads(row.result)
+        if "questions" in result:
+            await ask_questions(conn, row.run_id, row.task_id, result["questions"])
+
+
+async def ask_questions(conn: AsyncConnection, run_id: str, task_id: int, questions: list[str]) -> None:
+    await conn.exec_driver_sql("UPDATE tasks SET state = 'WAITING_CLARIFICATION' WHERE id = ?", (task_id,))
+    await conn.exec_driver_sql(
+        "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'question', ?)",
+        (run_id, "\n".join(questions)),
+    )
+
+
 async def enqueue_initial(conn: AsyncConnection, task_id: int) -> bool:
     inserted = await conn.exec_driver_sql(
         "INSERT INTO draft_sessions(task_id) VALUES (?) ON CONFLICT DO NOTHING", (task_id,)
@@ -71,12 +99,12 @@ async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str)
     return bool(inserted.rowcount)
 
 
-async def retry_failed_launch(conn: AsyncConnection, task_id: int) -> bool:
+async def retry_failure(conn: AsyncConnection, task_id: int) -> bool:
     inserted = await conn.exec_driver_sql("""
         INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state)
-        SELECT ?, task_id, input, resume_thread, 'queued' FROM draft_runs
+        SELECT ?, task_id, input, COALESCE(thread_id, resume_thread), 'queued' FROM draft_runs
         WHERE rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
-          AND state = 'failed' AND failed_from = 'reserved'
+          AND state = 'failed'
     """, (uuid4().hex, task_id))
     if inserted.rowcount:
         await conn.exec_driver_sql(
@@ -148,7 +176,15 @@ class DraftQueue:
                 WHERE run_id = ? AND state IN ('reserved', 'launched')
             """, (error, "failed" if error else "completed", json.dumps(result) if result else None,
                   error, run.run_id))
-            if changed.rowcount and error:
+            if not changed.rowcount:
+                return
+            if result and "questions" in result:
+                await ask_questions(conn, run.run_id, run.task_id, result["questions"])
+            if error:
+                await conn.exec_driver_sql(
+                    "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'failure', ?)",
+                    (run.run_id, f"Task #{run.task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
+                )
                 failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
                 await conn.exec_driver_sql(
                     "UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?",

@@ -645,7 +645,7 @@ async def test_upgrade_prepares_original_new_task_without_update(db_path, open_s
     task = await store.task(-42, 12)
     assert (task.id, task.state, task.description, task.projects) == (42, "SPEC_DRAFTING", "Legacy task", urls)
     notice = await store.next_reply(119)
-    assert notice.preparation_event and notice.thread_id == 12 and "workspace is ready" in notice.text
+    assert notice.source == "preparation" and notice.thread_id == 12 and "workspace is ready" in notice.text
     await store.set_next_attempt(notice, None)
     assert await store.next_reply(119) is None
     assert (await store.next_reply(120)).text == "Task #42 registered."

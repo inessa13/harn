@@ -23,7 +23,7 @@ class PendingReply:
     chat_id: int
     thread_id: int
     text: str
-    preparation_event: bool
+    source: str
 
 
 @dataclass(frozen=True)
@@ -42,6 +42,7 @@ class Task:
     created_at: str | None
     failure: ExecutionFailure | None
     drafting: str | None = None
+    prompt_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,13 @@ class Store:
                     )
                 """)
                 await draft_runs.migrate(conn)
+                await conn.exec_driver_sql("""
+                    UPDATE preparation_events AS e SET reply = 'Task #' || task_id || ' · SPEC_DRAFTING' ||
+                        char(10) || CASE WHEN EXISTS (SELECT 1 FROM draft_runs WHERE task_id = e.task_id)
+                            THEN ? ELSE 'The workspace is ready. Use /retry in this topic to start drafting.' END
+                    WHERE next_attempt_at IS NOT NULL AND reply LIKE
+                        '%This version does not start specification drafting automatically.'
+                """, (DRAFTING_NOTICE,))
                 # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
@@ -211,7 +219,10 @@ class Store:
             result = await conn.exec_driver_sql(
                 """SELECT id, state, description, projects, created_at, latest_failure,
                           (SELECT state FROM draft_runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1)
-                          AS drafting
+                          AS drafting,
+                          EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
+                                 AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
+                                                 ORDER BY rowid DESC LIMIT 1)) AS prompt_sent
                    FROM tasks WHERE chat_id = ? AND thread_id = ?""",
                 (chat_id, thread_id),
             )
@@ -219,7 +230,8 @@ class Store:
             if row is None:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
-            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at, failure, row.drafting)
+            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
+                        failure, row.drafting, bool(row.prompt_sent))
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -323,7 +335,7 @@ class Store:
                 )
                 reply = f"Resuming preparation for task #{task.id}."
             elif task.state == "FAILED" and stage == "SPEC_DRAFTING":
-                if await draft_runs.retry_failed_launch(conn, task.id):
+                if await draft_runs.retry_failure(conn, task.id):
                     reply = f"Specification drafting queued again for task #{task.id}."
                 else:
                     reply = f"Task #{task.id} failed during drafting. Use /details to inspect the failure."
@@ -339,6 +351,29 @@ class Store:
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),
             )
+
+    async def answer_prompt(self, message: IncomingMessage, reply_to: int) -> bool:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            task_id = (await conn.exec_driver_sql("""
+                SELECT t.id FROM tasks t JOIN draft_runs r ON r.task_id = t.id
+                JOIN draft_events e ON e.run_id = r.run_id
+                WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_CLARIFICATION'
+                  AND e.kind = 'question' AND e.message_id = ?
+                  AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
+            """, (message.chat_id, message.thread_id, reply_to))).scalar_one_or_none()
+            if task_id is None or not message.text.strip():
+                return False
+            inserted = await conn.exec_driver_sql("""
+                INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
+            """, (message.update_id, task_id, message.chat_id, message.thread_id,
+                  f"Continuing specification drafting for task #{task_id}."))
+            if inserted.rowcount:
+                if not await draft_runs.enqueue_continuation(conn, task_id, message.text):
+                    raise RuntimeError("Current drafting prompt has no resumable session.")
+                await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = ?", (task_id,))
+            return True
 
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
@@ -364,25 +399,31 @@ class Store:
             result = await conn.exec_driver_sql(
                 """
                 SELECT id, chat_id, thread_id, reply, event FROM (
-                    SELECT update_id AS id, chat_id, thread_id, reply, 0 AS event, next_attempt_at
+                    SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at
                     FROM processed_updates WHERE next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 1, e.next_attempt_at
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
+                    WHERE e.next_attempt_at <= ?
+                    UNION ALL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at
+                    FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
                 ) ORDER BY next_attempt_at, event, id LIMIT 1
             """,
-                (now, now),
+                (now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
 
     @staticmethod
     async def _schedule_reply(conn: AsyncConnection, reply: PendingReply, timestamp: int | None) -> None:
-        if reply.preparation_event:
+        if reply.source == "preparation":
             sql = "UPDATE preparation_events SET next_attempt_at = ? WHERE id = ?"
-        else:
+        elif reply.source == "command":
             sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
+        else:
+            sql = "UPDATE draft_events SET next_attempt_at = ? WHERE id = ?"
         await conn.exec_driver_sql(sql, (timestamp, reply.id))
 
     async def set_next_attempt(self, reply: PendingReply, timestamp: int) -> None:
@@ -413,6 +454,11 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            if reply.source not in {"preparation", "command"}:
+                await conn.exec_driver_sql(
+                    "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
+                    (message_id, reply.id),
+                )
             await self._schedule_reply(conn, reply, None)
 
     async def start_cleanup(self, message: IncomingMessage, cutoff: int) -> None:

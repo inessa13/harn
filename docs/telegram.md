@@ -10,10 +10,12 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description and repositories. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
-| `/retry` | Task's dedicated topic | Resume failed preparation, start drafting a task prepared before upgrading, or retry a failed worker launch after fixing its cause. Any allowlisted member can issue the command without arguments. |
+| `/retry` | Task's dedicated topic | Resume failed preparation or specification drafting, or start drafting a task prepared before upgrading. Any allowlisted member can issue the command without arguments. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
 When preparation reaches `SPEC_DRAFTING`, harn queues a notice for the original topic. Newly prepared tasks enter the drafting queue automatically. A task already in `SPEC_DRAFTING` at upgrade waits for `/retry` in its own topic. Repeated commands schedule one initial run. Use `/details` to inspect progress.
+
+In `WAITING_CLARIFICATION`, use Telegram’s Reply action on the bot’s latest question message. Any allowlisted member can answer all questions together. The first accepted answer resumes the task’s saved session. Use `/details` to check whether the prompt is awaiting delivery.
 
 To register a task, send both lines in a single message in its dedicated topic, substituting an alias from `/repos`.
 
