@@ -1,0 +1,161 @@
+# Spec Delta
+
+## Purpose
+
+Authorized forum members can discover usable projects, inspect the task associated with their Telegram topic and clear recent messages from that topic.
+
+## ADDED Requirements
+
+### Requirement: Command discovery
+
+harn SHALL publish `/help`, `/repos`, `/status`, `/details` and `/clearchat` with English descriptions in the configured forum group's command menu. In any topic of that group, including General, `/help` SHALL explain the five commands, where to use them and how to submit a task.
+
+#### Scenario: A member needs their first task
+
+- **WHEN** an authorized member opens the group's command menu and selects `/help` in General
+- **THEN** the five menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
+- **AND** the reply directs the member to a dedicated topic for task registration and inspection
+- **AND** help explains that `/clearchat` removes tracked messages under 48 hours old in a dedicated topic and requires the bot to have deletion rights
+
+### Requirement: Command access and addressing
+
+harn SHALL answer commands only from authorized personal accounts in the configured forum group. It SHALL recognize both a bare slash command and one addressed to this bot, send the reply to its originating topic and leave task records unchanged.
+
+#### Scenario: Addressed command
+
+- **WHEN** an authorized member sends `/help@MyBot` to the bot named MyBot in a dedicated topic
+- **THEN** the member receives the same help in that topic as for `/help`
+
+#### Scenario: Other bot or unauthorized sender
+
+- **WHEN** a command names a different bot, comes from outside the configured group, or comes from an unauthorized sender
+- **THEN** harn stays silent and leaves the task records unchanged
+
+#### Scenario: Unknown command
+
+- **WHEN** an authorized member sends an unrecognized slash command addressed to harn or without a bot name
+- **THEN** the reply identifies it as an unknown command and points to `/help`
+
+### Requirement: Discover available repository aliases
+
+In General and dedicated topics, `/repos` SHALL list the current catalog's project aliases in alphabetical order, including only entries with a nonblank URL. Members SHALL be able to read successive pages of long lists.
+
+#### Scenario: Available and reserved aliases
+
+- **WHEN** a member sends `/repos` and the catalog contains usable aliases `web` and `api` plus a reserved alias with an empty entry
+- **THEN** the reply lists `api` followed by `web` and omits the reserved alias
+
+#### Scenario: A second page is available
+
+- **WHEN** a list spans several pages
+- **THEN** the first reply shows the first page and how to request `/repos 2`
+- **AND** with the same catalog, following successive pages covers each usable alias exactly once
+
+#### Scenario: Empty or unavailable catalog
+
+- **WHEN** a member requests the list and the catalog can be read but contains no usable aliases
+- **THEN** the bot reports that there are no available repositories
+- **WHEN** the catalog cannot be read
+- **THEN** the bot reports a temporary catalog failure and suggests trying again
+
+### Requirement: Inspect the current topic's task
+
+harn SHALL resolve `/status` and `/details` from the task registered in the originating chat and topic. Both commands SHALL work while the catalog is unavailable.
+
+#### Scenario: One-line status
+
+- **WHEN** a member sends `/status` in the topic for task 1 in state `NEW`
+- **THEN** the bot replies with one line, `Task #1 · NEW`
+
+#### Scenario: No task in this topic
+
+- **WHEN** a member sends `/status` or `/details` in a dedicated topic with no task, even if a neighboring topic has one
+- **THEN** the bot explains how to register a task with `repos:` and leaves the topic available for registration
+
+#### Scenario: Task command in General
+
+- **WHEN** a member sends `/status` or `/details` in General
+- **THEN** the bot replies in General with directions to open the task's dedicated topic
+
+### Requirement: Task details from the registration record
+
+`/details` SHALL show the task ID, current state, creation time in UTC, original description and repository aliases saved at registration. When harn has no recorded creation time it SHALL display `Created: unknown`.
+
+#### Scenario: A new registration survives restart
+
+- **WHEN** a task is registered with two projects, another valid request arrives in the same topic, and a member sends `/details` after a restart
+- **THEN** the reply gives the original ID, creation time, description and both original aliases, even if the catalog has since changed
+
+#### Scenario: Existing deployment upgrades
+
+- **WHEN** a member requests details for a task created before timestamps were recorded
+- **THEN** its original details are available and the creation field reads `Created: unknown`
+
+### Requirement: Latest execution failure
+
+`/details` SHALL include the latest recorded execution failure for that task with its stage, repository alias when known, and a member-readable reason. The failure section SHALL appear only when an execution failure has been recorded.
+
+#### Scenario: A later failure replaces the earlier failure
+
+- **WHEN** two execution failures have been recorded for one task and the latest concerns project `api` during verification
+- **THEN** the reply shows the verification stage, `api` and the latest failure reason
+
+#### Scenario: Failure applies to the whole task
+
+- **WHEN** the latest execution failure has a stage and reason but no associated repository
+- **THEN** the reply gives the stage and reason and omits the repository field for that failure
+
+#### Scenario: Only an intake or delivery error occurred
+
+- **WHEN** a registration attempt was rejected or a reply needed redelivery, and the task has no recorded execution failure
+- **THEN** the task details omit the failure section
+
+### Requirement: Recover command replies
+
+harn SHALL queue one reply per accepted command update, preserve pending replies across restarts and retry failed delivery to the original destination.
+
+#### Scenario: Redelivery after a failed send
+
+- **WHEN** a send fails, harn restarts and Telegram redelivers the same command update
+- **THEN** the original queued reply remains available for delivery in the same dedicated topic or General
+- **AND** the duplicate update queues no additional reply
+
+### Requirement: Clear messages in the current dedicated topic
+
+Any allowlisted member SHALL be able to run `/clearchat` in a dedicated topic of the configured group, with or without a registered task. With Telegram deletion rights, harn SHALL clear eligible messages from members and the bot tracked in that topic through the command, including the command itself. The topic, its task and messages sent after the command SHALL remain available.
+
+#### Scenario: Member clears a task topic
+
+- **WHEN** an allowlisted member with an ordinary group account sends `/clearchat` in a topic with tracked messages younger than 48 hours
+- **THEN** harn requests deletion of the eligible tracked messages in that topic and posts a short result there
+- **AND** a neighboring topic retains its messages and `/status` still shows the original task and state
+
+#### Scenario: Dedicated topic without a task
+
+- **WHEN** a member clears a dedicated topic that has messages but no registered task
+- **THEN** the cleanup runs and the topic remains available for its first registration
+
+#### Scenario: General and unauthorized callers
+
+- **WHEN** an allowlisted member sends `/clearchat` in General
+- **THEN** harn directs the member to a dedicated topic and issues no deletion request
+- **WHEN** a sender outside the allowlist or configured group invokes the command
+- **THEN** harn stays silent and issues no deletion request
+
+#### Scenario: History outside the deletion window
+
+- **WHEN** a topic also contains messages from before tracking began, messages at least 48 hours old or the topic-creation service message
+- **THEN** those messages remain and the result describes the cleanup as covering eligible tracked messages
+
+#### Scenario: Missing permissions or partial cleanup
+
+- **WHEN** the bot lacks the `can_delete_messages` right
+- **THEN** it reports the required permission in the topic and leaves the conversation intact
+- **WHEN** Telegram rejects part of a cleanup after some eligible messages have been processed
+- **THEN** the result identifies the partial cleanup without claiming the entire history was cleared
+
+#### Scenario: A cleanup is retried after restart
+
+- **WHEN** harn restarts during cleanup and the command update is redelivered after new messages arrive
+- **THEN** harn finishes the original selection and queues one result for the command
+- **AND** later messages and other topics stay outside the selection
