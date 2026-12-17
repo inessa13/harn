@@ -27,11 +27,13 @@ log = logging.getLogger(__name__)
 RUN_SECONDS = 30 * 60
 
 
-def codex_command(run: Run, model: str) -> list[str]:
+def codex_command(run: Run) -> list[str]:
+    if run.model is None:
+        raise DraftError("The drafting reservation has no saved model.")
     command = ["exec", "--sandbox", "danger-full-access"]
     if run.resume_thread:
         command.append("resume")
-    command.extend(["--json", "--skip-git-repo-check", "--ignore-user-config", "-m", model,
+    command.extend(["--json", "--skip-git-repo-check", "--ignore-user-config", "-m", run.model,
                     "-c", 'model_provider="harn"', "-c", 'model_providers.harn.name="harn"',
                     "-c", 'model_providers.harn.base_url="http://model-proxy:8080/v1"',
                     "-c", 'model_providers.harn.wire_api="responses"'])
@@ -89,7 +91,7 @@ class RuntimeRunner:
         image = self.settings.worker_image
         try:
             return self.client.containers.create(
-                image, codex_command(run, self.settings.draft_model),
+                image, codex_command(run),
                 name=f"harn-draft-{run.run_id}", network=network,
                 mounts=mounts, read_only=True,
                 user=f"{os.getuid()}:{os.getgid()}", cap_drop=["ALL"],
@@ -213,7 +215,7 @@ async def run_drafting(settings: Settings, store: Store) -> None:
                 break
             except BlockingIOError:
                 await asyncio.sleep(1)
-        await schedule(settings, DraftQueue(store.engine))
+        await schedule(settings, DraftQueue(store.engine, settings))
 
 
 async def publish_review(settings: Settings, queue: DraftQueue, run_id: str, task_id: int,

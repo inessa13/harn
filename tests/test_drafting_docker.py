@@ -7,11 +7,11 @@ import os
 import sqlite3
 import subprocess
 from contextlib import ExitStack
-from pathlib import Path
 from io import BytesIO
+from pathlib import Path
 from time import time
-from zipfile import ZipFile
 from uuid import uuid4
+from zipfile import ZipFile
 
 import docker
 import pytest
@@ -32,6 +32,8 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     ensure_scaffold(root, 1)
     fixture_change = write_change(tmp_path / "fixture", 1)
     files = {p.relative_to(fixture_change).as_posix(): p.read_text() for p in fixture_change.rglob("*.md")}
+    settings.draft_models = (settings.draft_model, "gpt-5.4")
+    files["notes/review.txt"] = "Review from Telegram 🌍\n" * 100
     bases = {}
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
@@ -50,7 +52,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     with sqlite3.connect(db_path) as db:
         db.execute("UPDATE tasks SET state='SPEC_DRAFTING' WHERE id=1")
     await handle_update(event(2, "/retry"), settings, store)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 120)
     client = docker.from_env()
     with ExitStack() as stack:
@@ -70,7 +72,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             stack.callback(container.remove, force=True)
             container.start()
 
-        service("upstream", ["python", "-c", fixture], {"DRAFT_FILES": json.dumps(files)})
+        service("upstream", ["python", "-c", fixture], {
+            "DRAFT_FILES": json.dumps(files),
+            "DRAFT_MODELS": json.dumps(settings.available_models),
+        })
         service("model-proxy", ["python", "-m", "harn.model_proxy"], {
             "OPENAI_API_KEY": "upstream-test-key", "MODEL_RESPONSES_URL": "http://upstream:8080/v1/responses",
         })
@@ -110,6 +115,8 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             await process_run(queue, runtime, run)
             container = runtime.find(run)
             assert container is not None
+            command = container.attrs["Config"]["Cmd"]
+            assert command[command.index("-m") + 1] == settings.available_models[bool(turn)]
             assert "OPENAI_API_KEY" not in str(container.attrs["Config"]["Env"])
             assert container.attrs["HostConfig"]["ReadonlyRootfs"]
             binds = {m["Destination"]: m["RW"] for m in container.attrs["Mounts"] if m["Type"] == "bind"}
@@ -122,17 +129,21 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 assert container.status == "running"
                 await store.engine.dispose()
                 store = await open_store()
-                queue = DraftQueue(store.engine)
+                queue = DraftQueue(store.engine, settings)
                 recovered = await queue.next_run(int(time()), 120)
                 assert recovered.run_id == run.run_id and recovered.state == "launched"
                 assert runtime.find(recovered).id == container.id
+                # The running worker keeps the initial model. The clarification
+                # and feedback continuations reserve the forum's new selection.
+                assert await store.select_model(3, settings.chat_id, settings.available_models[1])
+                assert recovered.model == settings.draft_model
             async with asyncio.timeout(90):
                 while container.status != "exited":
                     await asyncio.sleep(0.2)
                     container.reload()
             await store.engine.dispose()
             store = await open_store()
-            queue = DraftQueue(store.engine)
+            queue = DraftQueue(store.engine, settings)
             launched = await queue.next_run(int(time()), 120)
             assert launched.run_id == run.run_id
             await process_run(queue, runtime, launched)
@@ -146,27 +157,58 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             assert runtime.find(run) is None
             if run.resume_thread:
                 assert run.resume_thread == thread
+            while (await store.next_reply(int(time()))).source == "command":
+                await deliver_one(bot, store)
             bot.send_message.return_value = event(810 + turn).message
-            bot.send_document.return_value = event(820 + turn).message
-            # Reopen SQLite between the first outbound item and the rest of this turn.
+            # Reopen SQLite after delivering the summary and before delivering its card.
             await deliver_one(bot, store)
             await store.engine.dispose()
             store = await open_store()
-            queue = DraftQueue(store.engine)
+            queue = DraftQueue(store.engine, settings)
+            bot.send_message.return_value = event(820 + turn).message
             while await deliver_one(bot, store):
                 pass
+            if turn:
+                delivery = bot.send_message.await_args.kwargs
+                read, approve = delivery["reply_markup"].inline_keyboard[0]
+                reader_id = 840 + turn
+                bot.send_message.return_value = event(reader_id).message
+                await handle_update(approval_event(10 + turn, read.callback_data, message_id=820 + turn, topic=10),
+                                    settings, store, bot)
+                listing = bot.send_message.await_args.kwargs
+                path = "design.md" if turn == 2 else "notes/review.txt"
+                file = next(item for row in listing["reply_markup"].inline_keyboard for item in row if path in item.text)
+                # Reading must use the saved bytes even with different source files on disk.
+                (root / "openspec/changes/task-1" / path).write_text("Edited in the workspace")
+                await handle_update(approval_event(20 + turn, file.callback_data, message_id=reader_id, topic=10),
+                                    settings, store, bot)
+                page = bot.edit_message_text.await_args.kwargs
+                assert page["message_id"] == reader_id
+                if turn == 1:
+                    assert "Review from Telegram 🌍" in page["text"]
+                    next_page = next(item for row in page["reply_markup"].inline_keyboard for item in row
+                                     if item.text == "Next")
+                    await handle_update(approval_event(31, next_page.callback_data, message_id=reader_id, topic=10),
+                                        settings, store, bot)
+                    assert "2/2" in bot.edit_message_text.await_args.kwargs["text"]
+
             if turn == 2:
-                delivery = bot.send_document.await_args.kwargs
-                data = delivery["document"].data
+                with sqlite3.connect(db_path) as db:
+                    data, digest = db.execute("SELECT archive, sha256 FROM draft_revisions WHERE revision=2").fetchone()
+                assert digest in delivery["text"] and digest == hashlib.sha256(data).hexdigest()
                 with ZipFile(BytesIO(data)) as archive:
-                    assert b"rollback instructions" in archive.read("design.md")
-                key = delivery["reply_markup"].inline_keyboard[0][0].callback_data
+                    assert "rollback instructions" in page["text"]
+                    assert page["text"].split("\n\n", 2)[2] == archive.read("design.md").decode()
                 await handle_update(approval_event(8, first_key, message_id=821, topic=10), settings, store, bot)
                 assert (await store.task(-42, 10)).state == "WAITING_APPROVAL"
-                await handle_update(approval_event(9, key, message_id=822, topic=10), settings, store, bot)
+                approval = approval_event(9, approve.callback_data, message_id=822, topic=10)
+                await handle_update(approval, settings, store, bot)
+                await store.engine.dispose()
+                store = await open_store()
+                await handle_update(approval, settings, store, bot)
                 with sqlite3.connect(db_path) as db:
-                    assert db.execute("SELECT task_id, revision, sha256 FROM draft_approvals").fetchall() == [
-                        (1, 2, hashlib.sha256(data).hexdigest())]
+                    assert db.execute("SELECT task_id, revision, sha256 FROM draft_approvals").fetchall() == [(1, 2, digest)]
+                    assert db.execute("SELECT DISTINCT thread_id FROM draft_runs").fetchall() == [(thread,)]
                 assert (await store.task(-42, 10)).state == "RECORDING_SPEC"
                 assert await store.project_bases(1) == bases
                 for alias, base in bases.items():
@@ -175,7 +217,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                     assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout)
             else:
                 if turn:
-                    first_key = bot.send_document.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                    first_key = approve.callback_data
                 reply_to = 821 if turn else 810
                 answer = "Add rollback instructions" if turn else "Use the release branch"
                 await handle_update(event(4 + turn, answer, reply_to_message=event(reply_to).message),

@@ -12,6 +12,7 @@ COMMANDS = [
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
     BotCommand(command="retry", description="Retry failed preparation or drafting, or start a pre-upgrade draft"),
+    BotCommand(command="model", description="Show the forum model or choose it in General"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
 TEXT_LIMIT = 4096
@@ -24,6 +25,7 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "send /retry in the task's topic. Repeated requests queue one run for that task. "
     "If drafting failed, fix the cause and send /retry in the same topic. "
     "Reply to the current clarification message to continue drafting. "
+    "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
     "It covers tracked messages under 48 hours old, through the command. "
     "Messages from before tracking began are untracked and stay in the topic. The bot needs the Delete messages "
@@ -95,9 +97,9 @@ def task_details(task: Task) -> str:
         }
         fields.append(messages[task.drafting])
     if task.state == "WAITING_APPROVAL":
-        if task.snapshot_sent:
-            fields.append(f"Review the archive for v{task.revision}. Choose Approve v{task.revision} "
-                          "or reply to this revision with requested edits.")
+        if task.card_sent:
+            fields.append(f"Open Read v{task.revision} on the review card or reply to the card or summary with requested edits. "
+                          "The card offers approval when all files are readable.")
         else:
             fields.append(f"Revision v{task.revision} is waiting for delivery to this topic.")
     if task.state == "WAITING_CLARIFICATION":

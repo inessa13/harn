@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from .config import Settings
 from .revisions import Snapshot, binding
 
 
@@ -32,7 +33,7 @@ def parse_result(message: str | None) -> dict:
     raise DraftError("Codex must return clarification questions or a draft summary.")
 
 
-async def migrate(conn: AsyncConnection) -> None:
+async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS draft_sessions (
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id), thread_id TEXT
@@ -43,7 +44,7 @@ async def migrate(conn: AsyncConnection) -> None:
             run_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES draft_sessions(task_id),
             input TEXT NOT NULL, resume_thread TEXT, state TEXT NOT NULL,
             deadline INTEGER, thread_id TEXT, result TEXT, error TEXT, failed_from TEXT,
-            cleaned INTEGER NOT NULL DEFAULT 0
+            cleaned INTEGER NOT NULL DEFAULT 0, model TEXT
         )
     """)
     columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(draft_runs)")}
@@ -58,6 +59,14 @@ async def migrate(conn: AsyncConnection) -> None:
                 'Check the task workspace bind paths.'
             )
         """)
+    if "model" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE draft_runs ADD COLUMN model TEXT")
+    await conn.exec_driver_sql("""
+        UPDATE draft_runs SET model = ? WHERE model IS NULL AND state IN ('reserved', 'launched')
+    """, (legacy_model,))
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS forum_models (chat_id INTEGER PRIMARY KEY, model TEXT NOT NULL)
+    """)
     await conn.exec_driver_sql("""
         CREATE INDEX IF NOT EXISTS draft_history ON draft_runs(task_id)
     """)
@@ -93,6 +102,25 @@ async def migrate(conn: AsyncConnection) -> None:
             PRIMARY KEY(task_id, revision),
             FOREIGN KEY(task_id, revision) REFERENCES draft_revisions(task_id, revision)
         )
+    """)
+    await conn.exec_driver_sql("""
+        INSERT INTO draft_events(run_id, kind, reply)
+        SELECT v.run_id, 'card', '' FROM draft_revisions v
+        JOIN draft_events e ON e.run_id = v.run_id AND e.kind = 'snapshot'
+        JOIN tasks t ON t.id = v.task_id
+        WHERE t.state = 'WAITING_APPROVAL'
+          AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+        ON CONFLICT(run_id, kind) DO NOTHING
+    """)
+    await conn.exec_driver_sql("""
+        INSERT INTO draft_events(run_id, kind, reply)
+        SELECT run_id, 'retire', '' FROM draft_events
+        WHERE kind = 'snapshot' AND message_id IS NOT NULL
+        ON CONFLICT(run_id, kind) DO NOTHING
+    """)
+    await conn.exec_driver_sql("""
+        UPDATE draft_events SET next_attempt_at = NULL
+        WHERE kind = 'snapshot' AND next_attempt_at IS NOT NULL
     """)
     # Old workers saved the result before removing the container. Adopt only the
     # latest result for tasks still at the handoff, including already-cleaned runs.
@@ -171,6 +199,13 @@ async def retry_failure(conn: AsyncConnection, task_id: int) -> bool:
     return bool(inserted.rowcount)
 
 
+async def effective_model(conn: AsyncConnection, chat_id: int, settings: Settings) -> str:
+    selected = (await conn.exec_driver_sql(
+        "SELECT model FROM forum_models WHERE chat_id = ?", (chat_id,),
+    )).scalar_one_or_none()
+    return selected if selected in settings.available_models else settings.draft_model
+
+
 @dataclass(frozen=True)
 class Run:
     run_id: str
@@ -181,32 +216,35 @@ class Run:
     deadline: int
     projects: list[str]
     thread_id: str | None
+    model: str | None
 
 
 class DraftQueue:
-    def __init__(self, engine: AsyncEngine):
+    def __init__(self, engine: AsyncEngine, settings: Settings):
         self.engine = engine
+        self.settings = settings
 
     async def next_run(self, now: int, timeout: int) -> Run | None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             # Finish cleanup after a crash before claiming the next workspace.
             row = (await conn.exec_driver_sql("""
-                SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects, r.thread_id
+                SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects, r.thread_id, r.model, t.chat_id
                 FROM draft_runs r JOIN tasks t ON r.task_id = t.id
                 WHERE r.cleaned = 0 ORDER BY r.state = 'queued', r.rowid LIMIT 1
             """)).one_or_none()
             if row is None:
                 return None
-            state, deadline = row.state, row.deadline
+            state, deadline, model = row.state, row.deadline, row.model
             if state == "queued":
                 state, deadline = "reserved", now + timeout
+                model = await effective_model(conn, row.chat_id, self.settings)
                 await conn.exec_driver_sql(
-                    "UPDATE draft_runs SET state = ?, deadline = ? WHERE run_id = ?",
-                    (state, deadline, row.run_id),
+                    "UPDATE draft_runs SET state = ?, deadline = ?, model = ? WHERE run_id = ?",
+                    (state, deadline, model, row.run_id),
                 )
             return Run(row.run_id, row.task_id, row.input, row.resume_thread, state,
-                       deadline, list(json.loads(row.projects)), row.thread_id)
+                       deadline, list(json.loads(row.projects)), row.thread_id, model)
 
     async def launched(self, run: Run) -> None:
         async with self.engine.begin() as conn:
@@ -270,7 +308,7 @@ class DraftQueue:
                 await conn.exec_driver_sql(
                     "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)",
                     [(run_id, "summary", f"Task #{task_id} · revision v{revision}\n{summary}"),
-                     (run_id, "snapshot", f"Task #{task_id} · revision v{revision}\nSHA-256: {digest}")],
+                     (run_id, "card", "")],
                 )
             if error:
                 await record_failure(conn, run_id, task_id, error)

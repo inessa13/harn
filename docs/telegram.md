@@ -11,6 +11,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description and repositories. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation or specification drafting, or start drafting a task prepared before upgrading. Any allowlisted member can issue the command without arguments. |
+| `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
 When preparation reaches `SPEC_DRAFTING`, harn queues a notice for the original topic. Newly prepared tasks enter the drafting queue automatically. A task already in `SPEC_DRAFTING` at upgrade waits for `/retry` in its own topic. Repeated commands schedule one initial run. Use `/details` to inspect progress.
@@ -28,22 +29,50 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 ## Review a specification
 
-In `WAITING_APPROVAL`, the bot posts a numbered summary and a ZIP in the original topic. Open the ZIP to read every file using its relative path. The document caption includes the SHA-256 of the downloadable bytes. For changes, use Telegram’s Reply action on the current summary or ZIP after the ZIP arrives. The first accepted feedback withdraws that revision’s approval control and continues its Codex session. The revised files arrive with the next version number. A restart resumes pending delivery from SQLite.
+In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with the snapshot's SHA-256. Tap **Read vN** to open the relative paths in a separate message in the same topic. Tap a file to read it. **Previous**, **Next** and **Files** update that message in place. **Previous revision** in the file list opens the preceding saved revision, including ones originally sent as ZIP files.
 
-Any allowlisted member can select **Approve vN** on the current archive. harn records its SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. This approval covers all files in that ZIP across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome.
+To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
+
+Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. A restart resumes pending delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
 
 ## Verify approval in a test forum
 
-1. Use a dedicated topic with a prepared GitHub and Bitbucket task. Ask for a clarification before drafting in the task description. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
-2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and ZIP.
-3. Reply to v1 with one specific edit. Check that the v1 button expires. Restart during delivery of v2 and download the v2 ZIP. Verify the requested edit in the archive.
-4. Select **Approve v2**, then use `/status` to check for `RECORDING_SPEC`. Compare the caption and the digest from `sha256sum task-2-v2.zip` with the SQLite approval. Substitute the actual task ID and file name.
+1. Use a dedicated topic with an existing prepared GitHub and Bitbucket task. In the task description, ask for clarification before drafting and request a UTF-8 file long enough to span several pages. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
+2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
+3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
+4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
+5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `RECORDING_SPEC`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
+
+Substitute the actual task ID and the path read in Telegram in this check.
 
 ```sh
-docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id=2" > approval-check.txt
+docker compose exec -T harn python - 2 design.md <<'PYTHON'
+import hashlib
+import sqlite3
+import sys
+from io import BytesIO
+from zipfile import ZipFile
+
+task_id = int(sys.argv[1])
+with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
+    approval, = db.execute(
+        "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id = ?", (task_id,)
+    ).fetchall()
+    snapshot, digest = db.execute(
+        "SELECT archive, sha256 FROM draft_revisions WHERE task_id = ? AND revision = ?", (task_id, approval[0])
+    ).fetchone()
+    assert approval[0] == 2 and hashlib.sha256(snapshot).hexdigest() == digest == approval[1]
+    threads = db.execute("SELECT DISTINCT thread_id FROM draft_runs WHERE task_id = ?", (task_id,)).fetchall()
+    assert len(threads) == 1 and threads[0][0]
+    print("Approval", approval)
+    print("Codex thread", threads[0][0])
+    print("Project bases", db.execute("SELECT alias, sha FROM project_bases WHERE task_id = ?", (task_id,)).fetchall())
+with ZipFile(BytesIO(snapshot)) as archive:
+    print(archive.read(sys.argv[2]).decode("utf-8"))
+PYTHON
 ```
 
-The task should have one approval, one Codex thread across all runs, and both original project bases. On an upgrade with an already completed summary, harn validates and publishes v1 automatically. The clarification step can be exercised in a separate test topic.
+Check that both registrations and base SHAs match step 1 and that `git status --porcelain` is empty in both checkouts. For a task upgraded during ZIP review, check that the card has the original revision number and SHA-256 and that the old ZIP button cannot approve it. The migration should add no drafting run.
 
 ## Verify intake in a test forum group
 

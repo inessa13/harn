@@ -38,13 +38,13 @@ async def test_upgrade_does_not_dispatch_until_topic_retry(db_path, open_store, 
         bases = db.execute("SELECT * FROM project_bases ORDER BY task_id, alias").fetchall()
 
     store = await open_store()
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     assert await queue.next_run(100, 40) is None
     await asyncio.gather(*(handle_update(event(n, "/retry"), settings, store) for n in (1, 2)))
     await store.engine.dispose()
     store = await open_store()
     await handle_update(event(1, "/retry"), settings, store)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     runs = await asyncio.gather(queue.next_run(100, 40), queue.next_run(105, 40))
     assert runs[0] == runs[1]
     assert runs[0].task_id == 1 and runs[0].input == "Draft 1" and runs[0].projects == ["api", "ui"]
@@ -95,7 +95,7 @@ def test_rejects_invalid_draft(message):
 async def test_missing_docker_resource_names_the_setting(resource, store, settings, catalog, monkeypatch):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 100)
     client = Mock()
     client.containers.get.side_effect = NotFound("container missing")
@@ -117,7 +117,7 @@ async def test_missing_docker_resource_names_the_setting(resource, store, settin
 async def test_retry_old_failed_launch_after_upgrade(settings, store, open_store, catalog, db_path):
     await handle_update(event(1, thread_id=55), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(100, 20)
     reason = "The configured drafting image or network is missing."
     await queue.finish(run, error=reason)
@@ -133,7 +133,7 @@ async def test_retry_old_failed_launch_after_upgrade(settings, store, open_store
     await handle_update(event(2, "/retry", thread_id=55), settings, store)
     task = await store.task(-42, 55)
     assert task.state == "SPEC_DRAFTING" and task.failure is None
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     cleanup = await queue.next_run(500, 20)
     assert cleanup.run_id == run.run_id and cleanup.state == "failed"
     await queue.cleaned(cleanup)
@@ -153,7 +153,7 @@ async def test_retry_old_failed_launch_after_upgrade(settings, store, open_store
 async def test_restart_and_collection(ending, error, settings, store, catalog, open_store, db_path):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     now = int(time())
     run = await queue.next_run(now, 600)
     thread_id = str(uuid4())
@@ -167,7 +167,7 @@ async def test_restart_and_collection(ending, error, settings, store, catalog, o
     container.logs.return_value = output(thread_id, '{"questions":["Which branch?"]}')
     runtime.find.return_value = container
     await store.engine.dispose()
-    queue = DraftQueue((await open_store()).engine)
+    queue = DraftQueue((await open_store()).engine, settings)
     run = await queue.next_run(now, 600)
     assert run.state == "launched"
     await process_run(queue, runtime, run)
@@ -189,7 +189,7 @@ async def test_restart_and_collection(ending, error, settings, store, catalog, o
     await process_run(queue, runtime, run)
     container.remove.assert_not_called()
     await store.engine.dispose()
-    queue = DraftQueue((await open_store()).engine)
+    queue = DraftQueue((await open_store()).engine, settings)
     await process_run(queue, runtime, await queue.next_run(now, 600))
     if ending == "timeout":
         container.stop.assert_called()
@@ -216,7 +216,7 @@ async def test_restart_and_collection(ending, error, settings, store, catalog, o
 async def test_lost_create_response_reuses_container(store, settings, catalog):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 100)
     runtime = Mock()
     runtime.find.return_value = None
@@ -238,7 +238,7 @@ async def test_scheduler_reports_retry_cause_and_recovers(store, settings, catal
 
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 100)
     busy = OperationalError("UPDATE ...", ("private task data",), sqlite3.OperationalError("database is locked"))
     monkeypatch.setattr(queue, "next_run", AsyncMock(side_effect=[

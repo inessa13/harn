@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -11,8 +10,9 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from . import draft_runs
+from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
-from .revisions import binding
+from .revisions import RevisionError, binding, snapshot_files
 
 
 log = logging.getLogger(__name__)
@@ -26,6 +26,7 @@ class PendingReply:
     thread_id: int
     text: str
     source: str
+    markup: str | None = None
 
 
 @dataclass(frozen=True)
@@ -46,7 +47,7 @@ class Task:
     drafting: str | None = None
     prompt_sent: bool = False
     revision: int | None = None
-    snapshot_sent: bool = False
+    card_sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ class Store:
         self.engine = engine
 
     @classmethod
-    async def open(cls, path: Path) -> Store:
+    async def open(cls, path: Path, *, legacy_model: str = DEFAULT_DRAFT_MODEL) -> Store:
         path.parent.mkdir(parents=True, exist_ok=True)
         engine = create_async_engine(URL.create("sqlite+aiosqlite", database=str(path)))
         try:
@@ -126,7 +127,13 @@ class Store:
                         UNIQUE (task_id, attempt)
                     )
                 """)
-                await draft_runs.migrate(conn)
+                await draft_runs.migrate(conn, legacy_model)
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS revision_readers (
+                        task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
+                        PRIMARY KEY(task_id, message_id)
+                    )
+                """)
                 await conn.exec_driver_sql("""
                     UPDATE preparation_events AS e SET reply = 'Task #' || task_id || ' · SPEC_DRAFTING' ||
                         char(10) || CASE WHEN EXISTS (SELECT 1 FROM draft_runs WHERE task_id = e.task_id)
@@ -145,6 +152,9 @@ class Store:
                         next_attempt_at INTEGER DEFAULT 0
                     )
                 """)
+                columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(processed_updates)")}
+                if "markup" not in columns:
+                    await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -228,9 +238,9 @@ class Store:
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
                                                  ORDER BY rowid DESC LIMIT 1)) AS prompt_sent,
                           (SELECT MAX(revision) FROM draft_revisions WHERE task_id = tasks.id) AS revision,
-                          EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'snapshot' AND e.message_id IS NOT NULL
+                          EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'card' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
-                                                 ORDER BY rowid DESC LIMIT 1)) AS snapshot_sent
+                                                 ORDER BY rowid DESC LIMIT 1)) AS card_sent
                    FROM tasks WHERE chat_id = ? AND thread_id = ?""",
                 (chat_id, thread_id),
             )
@@ -239,7 +249,7 @@ class Store:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
             return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
-                        failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.snapshot_sent))
+                        failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent))
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -368,9 +378,7 @@ class Store:
                 JOIN draft_events e ON e.run_id = r.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND e.message_id = ?
                   AND ((t.state = 'WAITING_CLARIFICATION' AND e.kind = 'question')
-                    OR (t.state = 'WAITING_APPROVAL' AND e.kind IN ('summary','snapshot')
-                        AND EXISTS (SELECT 1 FROM draft_events s WHERE s.run_id = r.run_id
-                                    AND s.kind = 'snapshot' AND s.message_id IS NOT NULL)))
+                    OR (t.state = 'WAITING_APPROVAL' AND e.kind IN ('summary','card')))
                   AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
             """, (message.chat_id, message.thread_id, reply_to))).first()
             if prompt is None or not message.text.strip():
@@ -392,18 +400,43 @@ class Store:
     @staticmethod
     async def retire_button(conn: AsyncConnection, run_id: str) -> None:
         await conn.exec_driver_sql(
-            "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'retire', '')", (run_id,)
+            "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'retire_card', '') ON CONFLICT(run_id, kind) DO NOTHING", (run_id,)
         )
 
     async def revision_delivery(self, event_id: int):
         async with self.engine.connect() as conn:
             return (await conn.exec_driver_sql("""
-                SELECT v.task_id, v.revision, v.approval_key, s.message_id,
-                       CASE WHEN e.kind = 'snapshot' THEN v.archive END AS archive
+                SELECT v.task_id, v.revision, v.approval_key, v.sha256, v.archive, target.message_id,
+                       (t.state = 'WAITING_APPROVAL'
+                        AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+                        AND NOT EXISTS (SELECT 1 FROM draft_approvals a
+                                        WHERE a.task_id = v.task_id AND a.revision = v.revision)) AS pending
                 FROM draft_events e JOIN draft_revisions v ON v.run_id = e.run_id
-                JOIN draft_events s ON s.run_id = v.run_id AND s.kind = 'snapshot'
+                JOIN tasks t ON t.id = v.task_id
+                JOIN draft_events target ON target.run_id = v.run_id
+                    AND target.kind = CASE WHEN e.kind = 'retire' THEN 'snapshot' ELSE 'card' END
                 WHERE e.id = ?
             """, (event_id,))).one()
+
+    async def read_revision(self, chat_id: int, topic: int, message_id: int, key: str, *, opening: bool):
+        async with self.engine.connect() as conn:
+            return (await conn.exec_driver_sql("""
+                SELECT v.*, (SELECT approval_key FROM draft_revisions p WHERE p.task_id = v.task_id
+                             AND p.revision < v.revision ORDER BY p.revision DESC LIMIT 1) AS previous_key
+                FROM draft_revisions v JOIN tasks t ON t.id = v.task_id
+                WHERE t.chat_id = ? AND t.thread_id = ? AND v.approval_key = ?
+                  AND ((? AND EXISTS (SELECT 1 FROM draft_events
+                                      WHERE run_id = v.run_id AND kind = 'card' AND message_id = ?))
+                    OR (NOT ? AND EXISTS (SELECT 1 FROM revision_readers
+                                          WHERE task_id = t.id AND message_id = ?)))
+            """, (chat_id, topic, key, opening, message_id, opening, message_id))).first()
+
+    async def track_reader(self, task_id: int, chat_id: int, topic: int, message_id: int, sent_at: int) -> None:
+        async with self.engine.begin() as conn:
+            await self._track(conn, chat_id, topic, message_id, sent_at)
+            await conn.exec_driver_sql("""
+                INSERT INTO revision_readers(task_id, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING
+            """, (task_id, message_id))
 
     async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
                       message_id: int, key: str) -> bool:
@@ -413,13 +446,16 @@ class Store:
                 SELECT v.task_id, v.revision, v.run_id, v.sha256, v.archive FROM draft_revisions v
                 JOIN tasks t ON t.id = v.task_id JOIN draft_events e ON e.run_id = v.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
-                  AND e.kind = 'snapshot' AND e.message_id = ? AND v.approval_key = ?
+                  AND e.kind = 'card' AND e.message_id = ? AND v.approval_key = ?
                   AND v.revision = (SELECT MAX(revision) FROM draft_revisions WHERE task_id = t.id)
                   AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
             """, (chat_id, topic, message_id, key))).first()
             if review is None or binding(review.run_id, review.revision, review.sha256) != key:
                 return False
-            if hashlib.sha256(review.archive).hexdigest() != review.sha256:
+            try:
+                if None in snapshot_files(review.archive, review.sha256).values():
+                    return False
+            except RevisionError:
                 return False
             inserted = await conn.exec_driver_sql("""
                 INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
@@ -445,34 +481,56 @@ class Store:
             )
             return result.first() is not None
 
-    async def queue_reply(self, message: IncomingMessage, text: str) -> None:
+    async def forum_model(self, chat_id: int, settings: Settings) -> str:
+        async with self.engine.connect() as conn:
+            return await draft_runs.effective_model(conn, chat_id, settings)
+
+    async def select_model(self, update_id: int, chat_id: int, model: str) -> bool:
+        async with self.engine.begin() as conn:
+            inserted = await conn.exec_driver_sql("""
+                INSERT INTO processed_updates(update_id, chat_id, thread_id, reply, next_attempt_at)
+                VALUES (?, ?, 1, '', NULL) ON CONFLICT(update_id) DO NOTHING
+            """, (update_id, chat_id))
+            if not inserted.rowcount:
+                return False
+            await conn.exec_driver_sql("""
+                INSERT INTO forum_models(chat_id, model) VALUES (?, ?)
+                ON CONFLICT(chat_id) DO UPDATE SET model = excluded.model
+            """, (chat_id, model))
+            return True
+
+    async def queue_reply(self, message: IncomingMessage, text: str, *, markup: str | None = None) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
                 """
-                INSERT INTO processed_updates (update_id, chat_id, thread_id, reply)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO processed_updates (update_id, chat_id, thread_id, reply, markup)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(update_id) DO NOTHING
             """,
-                (message.update_id, message.chat_id, message.thread_id or 1, text),
+                (message.update_id, message.chat_id, message.thread_id or 1, text, markup),
             )
 
     async def next_reply(self, now: int) -> PendingReply | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
                 """
-                SELECT id, chat_id, thread_id, reply, event FROM (
-                    SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at
+                SELECT id, chat_id, thread_id, reply, event, markup FROM (
+                    SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at, markup
                     FROM processed_updates WHERE next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at, NULL
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at, NULL
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
-                    WHERE e.next_attempt_at <= ? AND (e.kind != 'snapshot' OR EXISTS (
-                        SELECT 1 FROM draft_events summary WHERE summary.run_id = r.run_id
-                        AND summary.kind = 'summary' AND summary.message_id IS NOT NULL))
+                    WHERE e.next_attempt_at <= ?
+                      AND (e.kind != 'card' OR EXISTS (
+                          SELECT 1 FROM draft_events summary WHERE summary.run_id = r.run_id
+                          AND summary.kind = 'summary' AND summary.message_id IS NOT NULL))
+                      AND (e.kind != 'retire_card' OR EXISTS (
+                          SELECT 1 FROM draft_events card WHERE card.run_id = r.run_id
+                          AND card.kind = 'card' AND card.message_id IS NOT NULL))
                 ) ORDER BY next_attempt_at, event, id LIMIT 1
             """,
                 (now, now, now),
@@ -577,8 +635,12 @@ class Store:
                         SELECT r.run_id FROM tasks t JOIN draft_runs r ON r.task_id = t.id
                         WHERE t.chat_id = ? AND t.thread_id = ?
                           AND ((t.state = 'WAITING_CLARIFICATION' AND draft_events.kind = 'question')
-                            OR (t.state = 'WAITING_APPROVAL' AND draft_events.kind IN ('summary','snapshot')))
+                            OR (t.state = 'WAITING_APPROVAL' AND draft_events.kind IN ('summary','card')))
                         ORDER BY r.rowid DESC LIMIT 1)
+                """, [(message_id, job.chat_id, job.thread_id) for message_id in ids])
+                await conn.exec_driver_sql("""
+                    DELETE FROM revision_readers WHERE message_id = ? AND task_id = (
+                        SELECT id FROM tasks WHERE chat_id = ? AND thread_id = ?)
                 """, [(message_id, job.chat_id, job.thread_id) for message_id in ids])
                 await conn.exec_driver_sql(
                     "DELETE FROM topic_messages WHERE chat_id = ? AND thread_id = ? AND message_id = ?",

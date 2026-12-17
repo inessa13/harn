@@ -25,7 +25,7 @@ async def main() -> None:
         raise SystemExit(2) from None
 
     async with Bot(settings.bot_token.get_secret_value()) as bot:
-        store = await Store.open(settings.database_path)
+        store = await Store.open(settings.database_path, legacy_model=settings.draft_model)
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))

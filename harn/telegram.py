@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from dataclasses import replace
+from hashlib import sha256
 from time import time
 
 from aiogram import Bot
@@ -11,7 +12,15 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import BotCommandScopeChat, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
+from aiogram.types import (
+    BotCommandScopeChat,
+    BufferedInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    Update,
+)
 from sqlalchemy.exc import OperationalError
 
 from .catalog import CatalogUnavailable, load_catalog
@@ -21,6 +30,8 @@ from .commands import (
 )
 from .config import Settings
 from .intake import IncomingMessage, InvalidRequest, TaskRequest
+from .review import card, read_button, reader, shorten
+from .revisions import RevisionError, binding
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -35,6 +46,11 @@ async def register_menu(bot: Bot, chat_id: int) -> None:
             delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
             log.warning("Retrying command menu registration after %s", type(exc).__name__)
             await asyncio.sleep(delay)
+
+
+def model_callback(model: str) -> str:
+    # Keep the callback short and bind it to the ID even if the list is reordered.
+    return "model:" + sha256(model.encode("utf-8")).hexdigest()[:32]
 
 
 async def handle_command(
@@ -62,6 +78,17 @@ async def handle_command(
         reply = repository_details(catalog)
     elif command == "help":
         reply = HELP
+    elif command == "model":
+        model = await store.forum_model(incoming.chat_id, settings)
+        markup = None
+        if incoming.thread_id == 1:
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=choice, callback_data=model_callback(choice))]
+                for choice in settings.available_models
+            ])
+            markup = keyboard.model_dump_json(exclude_none=True)
+        await store.queue_reply(incoming, f"Forum model: {model}", markup=markup)
+        return
     elif incoming.thread_id == 1:
         reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
     elif command == "retry":
@@ -81,22 +108,63 @@ async def handle_command(
     await store.queue_reply(incoming, reply)
 
 
+async def show_revision(client: Bot, store: Store, message: Message, data: str) -> None:
+    action, key, *position = data.split(":")
+    opening = action == "read"
+    try:
+        file_index, page = (-1, 0) if opening else map(int, position)
+    except ValueError:
+        raise RevisionError("This review page is unavailable.") from None
+    saved = await store.read_revision(message.chat.id, message.message_thread_id, message.message_id, key,
+                                      opening=opening)
+    if saved is None or binding(saved.run_id, saved.revision, saved.sha256) != key:
+        raise RevisionError("This review page is unavailable.")
+    text, keyboard = reader(saved, file_index, page)
+    payload = {"chat_id": message.chat.id, "text": text, "reply_markup": keyboard,
+               "link_preview_options": LinkPreviewOptions(is_disabled=True)}
+    if opening:
+        sent = await client.send_message(**payload, message_thread_id=message.message_thread_id)
+        await store.track_reader(saved.task_id, message.chat.id, message.message_thread_id,
+                                 sent.message_id, int(sent.date.timestamp()))
+    else:
+        try:
+            await client.edit_message_text(**payload, message_id=message.message_id)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in exc.message.lower():
+                raise
+
+
 async def handle_update(update: Update, settings: Settings, store: Store, bot: Bot | None = None) -> None:
     query = update.callback_query
     if query is not None:
         message = query.message
-        accepted = False
-        if (query.data and query.data.startswith("approve:") and isinstance(message, Message)
-                and message.chat.is_forum and message.is_topic_message and (message.message_thread_id or 0) > 1
-                and message.chat.id == settings.chat_id and not query.from_user.is_bot
-                and query.from_user.id in settings.allowed_user_ids):
-            accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
-                                           message.message_thread_id, message.message_id, query.data[8:])
+        data = query.data or ""
         client = bot or update.bot
+        response = "This action is unavailable."
+        if (isinstance(message, Message) and message.chat.is_forum and message.chat.id == settings.chat_id
+                and not query.from_user.is_bot and query.from_user.id in settings.allowed_user_ids):
+            dedicated = message.is_topic_message and (message.message_thread_id or 0) > 1
+            if data.startswith("model:") and message.message_thread_id in (None, 1):
+                chosen = next((model for model in settings.available_models if model_callback(model) == data), None)
+                if chosen is not None:
+                    changed = await store.select_model(update.update_id, message.chat.id, chosen)
+                    response = shorten(f"Forum model: {chosen}", 200) if changed else "This selection was already handled."
+            elif dedicated and data.startswith("approve:"):
+                accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
+                                               message.message_thread_id, message.message_id, data[8:])
+                response = "Revision approved." if accepted else "This approval is unavailable."
+            elif dedicated and client and data.startswith(("read:", "view:")):
+                try:
+                    await show_revision(client, store, message, data)
+                    response = None
+                except RevisionError as exc:
+                    response = str(exc)
+                except TelegramAPIError as exc:
+                    log.info("Could not display review update_id=%s (%s)", update.update_id, type(exc).__name__)
+                    response = "This review page is unavailable."
         if client:
             try:
-                await client.answer_callback_query(query.id, text="Revision approved." if accepted
-                                                   else "This approval is unavailable.")
+                await client.answer_callback_query(query.id, text=response)
             except TelegramAPIError as exc:
                 log.info("Could not answer callback update_id=%s (%s)", update.update_id, type(exc).__name__)
         return
@@ -199,27 +267,30 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
         destination = {"chat_id": reply.chat_id}
         if reply.thread_id != 1:
             destination["message_thread_id"] = reply.thread_id
-        if reply.source == "retire":
+        if reply.source in {"retire", "retire_card"}:
             revision = await store.revision_delivery(reply.id)
+            keyboard = None
+            if reply.source == "retire_card":
+                keyboard = InlineKeyboardMarkup(inline_keyboard=[[read_button(revision)]])
             try:
                 await bot.edit_message_reply_markup(chat_id=reply.chat_id, message_id=revision.message_id,
-                                                    reply_markup=None)
+                                                    reply_markup=keyboard)
             except TelegramBadRequest as exc:
                 if not any(reason in exc.message.lower() for reason in ("message is not modified", "message to edit not found")):
                     raise
             await store.set_next_attempt(reply, None)
             return True
-        if reply.source == "snapshot":
+        if reply.source == "card":
             revision = await store.revision_delivery(reply.id)
-            button = InlineKeyboardButton(text=f"Approve v{revision.revision}",
-                                          callback_data=f"approve:{revision.approval_key}")
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
-            document = BufferedInputFile(revision.archive, filename=f"task-{revision.task_id}-v{revision.revision}.zip")
-            sent = await bot.send_document(**destination, document=document, caption=reply.text, reply_markup=keyboard)
+            text, keyboard = card(revision)
+            sent = await bot.send_message(**destination, text=text, reply_markup=keyboard,
+                                          link_preview_options=LinkPreviewOptions(is_disabled=True))
         elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
             document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
             sent = await bot.send_document(**destination, document=document)
         else:
+            if reply.markup:
+                destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
             sent = await bot.send_message(**destination, text=reply.text)
     except TelegramAPIError as exc:
         delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30

@@ -26,6 +26,7 @@ services:
       HARN_HOST_WORKSPACE_ROOT: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
       HARN_WORKER_NETWORK: ${COMPOSE_PROJECT_NAME}_drafting
       HARN_WORKER_IMAGE: ${HARN_WORKER_IMAGE:-harn-drafting:local}
+      HARN_DRAFT_MODELS: ${HARN_DRAFT_MODELS:-}
       HARN_DRAFT_MODEL: ${HARN_DRAFT_MODEL:-gpt-5.5}
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-

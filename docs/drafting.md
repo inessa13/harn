@@ -17,13 +17,19 @@ Successful preparation queues the first run. Tasks already prepared when upgradi
 The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions go to the task topic. A drafting failure appears in the topic and in `/details`. Fix its cause and send `/retry` to repeat the saved input in the same workspace and session. To inspect progress, run this query against the orchestrator database.
 
 ```sql
-SELECT task_id, run_id, state, thread_id, datetime(deadline, 'unixepoch') AS deadline_utc, result, error
+SELECT task_id, run_id, state, thread_id, model, datetime(deadline, 'unixepoch') AS deadline_utc, result, error
 FROM draft_runs ORDER BY rowid;
 ```
 
+## Select the drafting model
+
+Set `HARN_DRAFT_MODELS` to a JSON array of distinct model IDs that includes `HARN_DRAFT_MODEL`. Leave the list blank to offer only the default. An allowlisted member can select an available model with `/model` in General. The selection survives restarts. If a later configuration removes that model, the forum falls back to the default.
+
+The scheduler stores the effective model with each reservation and uses it for both initial and resumed Codex commands. Changing the forum selection affects future reservations, including continuations and retries. Keep the previous `HARN_DRAFT_MODEL` through the first startup of this upgrade. The startup migration saves that model for legacy active reservations. Any existing worker container continues with the command set when it was created.
+
 ## Validate and deliver a revision
 
-After a successful summary, the orchestrator copies the task's change and runs OpenSpec 2.4.1 strict validation on the copy. It requires a nonempty proposal, design, tasks and delta specs. Validation failures are recorded against the task and explained in its topic. The SQLite revision stores the archive, SHA-256 and summary. Delivery and redelivery read these saved bytes.
+After a successful summary, the orchestrator copies the task's change and runs OpenSpec 2.4.1 strict validation on the copy. It requires a nonempty proposal, design, tasks and delta specs, and every file in the copy must be UTF-8. Validation failures are recorded against the task and explained in its topic. The SQLite revision stores the archive, SHA-256 and summary. Card delivery, the Telegram reader and approval all use these saved bytes. Pending ZIP reviews receive a card with their existing revision number and SHA-256.
 
 On upgrade, the scheduler processes the latest completed run for each task still in `SPEC_DRAFTING`. A saved summary uses the files currently in its workspace. A saved question goes to its topic. Both reuse the existing run and Codex thread. A task with no run still waits for its topic's `/retry`.
 
@@ -80,7 +86,7 @@ Once the script confirms the worker image and network and applies the orchestrat
 
 ## Verify the worker and model proxy
 
-To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, write permissions, proxy authentication and continuation in the saved session.
+To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, write permissions, proxy authentication, continuation in the saved session, in-topic review and approval after restart.
 
 ```sh
 docker build -t harn-drafting:local worker

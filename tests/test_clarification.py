@@ -20,7 +20,7 @@ async def test_question_delivery_resume_and_retry(settings, store, bot, open_sto
     settings.allowed_user_ids = frozenset({7, 8})
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 600)
     await queue.launched(run)
     thread = str(uuid4())
@@ -46,7 +46,7 @@ async def test_question_delivery_resume_and_retry(settings, store, bot, open_sto
 
     await handle_update(event(3, thread_id=11), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
-    queue = DraftQueue(store.engine)
+    queue = DraftQueue(store.engine, settings)
     other = await queue.next_run(int(time()), 600)
     assert other.task_id == 2
     await queue.finish(other, error="Could not launch.")

@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 import sqlite3
 from datetime import datetime
 
@@ -22,11 +21,12 @@ async def review(settings, store, db_path, tmp_path, bot):
     settings.workspace_root = tmp_path
     write_change(tmp_path / "2", 2)
     seed_completed(db_path)
-    await adopt_review(settings, DraftQueue(store.engine))
+    await adopt_review(settings, DraftQueue(store.engine, settings))
     assert await deliver_one(bot, store)
+    bot.send_message.return_value = event(801).message
     assert await deliver_one(bot, store)
-    sent = bot.send_document.await_args.kwargs
-    return sent["reply_markup"].inline_keyboard[0][0].callback_data, hashlib.sha256(sent["document"].data).hexdigest()
+    sent = bot.send_message.await_args.kwargs
+    return sent["reply_markup"].inline_keyboard[0][1].callback_data, sent["text"].split("SHA-256: ")[1]
 
 
 async def test_approval_authorization_and_atomic_commit(review, settings, store, db_path, bot, open_store):
@@ -72,6 +72,6 @@ async def test_approval_races_with_feedback(review, settings, store, db_path, bo
         approved = db.execute("SELECT COUNT(*) FROM draft_approvals").fetchone()[0]
         runs = db.execute("SELECT COUNT(*) FROM draft_runs WHERE state='queued'").fetchone()[0]
         assert (approved, runs) in {(0, 1), (1, 0)}
-        assert db.execute("SELECT COUNT(*) FROM draft_events WHERE kind='retire'").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM draft_events WHERE kind='retire_card'").fetchone() == (1,)
     await handle_update(approval_event(32, key), settings, store, bot)
     assert (await store.task(-42, 55)).state == ("RECORDING_SPEC" if approved else "SPEC_DRAFTING")
