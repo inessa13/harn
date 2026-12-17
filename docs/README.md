@@ -6,6 +6,8 @@ For member commands and manual test scenarios, see the [Telegram guide](telegram
 
 For Git access, catalog settings, preparation recovery and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
 
+For worker mounts, model access and upgrade behavior, see the [drafting runtime](drafting.md).
+
 ## Update Python dependencies
 
 After changing dependencies in `pyproject.toml`, update the lockfile and both pip exports.

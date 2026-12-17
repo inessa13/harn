@@ -1,5 +1,19 @@
 services:
+  worker:
+    profiles: [build-worker]
+    image: ${HARN_WORKER_IMAGE:-harn-drafting:local}
+    build: worker
+
+  model-proxy:
+    build: .
+    command: ["python", "-m", "harn.model_proxy"]
+    restart: unless-stopped
+    networks: [drafting, default]
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?Set the project API key}
+
   harn:
+    depends_on: [model-proxy]
     build: .
     restart: unless-stopped
     environment:
@@ -9,11 +23,20 @@ services:
       HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Set the meta-repository URL}
       HARN_META_REPO_BRANCH: ${HARN_META_REPO_BRANCH:-}
       HARN_WORKSPACE_ROOT: /var/lib/harn-workspaces
+      HARN_HOST_WORKSPACE_ROOT: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
+      HARN_WORKER_NETWORK: ${COMPOSE_PROJECT_NAME}_drafting
+      HARN_WORKER_IMAGE: ${HARN_WORKER_IMAGE:-harn-drafting:local}
+      HARN_DRAFT_MODEL: ${HARN_DRAFT_MODEL:-gpt-5.5}
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-
         ssh -o BatchMode=yes -o IdentitiesOnly=yes -i /run/secrets/meta_key
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/run/secrets/known_hosts
     volumes:
+      - type: bind
+        source: ${HARN_DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        bind:
+          create_host_path: false
       - harn-data:/var/lib/harn
       - type: bind
         source: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
@@ -35,3 +58,7 @@ services:
 
 volumes:
   harn-data:
+
+networks:
+  drafting:
+    internal: true

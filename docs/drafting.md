@@ -1,0 +1,94 @@
+# Drafting runtime
+
+Build the worker with `docker compose build worker` before starting the services. The orchestrator uses its Docker socket to create one named worker at a time. Compose creates an internal drafting network shared by the worker and model proxy. The proxy forwards POST requests to the OpenAI Responses API using the deployment's `OPENAI_API_KEY`. Set `HARN_DRAFT_MODEL` to a model enabled for that project.
+
+Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose mounts that directory into the orchestrator and passes the original path as `HARN_HOST_WORKSPACE_ROOT` for sibling worker bind mounts. With an orchestrator running on the daemon host, this second setting defaults to the orchestrator's workspace root. The worker runs as the orchestrator's UID and GID. Configure `HARN_WORKER_NETWORK` to match the Compose drafting network when running the orchestrator separately.
+
+| Worker path | Access |
+| --- | --- |
+| `/task/repos/<alias>` for each registered project | Read |
+| `/task/openspec/config.yaml` | Read |
+| `/task/openspec/changes/task-<id>` | Read and write |
+| `/task/.codex` | Read and write, persisted for continuation |
+| `/tmp` | Temporary writes |
+
+Successful preparation queues the first run. Tasks already prepared when upgrading wait for an allowlisted member to send `/retry` in their topic. Repeating the command or restarting the service preserves the same reservation. Failed preparation still uses the original retry workflow.
+
+The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions and summaries are available to operators in `draft_runs.result` for this stage. To inspect progress, run this query against the orchestrator database.
+
+```sql
+SELECT task_id, run_id, state, thread_id, datetime(deadline, 'unixepoch') AS deadline_utc, result, error
+FROM draft_runs ORDER BY rowid;
+```
+
+## Recover Docker socket access
+
+Save service logs with `docker compose logs --no-color harn > drafting.log`. To save the latest attempt for a task, substitute its ID below.
+
+```sh
+docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db "SELECT state, error, result FROM draft_runs WHERE task_id=2 ORDER BY rowid DESC LIMIT 1" > drafting-run.txt
+```
+
+### Rootless Docker
+
+From the same shell and Docker context used for `docker compose`, run:
+
+```sh
+docker context inspect --format '{{.Endpoints.docker.Host}}'
+```
+
+For `unix:///run/user/1000/docker.sock`, set `HARN_DOCKER_SOCKET=/run/user/1000/docker.sock` in `.env`. For another local Unix endpoint, use its absolute path. Compose mounts this socket at `/var/run/docker.sock` in `harn`. Rootless Docker typically puts its socket under `$XDG_RUNTIME_DIR`. [Rootless Docker socket location](https://docs.docker.com/engine/security/rootless/tips/#daemon)
+
+With the updated `compose.yaml` in place, run the following commands as the deployment account. The reconnect script checks the daemon ID, worker image and network in a temporary orchestrator container. After those checks pass, it applies the configuration to the `harn` service.
+
+```sh
+sh scripts/reconnect-drafting.sh
+```
+
+### Socket group permissions
+
+For a rootful daemon that grants access through the socket group, add the following to `compose.override.yaml` and set `HARN_DOCKER_SOCKET_GID` to the socket's numeric group ID.
+
+```yaml
+services:
+  harn:
+    group_add:
+      - "${HARN_DOCKER_SOCKET_GID:?Set the Docker socket group ID}"
+```
+
+A reserved run with time left starts automatically once Docker is reachable. If its deadline has passed and its container was never created, the scheduler records a pre-launch timeout.
+
+## Recover a failed worker launch
+
+An ordinary `docker compose up --build` builds the active services. The worker belongs to the `build-worker` profile and has its own build target.
+
+After updating the deployment checkout, run these commands in the same Compose project and Docker context as the bot:
+
+```sh
+docker compose build worker harn
+docker compose up -d model-proxy
+sh scripts/reconnect-drafting.sh
+```
+
+Once the script confirms the worker image and network and applies the orchestrator update, send `/retry` in the original Telegram topic. A failed pre-launch attempt, including the older “configured drafting image or network is missing” error, gets one new run ID and deadline. The task keeps its workspace, input and existing session. The failed attempt stays in its history. Use /details to inspect the new attempt.
+
+## Verify the worker and model proxy
+
+To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, write permissions, proxy authentication and continuation in the saved session.
+
+```sh
+docker build -t harn-drafting:local worker
+docker build -t harn-orchestrator:test .
+HARN_TEST_DOCKER=1 uv run --locked pytest
+```
+
+For a separate live check, start the configured proxy and send one small request from the worker network. Replace the network name if Compose uses a different project name and select the deployment model.
+
+```sh
+docker compose up -d model-proxy
+docker run --rm --network harn_drafting --entrypoint curl harn-drafting:local \
+  --fail-with-body --silent --show-error http://model-proxy:8080/v1/responses \
+  --json '{"model":"gpt-5.5","input":"Reply with OK.","max_output_tokens":64}'
+```
+
+A successful Responses API result confirms access with the key held by the proxy.

@@ -9,11 +9,12 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
+from . import draft_runs
 from .intake import IncomingMessage
 
 
 log = logging.getLogger(__name__)
-DRAFTING_NOTICE = "The workspace is ready. This version does not start specification drafting automatically."
+DRAFTING_NOTICE = "The workspace is ready. Specification drafting is queued."
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,7 @@ class Task:
     projects: dict[str, str]
     created_at: str | None
     failure: ExecutionFailure | None
+    drafting: str | None = None
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,7 @@ class Store:
                         UNIQUE (task_id, attempt)
                     )
                 """)
+                await draft_runs.migrate(conn)
                 # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
@@ -206,7 +209,9 @@ class Store:
     async def task(self, chat_id: int, thread_id: int) -> Task | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
-                """SELECT id, state, description, projects, created_at, latest_failure
+                """SELECT id, state, description, projects, created_at, latest_failure,
+                          (SELECT state FROM draft_runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1)
+                          AS drafting
                    FROM tasks WHERE chat_id = ? AND thread_id = ?""",
                 (chat_id, thread_id),
             )
@@ -214,7 +219,7 @@ class Store:
             if row is None:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
-            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at, failure)
+            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at, failure, row.drafting)
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -284,6 +289,8 @@ class Store:
                 reply = f"Task #{job.task_id} failed during PREPARING{project}: {failure.reason}"
             if not changed.rowcount:
                 return
+            if failure is None:
+                await draft_runs.enqueue_initial(conn, job.task_id)
             await conn.exec_driver_sql(
                 "INSERT INTO preparation_events (task_id, attempt, reply) VALUES (?, ?, ?)",
                 (*key, reply),
@@ -291,7 +298,7 @@ class Store:
         if failure is None:
             log.info("Task #%s: PREPARING → SPEC_DRAFTING", job.task_id)
 
-    async def retry_preparation(self, message: IncomingMessage, registration_hint: str) -> None:
+    async def retry_task(self, message: IncomingMessage, registration_hint: str) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             inserted = await conn.exec_driver_sql(
@@ -315,6 +322,16 @@ class Store:
                        WHERE id = ?""", (task.id,),
                 )
                 reply = f"Resuming preparation for task #{task.id}."
+            elif task.state == "FAILED" and stage == "SPEC_DRAFTING":
+                if await draft_runs.retry_failed_launch(conn, task.id):
+                    reply = f"Specification drafting queued again for task #{task.id}."
+                else:
+                    reply = f"Task #{task.id} failed during drafting. Use /details to inspect the failure."
+            elif task.state == "SPEC_DRAFTING":
+                if await draft_runs.enqueue_initial(conn, task.id):
+                    reply = f"Specification drafting queued for task #{task.id}."
+                else:
+                    reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
                 reply = f"Task #{task.id} is {state}. Use /retry after a preparation failure."

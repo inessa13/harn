@@ -1,0 +1,163 @@
+"""Reserve drafting work and retain its session and result across restarts."""
+
+import json
+from dataclasses import dataclass
+from uuid import uuid4
+
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+
+async def migrate(conn: AsyncConnection) -> None:
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS draft_sessions (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), thread_id TEXT
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS draft_runs (
+            run_id TEXT PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES draft_sessions(task_id),
+            input TEXT NOT NULL, resume_thread TEXT, state TEXT NOT NULL,
+            deadline INTEGER, thread_id TEXT, result TEXT, error TEXT, failed_from TEXT,
+            cleaned INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(draft_runs)")}
+    if "failed_from" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE draft_runs ADD COLUMN failed_from TEXT")
+        # These diagnostics in the previous release were emitted only before launch.
+        await conn.exec_driver_sql("""
+            UPDATE draft_runs SET failed_from = 'reserved' WHERE state = 'failed' AND error IN (
+                'The configured drafting image or network is missing.',
+                'The drafting worker timed out before launch.',
+                'The prepared workspace could not be mounted.',
+                'Check the task workspace bind paths.'
+            )
+        """)
+    await conn.exec_driver_sql("""
+        CREATE INDEX IF NOT EXISTS draft_history ON draft_runs(task_id)
+    """)
+    await conn.exec_driver_sql("""
+        CREATE INDEX IF NOT EXISTS pending_draft_runs ON draft_runs((state = 'queued'))
+        WHERE cleaned = 0
+    """)
+    await conn.exec_driver_sql("""
+        CREATE UNIQUE INDEX IF NOT EXISTS draft_slot ON draft_runs ((1))
+        WHERE state IN ('reserved', 'launched')
+    """)
+
+
+async def enqueue_initial(conn: AsyncConnection, task_id: int) -> bool:
+    inserted = await conn.exec_driver_sql(
+        "INSERT INTO draft_sessions(task_id) VALUES (?) ON CONFLICT DO NOTHING", (task_id,)
+    )
+    if inserted.rowcount:
+        await conn.exec_driver_sql("""
+            INSERT INTO draft_runs(run_id, task_id, input, state)
+            SELECT ?, id, description, 'queued' FROM tasks WHERE id = ?
+        """, (uuid4().hex, task_id))
+    return bool(inserted.rowcount)
+
+
+async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str) -> bool:
+    """Call within the transaction that accepts a reply to the current question."""
+    inserted = await conn.exec_driver_sql("""
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state)
+        SELECT ?, s.task_id, ?, s.thread_id, 'queued' FROM draft_sessions s
+        WHERE s.task_id = ? AND s.thread_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM draft_runs WHERE task_id = s.task_id
+            AND state IN ('queued','reserved','launched')
+        )
+    """, (uuid4().hex, answer, task_id))
+    return bool(inserted.rowcount)
+
+
+async def retry_failed_launch(conn: AsyncConnection, task_id: int) -> bool:
+    inserted = await conn.exec_driver_sql("""
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state)
+        SELECT ?, task_id, input, resume_thread, 'queued' FROM draft_runs
+        WHERE rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
+          AND state = 'failed' AND failed_from = 'reserved'
+    """, (uuid4().hex, task_id))
+    if inserted.rowcount:
+        await conn.exec_driver_sql(
+            "UPDATE tasks SET state = 'SPEC_DRAFTING', latest_failure = NULL WHERE id = ?", (task_id,)
+        )
+    return bool(inserted.rowcount)
+
+
+@dataclass(frozen=True)
+class Run:
+    run_id: str
+    task_id: int
+    input: str
+    resume_thread: str | None
+    state: str
+    deadline: int
+    projects: list[str]
+    thread_id: str | None
+
+
+class DraftQueue:
+    def __init__(self, engine: AsyncEngine):
+        self.engine = engine
+
+    async def next_run(self, now: int, timeout: int) -> Run | None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            # Finish cleanup after a crash before claiming the next workspace.
+            row = (await conn.exec_driver_sql("""
+                SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects, r.thread_id
+                FROM draft_runs r JOIN tasks t ON r.task_id = t.id
+                WHERE r.cleaned = 0 ORDER BY r.state = 'queued', r.rowid LIMIT 1
+            """)).one_or_none()
+            if row is None:
+                return None
+            state, deadline = row.state, row.deadline
+            if state == "queued":
+                state, deadline = "reserved", now + timeout
+                await conn.exec_driver_sql(
+                    "UPDATE draft_runs SET state = ?, deadline = ? WHERE run_id = ?",
+                    (state, deadline, row.run_id),
+                )
+            return Run(row.run_id, row.task_id, row.input, row.resume_thread, state,
+                       deadline, list(json.loads(row.projects)), row.thread_id)
+
+    async def launched(self, run: Run) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE draft_runs SET state = 'launched' WHERE run_id = ? AND state = 'reserved'",
+                (run.run_id,),
+            )
+
+    async def thread(self, run: Run, thread_id: str) -> None:
+        async with self.engine.begin() as conn:
+            updated = await conn.exec_driver_sql("""
+                UPDATE draft_runs SET thread_id = ? WHERE run_id = ? AND thread_id IS NULL
+                AND state = 'launched'
+            """, (thread_id, run.run_id))
+            if updated.rowcount:
+                await conn.exec_driver_sql(
+                    "UPDATE draft_sessions SET thread_id = ? WHERE task_id = ?", (thread_id, run.task_id)
+                )
+
+    async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None) -> None:
+        async with self.engine.begin() as conn:
+            changed = await conn.exec_driver_sql("""
+                UPDATE draft_runs SET failed_from = CASE WHEN ? IS NOT NULL THEN state END,
+                                      state = ?, result = ?, error = ?
+                WHERE run_id = ? AND state IN ('reserved', 'launched')
+            """, (error, "failed" if error else "completed", json.dumps(result) if result else None,
+                  error, run.run_id))
+            if changed.rowcount and error:
+                failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
+                await conn.exec_driver_sql(
+                    "UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?",
+                    (failure, run.task_id),
+                )
+
+    async def cleaned(self, run: Run) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE draft_runs SET cleaned = 1 WHERE run_id = ? AND state IN ('completed','failed')",
+                (run.run_id,),
+            )

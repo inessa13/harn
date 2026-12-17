@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     meta_repo_url: RepositoryUrl | ScpRepository
     meta_repo_branch: str = ""
     workspace_root: Path = Path("/opt/agent-workspaces")
+    host_workspace_root: Path | None = None
+    worker_network: str = "harn_drafting"
+    worker_image: str = "harn-drafting:local"
+    draft_model: str = "gpt-5.5"
     database_path: Path = Path("data/orchestrator.db")
 
 

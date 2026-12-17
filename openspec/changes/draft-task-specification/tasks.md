@@ -3,8 +3,9 @@
 ## 1. Run a task-scoped drafting worker
 
 - [ ] 1.1 Build the Ubuntu worker image with the pinned CLI tools and add the Docker SDK and internal model proxy configuration. Document Compose setup, host bind paths and required secrets. Verify from a built worker that both registered checkouts are read-only, its session and shared change are writable, and the model is reachable through the proxy without exposing the upstream key or orchestrator credentials.
-- [ ] 1.2 Add SQLite migrations for drafting sessions, run reservations, inputs, deadlines and terminal results. Add the single-agent scheduler and Docker runtime adapter. Reopen an upgraded database containing two prepared tasks and verify that concurrent scheduler calls reserve one run and preserve both registrations and bases.
-- [ ] 1.3 Implement first and resumed Codex invocations, JSON event parsing and schema validation for questions or a completed draft. Test the pinned CLI contract, thread capture, correct resume input, invalid output, nonzero exit and timeout. Reconcile running, exited and missing containers on restart and verify that collecting a result twice has one effect.
+  The built-image contract test passes with the local upstream. Acceptance still requires one live Responses API request through the proxy with the deployment project key. See the [drafting runtime guide](../../../docs/drafting.md).
+- [x] 1.2 Add SQLite migrations for drafting sessions, run reservations, inputs, deadlines and terminal results. Add the single-agent scheduler and Docker runtime adapter. Reopen an upgraded database containing two prepared tasks and verify zero automatic runs, one run after repeated topic `/retry` for one task, and unchanged registrations and bases. Verify automatic enqueue after a new preparation and one reservation across concurrent scheduler calls.
+- [x] 1.3 Implement first and resumed Codex invocations, JSON event parsing and schema validation for questions or a completed draft. Test the pinned CLI contract, thread capture, correct resume input, invalid output, nonzero exit and timeout. Reconcile running, exited and missing containers on restart and verify that collecting a result twice has one effect.
 
 ## 2. Deliver questions and resume drafting
 

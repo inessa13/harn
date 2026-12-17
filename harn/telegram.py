@@ -64,7 +64,7 @@ async def handle_command(
     elif incoming.thread_id == 1:
         reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
     elif command == "retry":
-        await store.retry_preparation(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}")
+        await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}")
         return
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)

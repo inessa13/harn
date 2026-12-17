@@ -57,7 +57,7 @@ The task keeps its ID. Each project with a recorded base keeps its branch and SH
      "SELECT alias, branch, sha FROM project_bases WHERE task_id=42 ORDER BY alias;"
    ```
 
-4. Add the missing command and change the first project's verification image. Publish both corrections on the selected meta-repository branch, then send `/retry` in the original topic. Check for the acknowledgment and one `Task #42 · SPEC_DRAFTING` notice. Use `/details` to confirm the workspace is ready and this version does not start drafting automatically. Query `verification_image` and `verification_command` in `project_bases` to confirm both corrections. Compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
+4. Add the missing command and change the first project's verification image. Publish both corrections on the selected meta-repository branch, then send `/retry` in the original topic. Check for the acknowledgment and one `Task #42 · SPEC_DRAFTING` notice. Use `/details` to inspect the queued or running draft, or its saved result. Query `verification_image` and `verification_command` in `project_bases` to confirm both corrections. Compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
 5. Run the following on the host as the workspace owner (root with the default image), with the OpenSpec CLI on its path. Substitute the configured workspace path and task ID. Check that each alias is present, each branch is `ai/task-42`, each HEAD matches its SQLite SHA and each status output is empty. OpenSpec on the host must list exactly one active change named `task-42`.
 
    ```sh

@@ -25,4 +25,4 @@ The orchestrator owns transitions, Telegram delivery, validation and approval. T
 
 ## Migration Plan
 
-Add drafting records alongside the existing task, update and preparation-event tables. Preserve previous bases and failures. Pick up existing `SPEC_DRAFTING` tasks with no run and update any undelivered handoff text from the previous release. Roll out the worker image and proxy with the scheduler. Before rollback, stop scheduling and reconcile active containers. Preserve SQLite and workspace storage so the drafting-capable release can resume runs and pending reviews.
+Add drafting records alongside the existing task, update and preparation-event tables. Preserve previous bases and failures. Start existing `SPEC_DRAFTING` tasks with no run only after an authorized `/retry` in their topic and update any undelivered handoff text from the previous release. Roll out the worker image and proxy with the scheduler. Before rollback, stop scheduling and reconcile active containers. Preserve SQLite and workspace storage so the drafting-capable release can resume runs and pending reviews.

@@ -6,7 +6,7 @@ Preparation leaves the team with clean checkouts and an empty shared change. The
 
 ## What Changes
 
-- Start a drafting run for a prepared task, including tasks already waiting in `SPEC_DRAFTING` on upgrade. Give Codex read-only access to the registered project checkouts and write access to the shared change and its task session.
+- Start a drafting run for a prepared task, automatically after new preparation or by topic `/retry` for tasks already waiting in `SPEC_DRAFTING` on upgrade. Give Codex read-only access to the registered project checkouts and write access to the shared change and its task session.
 - Post clarification questions together, accept an authorized reply and resume the same Codex thread. A task waiting for a member releases the worker.
 - Validate a completed draft with OpenSpec, publish its summary and complete snapshot, and bind “Approve vN” to that revision. Feedback reopens drafting and immediately invalidates the displayed approval.
 - Persist approval of the displayed bytes and hand off to `RECORDING_SPEC`. Writing the approved commit to the meta-repository and starting implementation belong to the subsequent stage.

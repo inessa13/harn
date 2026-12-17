@@ -186,7 +186,7 @@ async def test_details_legacy_and_failures(settings, store, bot, catalog):
     await deliver_one(bot, store)
     text = bot.send_message.await_args.kwargs["text"]
     assert "Task #1 · SPEC_DRAFTING\nCreated: unknown" in text
-    assert "workspace is ready" in text and "does not start specification drafting automatically" in text
+    assert "workspace is ready" in text and "Use /retry" in text
     assert "Latest execution failure" not in text and "latest reason" not in text
 
 
@@ -283,7 +283,7 @@ async def test_retry_routing(command, fields, expected, settings, store, bot):
     assert (await store.task(-42, 10)).state == "FAILED"
 
 
-@pytest.mark.parametrize("state", ["NEW", "PREPARING", "SPEC_DRAFTING", "FAILED"])
+@pytest.mark.parametrize("state", ["NEW", "PREPARING", "WAITING_APPROVAL", "FAILED"])
 async def test_ineligible_retry(settings, store, bot, state):
     await handle_update(event(1), settings, store)
     await deliver_one(bot, store)

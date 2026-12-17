@@ -11,7 +11,7 @@ COMMANDS = [
     BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
-    BotCommand(command="retry", description="Resume failed preparation in the task's dedicated topic"),
+    BotCommand(command="retry", description="Retry preparation, start a waiting draft or retry a failed worker launch"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
 TEXT_LIMIT = 4096
@@ -20,6 +20,9 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "\n\nUse /help, /repos and /repos+ in any topic, including General. "
     "In a dedicated topic, register a task with a message like this:\n"
     f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
+    "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "
+    "send /retry in the task's topic. Repeated requests queue one run for that task. "
+    "If drafting failed before the worker launched, fix the cause and send /retry in the same topic. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
     "It covers tracked messages under 48 hours old, through the command. "
     "Messages from before tracking began are untracked and stay in the topic. The bot needs the Delete messages "
@@ -82,7 +85,14 @@ def task_details(task: Task) -> str:
         f"Description:\n{task.description}",
     ]
     if task.state == "SPEC_DRAFTING":
-        fields.append(DRAFTING_NOTICE)
+        messages = {
+            None: "The workspace is ready. Use /retry in this topic to start drafting.",
+            "queued": DRAFTING_NOTICE,
+            "reserved": DRAFTING_NOTICE,
+            "launched": "Specification drafting is running.",
+            "completed": "The drafting result is saved.",
+        }
+        fields.append(messages[task.drafting])
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:

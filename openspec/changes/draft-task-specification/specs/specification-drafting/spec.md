@@ -8,12 +8,14 @@ Turn a prepared workspace and the team's replies into a validated shared specifi
 
 ### Requirement: Start a task-scoped drafting session
 
-harn SHALL pick up eligible tasks in `SPEC_DRAFTING`, including prepared tasks from an earlier release. It SHALL run at most one agent at a time by default. Each run SHALL have a durable run ID, a task-specific Codex session and a stable workspace path. Drafting SHALL use the task description and read-only project sources. The worker SHALL have access to the shared change and the model through the internal proxy.
+harn SHALL enqueue new drafting work atomically with successful preparation. Tasks already in `SPEC_DRAFTING` on upgrade SHALL wait for a topic `/retry`. It SHALL run at most one agent at a time by default. Each run SHALL have a durable run ID, a task-specific Codex session and a stable workspace path. Drafting SHALL use the task description and read-only project sources. The worker SHALL have access to the shared change and the model through the internal proxy.
 
 #### Scenario: A prepared task survives an upgrade
 
-- **WHEN** harn starts with an existing prepared two-project task in `SPEC_DRAFTING`
-- **THEN** it starts drafting for the original task from its saved workspace and records the Codex thread ID
+- **WHEN** harn starts with two existing prepared tasks in `SPEC_DRAFTING`
+- **THEN** both tasks wait with their registered bases and no runs
+- **WHEN** a member sends `/retry` twice in one task’s topic and harn restarts
+- **THEN** only that task gets one initial run using its original workspace, and harn records its thread ID
 - **AND** the agent can edit the shared specification and cannot write either checkout or access the Docker socket, SQLite, Git hosting credentials or upstream model key
 
 ### Requirement: Continue a clarification in the task topic

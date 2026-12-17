@@ -526,7 +526,7 @@ async def test_retry_after_catalog_correction_and_handoff_restart(
     assert notice["chat_id"] == -42 and notice["message_thread_id"] == 10
     heading, explanation = notice["text"].split("\n")
     assert heading == "Task #1 · SPEC_DRAFTING" and "workspace is ready" in explanation
-    assert "does not start specification drafting automatically" in explanation
+    assert "drafting is queued" in explanation
     assert not await deliver_one(bot, store)
     await handle_update(event(5, "/details"), settings, store)
     await deliver_one(bot, store)

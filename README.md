@@ -26,6 +26,7 @@ vi .env
 # Create the host directory selected in .env (the default is shown here).
 sudo install -d -m 0750 /opt/agent-workspaces
 docker compose config --quiet
+docker compose build worker
 docker compose up -d --build
 docker compose logs -f harn
 ```
@@ -39,13 +40,16 @@ docker compose logs -f harn
 | `HARN_META_REPO_BRANCH` | Meta-repository branch, for example `develop` for selfmeta. Leave it empty or unset to follow the remote HEAD. |
 | `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
 | `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |
+| `OPENAI_API_KEY` | Project API key used by the internal model proxy. |
+| `HARN_DRAFT_MODEL` | Responses API model accessible to the project, default `gpt-5.5`. |
+| `HARN_DOCKER_SOCKET` | Absolute host path of the Docker socket used by Compose. Defaults to `/var/run/docker.sock`. For rootless Docker, use the daemon user's socket, typically `/run/user/<uid>/docker.sock`. [Socket configuration](docs/drafting.md#rootless-docker) |
 | `HARN_WORKSPACE_ROOT` | Persistent host directory for task workspaces. Defaults to `/opt/agent-workspaces`. Create it before startup and grant the container process read, write and directory traversal permissions. |
 
 harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. Deployments using only public GitHub repositories over HTTPS can leave both path settings empty. [Workspace configuration](docs/workspace.md)
 
 The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Alongside SQLite, harn keeps a Git copy for each meta-repository URL and branch selection. It fetches before each catalog read and keeps the last successfully parsed revision across service restarts. If fetching or parsing fails, harn logs a warning and uses that revision when available. Compose mounts the host workspace directory at `/var/lib/harn-workspaces`. Keep both storage locations when recreating the service. Run one instance per database and workspace root. The restart policy is `unless-stopped`.
 
-To run without Docker, install Python 3.12 and Git, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration.
+To run the orchestrator outside Compose, install Python 3.12 and Git, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration. Drafting requires Docker Engine, the worker image and the internal proxy. [Drafting runtime](docs/drafting.md)
 
 The service polls Telegram for incoming requests. If the bot already has a webhook, disable it and retain pending updates before starting the service. [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
 

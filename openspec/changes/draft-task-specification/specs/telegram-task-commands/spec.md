@@ -12,7 +12,7 @@ harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat` and `/
 - **THEN** the six menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
 - **AND** the reply directs the member to a dedicated topic for task registration and inspection
 - **AND** help explains that `/clearchat` removes tracked messages under 48 hours old in a dedicated topic and requires the bot to have deletion rights
-- **AND** help describes `/retry` as resuming failed preparation or specification drafting in the task's dedicated topic
+- **AND** help describes `/retry` as resuming failed preparation or specification drafting, or starting a pre-upgrade prepared task in its dedicated topic
 
 ### Requirement: Command access and addressing
 
@@ -56,12 +56,21 @@ Any allowlisted member SHALL be able to use `/retry` without arguments in a task
 
 #### Scenario: Ineligible state or arguments
 
-- **WHEN** a member sends `/retry` while the task is preparing, ready for drafting or failed at a stage other than preparation or specification drafting
+- **WHEN** a member sends `/retry` while the task is preparing, already queued for drafting or failed at a stage other than preparation or specification drafting
 - **THEN** harn explains why preparation cannot be retried in the current state and leaves the task unchanged
 - **WHEN** a member supplies arguments to `/retry`
 - **THEN** harn replies with usage and leaves the task unchanged
 
 ## ADDED Requirements
+
+### Requirement: Start a previously prepared task from its topic
+
+An allowlisted member SHALL be able to start drafting with `/retry` in the dedicated topic of a task that reached `SPEC_DRAFTING` before the upgrade and has no drafting run.
+
+#### Scenario: A member retries one of two waiting tasks
+
+- **WHEN** two prepared tasks have no drafting run and a member sends `/retry` twice in one task's topic
+- **THEN** only that task enters the queue, with one initial run across redelivery and service restart
 
 ### Requirement: Inspect automatic drafting and review
 
