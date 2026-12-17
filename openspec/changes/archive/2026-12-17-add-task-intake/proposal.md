@@ -20,4 +20,4 @@ To start a task, the team needs to submit its description and repository list in
 
 ## Impact
 
-This change covers the Telegram adapter, task registration in the core, access configuration and SQLite storage. It ends with a saved task in the `NEW` state. The next change covers repository preparation and running Codex. [MVP specification](../../../docs/mvp.md)
+This change covers the Telegram adapter, task registration in the core, access configuration and SQLite storage. It ends with a saved task in the `NEW` state. The next change covers repository preparation and running Codex. [MVP specification](../../../../docs/mvp.md)

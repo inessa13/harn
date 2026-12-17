@@ -13,4 +13,4 @@
 ## 3. Telegram integration
 
 - [x] 3.1 Connect the handler to polling and deliver confirmations to the original topic. For an unknown alias and an entry without a `url`, check that the reply identifies the alias and reason, that no task record is created, and that a corrected request succeeds in the same topic. Test confirmation delivery after a failed send.
-- [ ] 3.2 Document how to disable the bot's privacy mode and verify that it receives an ordinary task request in a dedicated topic of a test forum group with that setting. Match the ID in the confirmation to the SQLite task record and verify that it survives a restart.
+- [x] 3.2 Document how to disable the bot's privacy mode and verify that it receives an ordinary task request in a dedicated topic of a test forum group with that setting. Match the ID in the confirmation to the SQLite task record and verify that it survives a restart.
