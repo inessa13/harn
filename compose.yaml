@@ -5,7 +5,7 @@ services:
     environment:
       HARN_BOT_TOKEN: ${HARN_BOT_TOKEN:?Укажите токен бота}
       HARN_CHAT_ID: ${HARN_CHAT_ID:?Укажите ID форум-группы}
-      HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Укажите ID участников}
+      HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Укажите в .env JSON-массив с личным Telegram ID хотя бы одного участника}
       HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Укажите адрес метарепозитория}
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-

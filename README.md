@@ -31,7 +31,7 @@ docker compose logs -f harn
 | --- | --- |
 | `HARN_BOT_TOKEN` | Токен бота от @BotFather |
 | `HARN_CHAT_ID` | Отрицательный числовой ID разрешённой форум-группы |
-| `HARN_ALLOWED_USER_IDS` | JSON-массив положительных числовых ID участников |
+| `HARN_ALLOWED_USER_IDS` | Личные Telegram ID участников, которым разрешено создавать задачи. Укажите хотя бы одно положительное число в JSON-массиве. Например, для одного участника формат записи — `[123456789]`. Подставьте его настоящий ID. |
 | `HARN_META_REPO_URL` | Адрес Git по HTTPS или SSH, например `git@bitbucket.org:davo/selfmeta.git` или `ssh://git@bitbucket.org/davo/selfmeta.git`. Файл `projects.toml` должен находиться в корне основной ветки |
 | `HARN_SSH_KEY_PATH` | Для SSH — абсолютный путь на сервере к закрытому ключу с доступом на чтение метарепозитория |
 | `HARN_SSH_KNOWN_HOSTS_PATH` | Для SSH — абсолютный путь к файлу `known_hosts` с проверенным ключом Git-сервера |
