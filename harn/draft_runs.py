@@ -9,6 +9,29 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 from .revisions import Snapshot, binding
 
 
+class DraftError(Exception):
+    """A terminal drafting failure safe to show in the task topic."""
+
+
+def parse_result(message: str | None) -> dict:
+    try:
+        result = json.loads(message)
+        # SQLite TEXT and outbound Telegram strings must encode as Unicode.
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        if isinstance(result, dict):
+            if result.keys() == {"summary"} and isinstance(result["summary"], str) and result["summary"].strip():
+                return result
+            if result.keys() == {"questions"}:
+                questions = result["questions"]
+                if (isinstance(questions, list) and questions
+                        and all(isinstance(q, str) and q.strip() for q in questions)
+                        and len("\n".join(questions).encode("utf-16-le")) <= 8192):
+                    return result
+    except (TypeError, ValueError, RecursionError):
+        pass
+    raise DraftError("Codex must return clarification questions or a draft summary.")
+
+
 async def migrate(conn: AsyncConnection) -> None:
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS draft_sessions (
@@ -63,6 +86,14 @@ async def migrate(conn: AsyncConnection) -> None:
             PRIMARY KEY(task_id, revision)
         )
     """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS draft_approvals (
+            task_id INTEGER NOT NULL, revision INTEGER NOT NULL, sha256 TEXT NOT NULL,
+            user_id INTEGER NOT NULL, approved_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY(task_id, revision),
+            FOREIGN KEY(task_id, revision) REFERENCES draft_revisions(task_id, revision)
+        )
+    """)
     # Old workers saved the result before removing the container. Adopt only the
     # latest result for tasks still at the handoff, including already-cleaned runs.
     rows = (await conn.exec_driver_sql("""
@@ -71,9 +102,26 @@ async def migrate(conn: AsyncConnection) -> None:
           AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
     """)).all()
     for row in rows:
-        result = json.loads(row.result)
+        try:
+            result = parse_result(row.result)
+        except DraftError as exc:
+            await conn.exec_driver_sql(
+                "UPDATE draft_runs SET failed_from = state, state = 'failed', error = ? WHERE run_id = ?",
+                (str(exc), row.run_id),
+            )
+            await record_failure(conn, row.run_id, row.task_id, str(exc))
+            continue
         if "questions" in result:
             await ask_questions(conn, row.run_id, row.task_id, result["questions"])
+
+
+async def record_failure(conn: AsyncConnection, run_id: str, task_id: int, error: str) -> None:
+    await conn.exec_driver_sql(
+        "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'failure', ?)",
+        (run_id, f"Task #{task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
+    )
+    failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
+    await conn.exec_driver_sql("UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?", (failure, task_id))
 
 
 async def ask_questions(conn: AsyncConnection, run_id: str, task_id: int, questions: list[str]) -> None:
@@ -225,15 +273,7 @@ class DraftQueue:
                      (run_id, "snapshot", f"Task #{task_id} · revision v{revision}\nSHA-256: {digest}")],
                 )
             if error:
-                await conn.exec_driver_sql(
-                    "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'failure', ?)",
-                    (run_id, f"Task #{task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
-                )
-                failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
-                await conn.exec_driver_sql(
-                    "UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?",
-                    (failure, task_id),
-                )
+                await record_failure(conn, run_id, task_id, error)
 
     async def cleaned(self, run: Run) -> None:
         async with self.engine.begin() as conn:

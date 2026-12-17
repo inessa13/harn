@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from . import draft_runs
 from .intake import IncomingMessage
+from .revisions import binding
 
 
 log = logging.getLogger(__name__)
@@ -352,7 +354,7 @@ class Store:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation or drafting failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),
@@ -402,6 +404,38 @@ class Store:
                 JOIN draft_events s ON s.run_id = v.run_id AND s.kind = 'snapshot'
                 WHERE e.id = ?
             """, (event_id,))).one()
+
+    async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
+                      message_id: int, key: str) -> bool:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            review = (await conn.exec_driver_sql("""
+                SELECT v.task_id, v.revision, v.run_id, v.sha256, v.archive FROM draft_revisions v
+                JOIN tasks t ON t.id = v.task_id JOIN draft_events e ON e.run_id = v.run_id
+                WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
+                  AND e.kind = 'snapshot' AND e.message_id = ? AND v.approval_key = ?
+                  AND v.revision = (SELECT MAX(revision) FROM draft_revisions WHERE task_id = t.id)
+                  AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+            """, (chat_id, topic, message_id, key))).first()
+            if review is None or binding(review.run_id, review.revision, review.sha256) != key:
+                return False
+            if hashlib.sha256(review.archive).hexdigest() != review.sha256:
+                return False
+            inserted = await conn.exec_driver_sql("""
+                INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
+            """, (update_id, review.task_id, chat_id, topic,
+                  f"Task #{review.task_id} · RECORDING_SPEC\nRevision v{review.revision} approved."))
+            if not inserted.rowcount:
+                return False
+            await conn.exec_driver_sql("""
+                INSERT INTO draft_approvals(task_id, revision, sha256, user_id) VALUES (?, ?, ?, ?)
+            """, (review.task_id, review.revision, review.sha256, user_id))
+            await conn.exec_driver_sql(
+                "UPDATE tasks SET state = 'RECORDING_SPEC' WHERE id = ?", (review.task_id,)
+            )
+            await self.retire_button(conn, review.run_id)
+            return True
 
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:

@@ -21,5 +21,6 @@
 
 ## 4. Hand off the approved revision
 
-- [ ] 4.1 Handle the approval callback by checking actor, group, topic, displayed message, state, revision and snapshot hash. Persist the approval and enter `RECORDING_SPEC` atomically. Test rollback, duplicate clicks, a stale or mismatched binding, unauthorized approval and feedback racing with approval. Document the resulting state and what the displayed approval covers.
+- [x] 4.1 Handle the approval callback by checking actor, group, topic, displayed message, state, revision and snapshot hash. Persist the approval and enter `RECORDING_SPEC` atomically. Test rollback, duplicate clicks, a stale or mismatched binding, unauthorized approval and feedback racing with approval. Document the resulting state and what the displayed approval covers.
 - [ ] 4.2 Exercise the full path in a test topic with GitHub and Bitbucket checkouts. Start from an existing prepared task, answer a question, request an edit to v1, approve v2 and compare the displayed bytes and hash with the saved approval. Restart during a run and during delivery. Verify the task ID, session, both clean bases and single approval, then run the full test suite and strict OpenSpec validation.
+  The Docker integration test exercises this path with the pinned Codex CLI, a local model upstream and simulated Telegram updates. Live acceptance uses the [test forum procedure](../../../docs/telegram.md#verify-approval-in-a-test-forum).

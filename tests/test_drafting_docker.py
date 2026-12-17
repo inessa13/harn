@@ -1,13 +1,16 @@
 """Run with HARN_TEST_DOCKER=1 after building the worker and orchestrator."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 from contextlib import ExitStack
 from pathlib import Path
+from io import BytesIO
 from time import time
+from zipfile import ZipFile
 from uuid import uuid4
 
 import docker
@@ -15,9 +18,10 @@ import pytest
 
 from harn.draft_runs import DraftQueue
 from harn.drafting import RuntimeRunner, process_run, worker_mounts
+from harn.storage import ProjectBase
 from harn.telegram import deliver_one, handle_update
 from harn.workspace import ensure_scaffold, task_directory
-from tests.fixtures import event, write_change
+from tests.fixtures import CATALOG, approval_event, event, write_change
 
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires built worker and proxy images")
@@ -26,7 +30,9 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     settings.workspace_root = tmp_path / "workspaces"
     root = task_directory(settings.workspace_root, 1)
     ensure_scaffold(root, 1)
-    write_change(root, 1)
+    fixture_change = write_change(tmp_path / "fixture", 1)
+    files = {p.relative_to(fixture_change).as_posix(): p.read_text() for p in fixture_change.rglob("*.md")}
+    bases = {}
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
         subprocess.run(["git", "init", "--quiet", checkout], check=True)
@@ -35,7 +41,15 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
                         "commit", "--quiet", "-m", "Base"], cwd=checkout, check=True)
     await handle_update(event(1, "repos: api, ui\nRead two projects"), settings, store)
-    await store.finish_preparation(await store.claim_preparation(), None)
+    for alias in ("api", "ui"):
+        checkout = root / "repos" / alias
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
+        base = ProjectBase(CATALOG[alias]["url"], "main", sha, "node", "test")
+        subprocess.run(["git", "remote", "add", "origin", base.url], cwd=checkout, check=True)
+        bases[alias] = await store.save_base(1, alias, base)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE tasks SET state='SPEC_DRAFTING' WHERE id=1")
+    await handle_update(event(2, "/retry"), settings, store)
     queue = DraftQueue(store.engine)
     run = await queue.next_run(int(time()), 120)
     client = docker.from_env()
@@ -56,7 +70,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             stack.callback(container.remove, force=True)
             container.start()
 
-        service("upstream", ["python", "-c", fixture], {})
+        service("upstream", ["python", "-c", fixture], {"DRAFT_FILES": json.dumps(files)})
         service("model-proxy", ["python", "-m", "harn.model_proxy"], {
             "OPENAI_API_KEY": "upstream-test-key", "MODEL_RESPONSES_URL": "http://upstream:8080/v1/responses",
         })
@@ -89,7 +103,9 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 container.remove(force=True)
 
         runtime = RuntimeRunner(client, settings)
-        for expected in ({"questions": ["Which branch?"]}, {"summary": "Drafted for release"}):
+        results = ({"questions": ["Which branch?"]}, {"summary": "Drafted for release"},
+                   {"summary": "Added rollback instructions."})
+        for turn, expected in enumerate(results):
             stack.callback(remove_worker, run)
             await process_run(queue, runtime, run)
             container = runtime.find(run)
@@ -102,6 +118,14 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 "/task/openspec/config.yaml": False, "/task/repos/api": False, "/task/repos/ui": False,
             }
             assert list(container.attrs["NetworkSettings"]["Networks"]) == [net.name]
+            if turn == 0:
+                assert container.status == "running"
+                await store.engine.dispose()
+                store = await open_store()
+                queue = DraftQueue(store.engine)
+                recovered = await queue.next_run(int(time()), 120)
+                assert recovered.run_id == run.run_id and recovered.state == "launched"
+                assert runtime.find(recovered).id == container.id
             async with asyncio.timeout(90):
                 while container.status != "exited":
                     await asyncio.sleep(0.2)
@@ -122,10 +146,39 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             assert runtime.find(run) is None
             if run.resume_thread:
                 assert run.resume_thread == thread
+            bot.send_message.return_value = event(810 + turn).message
+            bot.send_document.return_value = event(820 + turn).message
+            # Reopen SQLite between the first outbound item and the rest of this turn.
+            await deliver_one(bot, store)
+            await store.engine.dispose()
+            store = await open_store()
+            queue = DraftQueue(store.engine)
+            while await deliver_one(bot, store):
+                pass
+            if turn == 2:
+                delivery = bot.send_document.await_args.kwargs
+                data = delivery["document"].data
+                with ZipFile(BytesIO(data)) as archive:
+                    assert b"rollback instructions" in archive.read("design.md")
+                key = delivery["reply_markup"].inline_keyboard[0][0].callback_data
+                await handle_update(approval_event(8, first_key, message_id=821, topic=10), settings, store, bot)
+                assert (await store.task(-42, 10)).state == "WAITING_APPROVAL"
+                await handle_update(approval_event(9, key, message_id=822, topic=10), settings, store, bot)
+                with sqlite3.connect(db_path) as db:
+                    assert db.execute("SELECT task_id, revision, sha256 FROM draft_approvals").fetchall() == [
+                        (1, 2, hashlib.sha256(data).hexdigest())]
+                assert (await store.task(-42, 10)).state == "RECORDING_SPEC"
+                assert await store.project_bases(1) == bases
+                for alias, base in bases.items():
+                    checkout = root / "repos" / alias
+                    assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout).decode().strip() == base.sha
+                    assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=checkout)
             else:
-                while await deliver_one(bot, store):
-                    pass
-                await handle_update(event(2, "Use the release branch", reply_to_message=event(800).message),
+                if turn:
+                    first_key = bot.send_document.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+                reply_to = 821 if turn else 810
+                answer = "Add rollback instructions" if turn else "Use the release branch"
+                await handle_update(event(4 + turn, answer, reply_to_message=event(reply_to).message),
                                     settings, store)
                 run = await queue.next_run(int(time()), 120)
                 assert run.resume_thread == thread

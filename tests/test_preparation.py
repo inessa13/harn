@@ -550,7 +550,7 @@ async def test_retry_from_two_members_and_replay(settings, store, bot, projects,
     with sqlite3.connect(db_path) as db:
         replies = db.execute("SELECT reply FROM processed_updates WHERE update_id IN (11,12)").fetchall()
     assert sorted(reply[0] for reply in replies) == [
-        "Resuming preparation for task #1.", "Task #1 is PREPARING. Use /retry after a preparation failure."
+        "Resuming preparation for task #1.", "Task #1 is PREPARING. Use /retry after a preparation or drafting failure."
     ]
     await store.engine.dispose()
     store = await open_store()

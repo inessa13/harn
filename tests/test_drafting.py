@@ -83,7 +83,8 @@ def output(thread_id, message):
 
 @pytest.mark.parametrize("message", [None, "plain text", "[]", "{}", '{"questions":[]}', '{"summary":" "}',
                                      '{"questions":[42]}', '{"summary":"ok","extra":0}',
-                                     json.dumps({"questions": ["x" * 4097]})])
+                                     json.dumps({"questions": ["x" * 4097]}),
+                                     json.dumps({"questions": ["\ud800"]}), json.dumps({"summary": "\ud800"})])
 def test_rejects_invalid_draft(message):
     with pytest.raises(DraftError):
         draft_result(output(str(uuid4()), message))

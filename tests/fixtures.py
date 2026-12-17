@@ -27,6 +27,17 @@ def write_change(task_root, task_id):
     return change
 
 
+def approval_event(number, key, *, message_id=801, topic=55, chat=-42, actor=7, is_bot=False):
+    return Update.model_validate({
+        "update_id": number,
+        "callback_query": {
+            "id": str(number), "chat_instance": "forum",
+            "from": {"id": actor, "is_bot": is_bot, "first_name": "Reviewer"},
+            "data": key, "message": event(message_id, thread_id=topic, chat_id=chat).message,
+        },
+    })
+
+
 def event(
     number, text="repos: api\nSample request", *, chat_id=-42, user_id=7, thread_id=10, is_topic=True,
     is_forum=True, is_bot=False, sender_chat=None, message_id=None, date=None, **fields,

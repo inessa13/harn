@@ -11,7 +11,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import BotCommandScopeChat, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from aiogram.types import BotCommandScopeChat, BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from sqlalchemy.exc import OperationalError
 
 from .catalog import CatalogUnavailable, load_catalog
@@ -82,6 +82,24 @@ async def handle_command(
 
 
 async def handle_update(update: Update, settings: Settings, store: Store, bot: Bot | None = None) -> None:
+    query = update.callback_query
+    if query is not None:
+        message = query.message
+        accepted = False
+        if (query.data and query.data.startswith("approve:") and isinstance(message, Message)
+                and message.chat.is_forum and message.is_topic_message and (message.message_thread_id or 0) > 1
+                and message.chat.id == settings.chat_id and not query.from_user.is_bot
+                and query.from_user.id in settings.allowed_user_ids):
+            accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
+                                           message.message_thread_id, message.message_id, query.data[8:])
+        client = bot or update.bot
+        if client:
+            try:
+                await client.answer_callback_query(query.id, text="Revision approved." if accepted
+                                                   else "This approval is unavailable.")
+            except TelegramAPIError as exc:
+                log.info("Could not answer callback update_id=%s (%s)", update.update_id, type(exc).__name__)
+        return
     message = update.message
     if message is None:
         log.info("Skipped update update_id=%s — no message", update.update_id)
@@ -158,7 +176,7 @@ async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
     offset = None
     while True:
         try:
-            updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message"])
+            updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message", "callback_query"])
             for update in updates:
                 await handle_update(update, settings, store, bot)
                 # The next getUpdates call with this offset acknowledges the update.

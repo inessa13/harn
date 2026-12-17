@@ -30,6 +30,21 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 In `WAITING_APPROVAL`, the bot posts a numbered summary and a ZIP in the original topic. Open the ZIP to read every file using its relative path. The document caption includes the SHA-256 of the downloadable bytes. For changes, use Telegram’s Reply action on the current summary or ZIP after the ZIP arrives. The first accepted feedback withdraws that revision’s approval control and continues its Codex session. The revised files arrive with the next version number. A restart resumes pending delivery from SQLite.
 
+Any allowlisted member can select **Approve vN** on the current archive. harn records its SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. This approval covers all files in that ZIP across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome.
+
+## Verify approval in a test forum
+
+1. Use a dedicated topic with a prepared GitHub and Bitbucket task. Ask for a clarification before drafting in the task description. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
+2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and ZIP.
+3. Reply to v1 with one specific edit. Check that the v1 button expires. Restart during delivery of v2 and download the v2 ZIP. Verify the requested edit in the archive.
+4. Select **Approve v2**, then use `/status` to check for `RECORDING_SPEC`. Compare the caption and the digest from `sha256sum task-2-v2.zip` with the SQLite approval. Substitute the actual task ID and file name.
+
+```sh
+docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id=2" > approval-check.txt
+```
+
+The task should have one approval, one Codex thread across all runs, and both original project bases. On an upgrade with an already completed summary, harn validates and publishes v1 automatically. The clarification step can be exercised in a separate test topic.
+
 ## Verify intake in a test forum group
 
 1. In @BotFather, select `/setprivacy`, choose the test bot and select `Disable`. If the bot is already in the group, remove it and add it again to apply the setting. Give it permission to send messages in the topic. [Telegram privacy mode](https://core.telegram.org/bots/features#privacy-mode)
