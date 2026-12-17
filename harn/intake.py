@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .catalog import project_url
+
 
 @dataclass(frozen=True)
 class IncomingMessage:
@@ -14,10 +16,12 @@ class IncomingMessage:
     def is_allowed(self, chat_id: int, allowed_users: frozenset[int]) -> bool:
         return self.access_denial_reason(chat_id, allowed_users) is None
 
-    def access_denial_reason(self, chat_id: int, allowed_users: frozenset[int]) -> str | None:
+    def access_denial_reason(
+        self, chat_id: int, allowed_users: frozenset[int], *, allow_general: bool = False
+    ) -> str | None:
         if self.chat_id != chat_id:
             return "chat ID does not match HARN_CHAT_ID"
-        if self.thread_id is None or self.thread_id <= 1:
+        if not allow_general and (self.thread_id is None or self.thread_id <= 1):
             return "outside a dedicated forum topic"
         if self.user_id not in allowed_users:
             return "user is not in HARN_ALLOWED_USER_IDS"
@@ -55,8 +59,8 @@ class TaskRequest:
         for alias in self.aliases:
             if alias not in catalog:
                 raise InvalidRequest(f"Unknown project alias '{alias}'.", log_reason="unknown project alias")
-            url = catalog[alias].get("url")
-            if not isinstance(url, str) or not url.strip():
+            url = project_url(catalog[alias])
+            if url is None:
                 raise InvalidRequest(f"Project '{alias}' has no URL.", log_reason="project has no URL")
-            selected[alias] = url.strip()
+            selected[alias] = url
         return selected

@@ -1,0 +1,212 @@
+import re
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import SendMessage
+
+from harn.catalog import CatalogUnavailable
+from harn.commands import CHAT_HINT, EXAMPLE, REPOS_USAGE
+from harn.telegram import deliver_one, handle_update, register_menu
+from tests.fixtures import event
+
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]
+
+
+@pytest.mark.parametrize(("thread", "is_topic"), [(None, False), (1, True), (10, True)])
+async def test_command_reply_replay_after_failed_send(thread, is_topic, settings, store, open_store, bot, catalog):
+    update = event(111, "/repos@harnBOT", thread_id=thread, is_topic=is_topic)
+    await handle_update(update, settings, store, bot)
+    bot.send_message.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text="x"), "offline")
+    with patch("harn.telegram.time", return_value=100):
+        assert await deliver_one(bot, store)
+        assert not await deliver_one(bot, store)
+    catalog.assert_called_once()
+    catalog.side_effect = AssertionError("Replay read the catalog")
+    await store.engine.dispose()
+    store = await open_store()
+    await handle_update(update, settings, store, bot)
+    bot.send_message.side_effect = None
+    with patch("harn.telegram.time", return_value=130):
+        assert await deliver_one(bot, store)
+        assert not await deliver_one(bot, store)
+    first, second = bot.send_message.await_args_list
+    assert first == second
+    args = dict(chat_id=-42, text="Repositories (1/1)\napi\nui")
+    if thread == 10:
+        args["message_thread_id"] = 10
+    assert first.kwargs == args
+
+
+@pytest.mark.parametrize("fields", [
+    {"user_id": 8}, {"chat_id": -43}, {"is_bot": True}, {"user_id": None},
+    {"is_forum": False}, {"sender_chat": {"id": -42, "type": "supergroup"}},
+])
+async def test_command_access_precedes_catalog_and_bot_lookup(settings, store, bot, catalog, fields):
+    await handle_update(event(1, "/repos@HarnBot", **fields), settings, store, bot)
+    catalog.assert_not_called()
+    bot.me.assert_not_awaited()
+    assert not await store.was_processed(1)
+
+
+async def test_other_bot_unknown_and_arguments(settings, store, bot, catalog):
+    await handle_update(event(1, "/repos@AnotherBot"), settings, store, bot)
+    assert not await store.was_processed(1)
+    for number, (command, expected) in enumerate([
+        ("/retry", "Unknown command. Use /help"), ("/typo@HarnBot", "Unknown command."),
+        ("/help 1", "Usage: /help"), ("/details a", "Usage: /details"),
+        ("/clearchat 10", "Usage: /clearchat"), ("/status\ntwo", "Usage: /status"),
+        ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
+        ("/repos 1 2", REPOS_USAGE), ("/repos invalid", REPOS_USAGE),
+    ], 2):
+        await handle_update(event(number, command), settings, store, bot)
+        assert await deliver_one(bot, store)
+        assert bot.send_message.await_args.kwargs["text"].startswith(expected)
+    catalog.assert_not_called()
+    assert await store.next_cleanup() is None
+
+
+async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
+    bot.set_my_commands.side_effect = [TelegramNetworkError(SendMessage(chat_id=-42, text="x"), "offline"), True]
+    with patch("harn.telegram.asyncio.sleep") as sleep:
+        await register_menu(bot, settings.chat_id)
+    sleep.assert_awaited_once()
+    first, second = bot.set_my_commands.await_args_list
+    assert first == second
+    menu = first.kwargs["commands"]
+    assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
+    assert [item.command for item in menu] == ["help", "repos", "status", "details", "clearchat"]
+    for number, thread in enumerate([None, 10], 1):
+        await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
+        await deliver_one(bot, store)
+        help_text = bot.send_message.await_args.kwargs["text"]
+        for item in menu:
+            assert f"/{item.command} — {item.description}" in help_text
+        for phrase in [EXAMPLE, "dedicated topic", "General", "48 hours", "can_delete_messages", "untracked"]:
+            assert phrase in help_text
+
+
+async def test_catalog_pages_and_errors(settings, store, bot, catalog):
+    aliases = [f"api-{n:03d}-" + "v" * 200 for n in range(46)]
+    catalog.return_value = {name: {"url": " url "} for name in reversed(aliases)}
+    catalog.return_value.update({"reserved": {}, "spaces": {"url": " \n"}, "number": {"url": 7}})
+    listing = []
+    page = 1
+    while True:
+        await handle_update(event(page, "/repos" if page == 1 else f"/repos {page}"), settings, store, bot)
+        await deliver_one(bot, store)
+        text = bot.send_message.await_args.kwargs["text"]
+        assert len(text) <= 4096
+        header, *rows = text.splitlines()
+        assert re.fullmatch(rf"Repositories \({page}/\d+\)", header)
+        if not rows[-1].startswith("Next:"):
+            listing.extend(rows)
+            break
+        assert rows.pop() == f"Next: /repos {page + 1}"
+        listing.extend(rows)
+        page += 1
+    assert listing == aliases and page > 1
+    await handle_update(event(50, "/repos 9000"), settings, store, bot)
+    await deliver_one(bot, store)
+    assert f"1–{page}" in bot.send_message.await_args.kwargs["text"]
+    catalog.return_value = {"empty": {}}
+    await handle_update(event(51, "/repos"), settings, store, bot)
+    await deliver_one(bot, store)
+    assert "no available repositories" in bot.send_message.await_args.kwargs["text"]
+    catalog.side_effect = CatalogUnavailable()
+    await handle_update(event(52, "/repos"), settings, store, bot)
+    await deliver_one(bot, store)
+    assert "try again" in bot.send_message.await_args.kwargs["text"]
+
+
+async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_store):
+    description = "  First line\n\n**literal** <tag>  \n"
+    await handle_update(event(1, f"repos: api, ui\n{description}"), settings, store)
+    await deliver_one(bot, store)
+    original = await store.task(-42, 10)
+    await handle_update(event(2, "repos: ui\nOther"), settings, store)
+    await deliver_one(bot, store)
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered."
+    catalog.side_effect = AssertionError("Unexpected catalog read")
+    await store.engine.dispose()
+    store = await open_store()
+    await handle_update(event(3, "тест", thread_id=None, is_topic=False), settings, store)
+    assert not await deliver_one(bot, store)
+    for number, (command, thread, expected) in enumerate([
+        ("тест", 10, CHAT_HINT), ("тест", 11, "Start the first line"),
+        ("repos: api", 10, "Add a task description"), ("repos:\nTest", 10, "Enter a project alias"),
+        ("/status", 10, "Task #1 · NEW"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
+        ("/status", 11, EXAMPLE), ("/details", 11, EXAMPLE),
+        ("/status", None, "dedicated topic"), ("/details", None, "dedicated topic"),
+    ], 4):
+        await handle_update(event(number, command, thread_id=thread), settings, store, bot)
+        await deliver_one(bot, store)
+        args = bot.send_message.await_args.kwargs
+        assert expected in args["text"]
+        assert args.get("message_thread_id") == thread
+        if thread == 10 and command == "/status":
+            assert args["text"] == expected
+        if thread == 10 and command == "/details":
+            assert f"Repositories: api, ui\nDescription:\n{description}" in args["text"]
+            assert "failure" not in args["text"].lower()
+    assert await store.task(-42, 10) == original
+    assert await store.task(-42, 11) is None and await store.task(-42, 1) is None
+
+
+async def test_details_legacy_and_failures(settings, store, bot, catalog):
+    await handle_update(event(1), settings, store)
+    await deliver_one(bot, store)
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("UPDATE tasks SET created_at = NULL, state = 'FAILED' WHERE id = 1")
+    catalog.side_effect = CatalogUnavailable()
+    await store.record_failure(1, "prepare", "original failure")
+    for number, project in enumerate(["api", None], 2):
+        await store.record_failure(1, "verify", "latest reason", project)
+        await handle_update(event(number, "/details"), settings, store)
+        await deliver_one(bot, store)
+        text = bot.send_message.await_args.kwargs["text"]
+        assert "Task #1 · FAILED\nCreated: unknown" in text
+        assert "original failure" not in text
+        assert "Stage: verify" in text and "Reason: latest reason" in text
+        assert ("Repository: api" in text) == bool(project)
+    await handle_update(event(4, "/status"), settings, store)
+    await deliver_one(bot, store)
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · FAILED"
+
+
+async def test_long_details_queued_in_full_across_restart(settings, store, open_store, bot):
+    description = "é\n" * 2020 + " <tag> "
+    await handle_update(event(1, "repos: api\n" + description), settings, store)
+    await deliver_one(bot, store)
+    update = event(2, "/details")
+    await handle_update(update, settings, store)
+    snapshot = (await store.next_reply(0)).text
+    assert len(snapshot) > 4096 and snapshot.endswith(description)
+    bot.send_document.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text="x"), "offline")
+    with patch("harn.telegram.time", return_value=100):
+        await deliver_one(bot, store)
+    await store.engine.dispose()
+    store = await open_store()
+    await store.record_failure(1, "verify", "later")
+    await handle_update(update, settings, store)
+    bot.send_document.side_effect = None
+    await deliver_one(bot, store)
+    for call in bot.send_document.await_args_list:
+        assert call.kwargs["chat_id"] == -42 and call.kwargs["message_thread_id"] == 10
+        assert call.kwargs["document"].data.decode() == snapshot
+    assert not await deliver_one(bot, store)
+
+
+async def test_oversized_catalog_alias_fits_text_pages(settings, store, bot, catalog):
+    alias = "a" * 5000
+    catalog.return_value = {alias: {"url": "url"}}
+    parts = []
+    for page in (1, 2):
+        await handle_update(event(page, f"/repos {page}"), settings, store)
+        await deliver_one(bot, store)
+        text = bot.send_message.await_args.kwargs["text"]
+        assert len(text) <= 4096
+        parts.append(text.splitlines()[1])
+    assert "".join(parts) == alias

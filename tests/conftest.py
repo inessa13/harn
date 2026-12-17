@@ -1,9 +1,14 @@
 from contextlib import AsyncExitStack
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
+from aiogram import Bot
 
+from harn.config import Settings
 from harn.storage import Store
+from tests.fixtures import CATALOG, event
 
 
 @pytest.fixture
@@ -25,3 +30,33 @@ async def open_store(db_path):
 @pytest_asyncio.fixture
 async def store(open_store):
     return await open_store()
+
+
+@pytest.fixture
+def settings(db_path):
+    return Settings(
+        _env_file=None,
+        bot_token="test",
+        chat_id=-42,
+        allowed_user_ids=[7],
+        meta_repo_url="https://example.org/meta",
+        database_path=db_path,
+    )
+
+
+@pytest.fixture
+def bot():
+    bot = Mock(spec=Bot)
+    bot.id = 123
+    bot.me.return_value = SimpleNamespace(username="HarnBot")
+    bot.get_chat_member.return_value = SimpleNamespace(status="administrator", can_delete_messages=True)
+    bot.send_message.return_value = event(800).message
+    bot.send_document.return_value = event(801).message
+    return bot
+
+
+@pytest.fixture
+def catalog(monkeypatch):
+    loader = Mock(return_value=CATALOG)
+    monkeypatch.setattr("harn.telegram.load_catalog", loader)
+    return loader

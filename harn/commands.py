@@ -1,0 +1,72 @@
+from aiogram.types import BotCommand
+
+from .catalog import project_url
+from .storage import Task
+
+
+COMMANDS = [
+    BotCommand(command="help", description="Show commands and how to register a task"),
+    BotCommand(command="repos", description="List available repository aliases"),
+    BotCommand(command="status", description="Show this topic's task ID and state"),
+    BotCommand(command="details", description="Show this topic's task details"),
+    BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
+]
+TEXT_LIMIT = 4096
+EXAMPLE = "repos: api\nVerify the API response"
+HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS) + (
+    "\n\nUse /help and /repos in any topic, including General. "
+    "In a dedicated topic, register a task with a message like this:\n"
+    f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
+    "Any allowlisted member can use /clearchat in a dedicated topic. "
+    "It covers tracked messages under 48 hours old, through the command. "
+    "Messages from before tracking began are untracked and stay in the topic. The bot needs the Delete messages "
+    "administrator right (can_delete_messages)."
+)
+TOPIC_HINT = "Open the task's dedicated topic to use this command."
+CHAT_HINT = "Use /status to see this task or /help for available commands."
+REPOS_USAGE = "Usage: /repos [positive page number], for example /repos 2."
+
+
+def repository_page(catalog: dict[str, dict], requested: str) -> str:
+    aliases = sorted(alias for alias, entry in catalog.items() if project_url(entry))
+    if not aliases:
+        return "There are no available repositories."
+
+    # Reserve room for navigation even when a single TOML key spans multiple pages.
+    upper_bound = sum(len(alias) + 1 for alias in aliases)
+    capacity = TEXT_LIMIT - len(f"Repositories ({upper_bound}/{upper_bound})\n\nNext: /repos {upper_bound}")
+    pages: list[list[str]] = [[]]
+    size = 0
+    for alias in aliases:
+        for start in range(0, max(1, len(alias)), capacity):
+            part = alias[start:start + capacity]
+            if pages[-1] and size + 1 + len(part) > capacity:
+                pages.append([])
+                size = 0
+            if pages[-1]:
+                size += 1  # Newline between aliases.
+            pages[-1].append(part)
+            size += len(part)
+    total = len(pages)
+    digits = requested.lstrip("0")
+    if len(digits) > len(str(total)) or int(digits) > total:
+        return f"Available repository pages: 1–{total}. Use /repos 1."
+    number = int(digits)
+    listing = "\n".join(pages[number - 1])
+    footer = f"\nNext: /repos {number + 1}" if number < total else ""
+    return f"Repositories ({number}/{total})\n{listing}{footer}"
+
+
+def task_details(task: Task) -> str:
+    fields = [
+        f"Task #{task.id} · {task.state}",
+        f"Created: {task.created_at or 'unknown'}",
+        f"Repositories: {', '.join(task.projects)}",
+        f"Description:\n{task.description}",
+    ]
+    if task.failure:
+        fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
+        if task.failure.project is not None:
+            fields.append(f"Repository: {task.failure.project}")
+        fields.append(f"Reason: {task.failure.reason}")
+    return "\n".join(fields)

@@ -46,3 +46,8 @@ def load_catalog(repository_url: str) -> dict[str, dict]:
         return projects
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as exc:
         raise CatalogUnavailable("Could not read the project catalog") from exc
+
+
+def project_url(entry: dict) -> str | None:
+    url = entry.get("url")
+    return url.strip() if isinstance(url, str) and url.strip() else None

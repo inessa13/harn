@@ -20,6 +20,8 @@ def startup_env(monkeypatch, db_path):
     monkeypatch.setenv("HARN_CHAT_ID", "-42")
     monkeypatch.setenv("HARN_META_REPO_URL", "https://example.org/meta")
     monkeypatch.setenv("HARN_DATABASE_PATH", str(db_path))
+    monkeypatch.setattr(startup, "run_cleanups", AsyncMock())
+    monkeypatch.setattr(startup, "register_menu", AsyncMock())
     monkeypatch.setattr(startup, "poll_updates", AsyncMock())
     monkeypatch.setattr(startup, "deliver_replies", AsyncMock())
 
@@ -29,6 +31,8 @@ async def test_successful_startup_logs_once(startup_env, caplog):
     with caplog.at_level(logging.INFO):
         await startup.main()
 
+    startup.run_cleanups.assert_awaited_once()
+    startup.register_menu.assert_awaited_once()
     startup.poll_updates.assert_awaited_once()
     startup.deliver_replies.assert_awaited_once()
     levels = [record.levelno for record in caplog.records if record.getMessage() == STARTUP_MESSAGE]

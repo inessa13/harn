@@ -3,9 +3,10 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from time import time
 
 from sqlalchemy import URL
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from .intake import IncomingMessage
 
@@ -18,6 +19,37 @@ class PendingReply:
     text: str
 
 
+@dataclass(frozen=True)
+class ExecutionFailure:
+    stage: str
+    reason: str
+    project: str | None = None
+
+
+@dataclass(frozen=True)
+class Task:
+    id: int
+    state: str
+    description: str
+    projects: dict[str, str]
+    created_at: str | None
+    failure: ExecutionFailure | None
+
+
+MESSAGE_LIFETIME = 48 * 60 * 60
+
+
+@dataclass(frozen=True)
+class Cleanup:
+    update_id: int
+    chat_id: int
+    thread_id: int
+    cutoff: int
+    cursor: int
+    single_until: int
+    partial: bool
+
+
 class Store:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
@@ -28,6 +60,7 @@ class Store:
         engine = create_async_engine(URL.create("sqlite+aiosqlite", database=str(path)))
         try:
             async with engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS tasks (
                         id INTEGER PRIMARY KEY,
@@ -40,6 +73,11 @@ class Store:
                         UNIQUE(chat_id, thread_id)
                     )
                 """)
+                columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(tasks)")}
+                if "created_at" not in columns:
+                    await conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN created_at TEXT")
+                if "latest_failure" not in columns:
+                    await conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN latest_failure TEXT")
                 # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
@@ -54,6 +92,24 @@ class Store:
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
+                """)
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS topic_messages (
+                        chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+                        message_id INTEGER NOT NULL, sent_at INTEGER NOT NULL,
+                        PRIMARY KEY(chat_id, thread_id, message_id)
+                    )
+                """)
+                await conn.exec_driver_sql("""
+                    CREATE INDEX IF NOT EXISTS topic_message_age ON topic_messages(sent_at)
+                """)
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS cleanups (
+                        update_id INTEGER PRIMARY KEY REFERENCES processed_updates(update_id),
+                        cutoff INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
+                        single_until INTEGER NOT NULL DEFAULT 0, partial INTEGER NOT NULL DEFAULT 0,
+                        retry_at INTEGER NOT NULL DEFAULT 0
+                    )
                 """)
         except BaseException:
             await engine.dispose()
@@ -74,8 +130,8 @@ class Store:
 
             await conn.exec_driver_sql(
                 """
-                INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects)
-                VALUES (?, ?, ?, 'NEW', ?, ?)
+                INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects, created_at)
+                VALUES (?, ?, ?, 'NEW', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
                 ON CONFLICT(chat_id, thread_id) DO NOTHING
             """,
                 (
@@ -106,6 +162,26 @@ class Store:
             )
             return task_id
 
+    async def task(self, chat_id: int, thread_id: int) -> Task | None:
+        async with self.engine.connect() as conn:
+            result = await conn.exec_driver_sql(
+                """SELECT id, state, description, projects, created_at, latest_failure
+                   FROM tasks WHERE chat_id = ? AND thread_id = ?""",
+                (chat_id, thread_id),
+            )
+            row = result.first()
+            if row is None:
+                return None
+            failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
+            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at, failure)
+
+    async def record_failure(
+        self, task_id: int, stage: str, reason: str, project: str | None = None
+    ) -> None:
+        failure = json.dumps({"stage": stage, "reason": reason, "project": project}, ensure_ascii=False)
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE tasks SET latest_failure = ? WHERE id = ?", (failure, task_id))
+
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
@@ -114,7 +190,7 @@ class Store:
             )
             return result.first() is not None
 
-    async def reject(self, message: IncomingMessage, reason: str) -> None:
+    async def queue_reply(self, message: IncomingMessage, text: str) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
                 """
@@ -122,7 +198,7 @@ class Store:
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(update_id) DO NOTHING
             """,
-                (message.update_id, message.chat_id, message.thread_id, reason),
+                (message.update_id, message.chat_id, message.thread_id or 1, text),
             )
 
     async def next_reply(self, now: int) -> PendingReply | None:
@@ -144,3 +220,99 @@ class Store:
                 "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?",
                 (timestamp, update_id),
             )
+
+    async def expire_messages(self) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "DELETE FROM topic_messages WHERE sent_at <= ?", (int(time()) - MESSAGE_LIFETIME,)
+            )
+
+    @staticmethod
+    async def _track(
+        conn: AsyncConnection, chat_id: int, thread_id: int, message_id: int, sent_at: int
+    ) -> None:
+        if thread_id > 1 and sent_at > int(time()) - MESSAGE_LIFETIME:
+            await conn.exec_driver_sql(
+                """INSERT INTO topic_messages (chat_id, thread_id, message_id, sent_at)
+                   VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                (chat_id, thread_id, message_id, sent_at),
+            )
+
+    async def track_message(self, chat_id: int, thread_id: int, message_id: int, sent_at: int) -> None:
+        async with self.engine.begin() as conn:
+            await self._track(conn, chat_id, thread_id, message_id, sent_at)
+
+    async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
+        async with self.engine.begin() as conn:
+            await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            await conn.exec_driver_sql(
+                "UPDATE processed_updates SET next_attempt_at = NULL WHERE update_id = ?", (reply.update_id,)
+            )
+
+    async def start_cleanup(self, message: IncomingMessage, cutoff: int) -> None:
+        async with self.engine.begin() as conn:
+            result = await conn.exec_driver_sql(
+                """INSERT INTO processed_updates (update_id, chat_id, thread_id, reply, next_attempt_at)
+                   VALUES (?, ?, ?, '', NULL) ON CONFLICT(update_id) DO NOTHING""",
+                (message.update_id, message.chat_id, message.thread_id),
+            )
+            if result.rowcount:
+                await conn.exec_driver_sql(
+                    "INSERT INTO cleanups (update_id, cutoff) VALUES (?, ?)", (message.update_id, cutoff)
+                )
+
+    async def next_cleanup(self) -> Cleanup | None:
+        async with self.engine.connect() as conn:
+            result = await conn.exec_driver_sql(
+                """SELECT update_id, chat_id, thread_id, cutoff, cursor, single_until, partial
+                   FROM cleanups JOIN processed_updates USING (update_id)
+                   WHERE retry_at <= ? ORDER BY update_id LIMIT 1""",
+                (int(time()),),
+            )
+            row = result.first()
+            return Cleanup(*row) if row else None
+
+    async def cleanup_batch(self, job: Cleanup) -> list[int]:
+        # After Telegram rejects a batch, visit its remaining IDs individually.
+        limit = 1 if job.cursor < job.single_until else 100
+        async with self.engine.connect() as conn:
+            result = await conn.exec_driver_sql(
+                """SELECT message_id FROM topic_messages WHERE chat_id = ? AND thread_id = ?
+                   AND message_id > ? AND message_id <= ? AND sent_at > ?
+                   ORDER BY message_id LIMIT ?""",
+                (job.chat_id, job.thread_id, job.cursor, job.cutoff, int(time()) - MESSAGE_LIFETIME, limit),
+            )
+            return list(result.scalars())
+
+    async def isolate_batch(self, job: Cleanup, last_id: int) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE cleanups SET single_until = ? WHERE update_id = ?", (last_id, job.update_id)
+            )
+
+    async def advance_cleanup(self, job: Cleanup, ids: list[int], *, rejected: bool = False) -> None:
+        async with self.engine.begin() as conn:
+            if not rejected:
+                await conn.exec_driver_sql(
+                    "DELETE FROM topic_messages WHERE chat_id = ? AND thread_id = ? AND message_id = ?",
+                    [(job.chat_id, job.thread_id, message_id) for message_id in ids],
+                )
+            await conn.exec_driver_sql(
+                "UPDATE cleanups SET cursor = ?, partial = partial OR ? WHERE update_id = ?",
+                (ids[-1], rejected, job.update_id),
+            )
+
+    async def retry_cleanup(self, job: Cleanup, delay: int) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE cleanups SET retry_at = ? WHERE update_id = ?", (int(time()) + delay, job.update_id)
+            )
+
+    async def finish_cleanup(self, job: Cleanup, reply: str) -> None:
+        async with self.engine.begin() as conn:
+            result = await conn.exec_driver_sql("DELETE FROM cleanups WHERE update_id = ?", (job.update_id,))
+            if result.rowcount:
+                await conn.exec_driver_sql(
+                    "UPDATE processed_updates SET reply = ?, next_attempt_at = 0 WHERE update_id = ?",
+                    (reply, job.update_id),
+                )

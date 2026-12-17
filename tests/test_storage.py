@@ -83,3 +83,50 @@ async def test_competing_updates_in_one_topic(store, db_path):
         assert db.execute(
             "SELECT update_id, task_id FROM processed_updates ORDER BY update_id"
         ).fetchall() == [(21, first), (22, first)]
+
+
+async def test_previous_schema_twice_then_new_registration(db_path, open_store):
+    db_path.parent.mkdir()
+    with sqlite3.connect(db_path) as db:
+        db.executescript("""
+            CREATE TABLE tasks (id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL, user_id INTEGER NOT NULL, state TEXT NOT NULL,
+                description TEXT NOT NULL, projects TEXT NOT NULL, UNIQUE(chat_id, thread_id));
+            CREATE TABLE processed_updates (update_id INTEGER PRIMARY KEY,
+                task_id INTEGER REFERENCES tasks(id), chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL, reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0);
+            INSERT INTO tasks VALUES (1, -42, 10, 7, 'NEW', 'Old', '{"api":"url"}');
+            INSERT INTO processed_updates VALUES (1500, 1, -42, 10, 'Task #1 registered.', 120);
+        """)
+    for _ in range(2):
+        store = await open_store()
+        task = await store.task(-42, 10)
+        assert (task.id, task.description, task.created_at, task.projects) == (1, "Old", None, {"api": "url"})
+        with sqlite3.connect(db_path) as db:
+            assert db.execute("SELECT message_id FROM topic_messages").fetchall() == []
+        assert await store.next_reply(119) is None
+        assert (await store.next_reply(120)).text == "Task #1 registered."
+        await store.engine.dispose()
+
+    store = await open_store()
+    message = IncomingMessage(1501, -42, 11, 7, "repos: api\nNew")
+    assert await register(store, message) == 2
+    first = await store.task(-42, 11)
+    assert first.created_at.endswith("Z")
+    await asyncio.sleep(0.01)
+    for number in (1501, 1502):
+        assert await register(store, replace(message, update_id=number, text="repos: ui\nChanged")) == 2
+    await store.engine.dispose()
+    assert await (await open_store()).task(-42, 11) == first
+
+
+async def test_latest_execution_failure_scoped_to_task(store):
+    message = IncomingMessage(31, -42, 10, 7, "repos: api\nFix")
+    task_id = await register(store, message)
+    await register(store, replace(message, update_id=32, thread_id=11))
+    for project in ("api", None):
+        await store.record_failure(task_id, "verify", f"Failed {project}", project)
+        failure = (await store.task(-42, 10)).failure
+        assert (failure.stage, failure.project, failure.reason) == ("verify", project, f"Failed {project}")
+    assert (await store.task(-42, 11)).failure is None
+    assert await store.task(-43, 10) is None

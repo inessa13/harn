@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import replace
 from time import time
 
 from aiogram import Bot
@@ -9,10 +10,14 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import Update
+from aiogram.types import BotCommandScopeChat, BufferedInputFile, Update
 from sqlalchemy.exc import OperationalError
 
 from .catalog import CatalogUnavailable, load_catalog
+from .commands import (
+    CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
+    repository_page, task_details,
+)
 from .config import Settings
 from .intake import IncomingMessage, InvalidRequest, TaskRequest
 from .storage import Store
@@ -20,7 +25,56 @@ from .storage import Store
 log = logging.getLogger(__name__)
 
 
-async def handle_update(update: Update, settings: Settings, store: Store) -> None:
+async def register_menu(bot: Bot, chat_id: int) -> None:
+    while True:
+        try:
+            await bot.set_my_commands(commands=COMMANDS, scope=BotCommandScopeChat(chat_id=chat_id))
+            return
+        except TelegramAPIError as exc:
+            delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
+            log.warning("Retrying command menu registration after %s", type(exc).__name__)
+            await asyncio.sleep(delay)
+
+
+async def handle_command(
+    incoming: IncomingMessage, settings: Settings, store: Store, bot: Bot | None, message_id: int
+) -> None:
+    token, *arguments = incoming.text.split()
+    command, addressed, username = token[1:].partition("@")
+    if addressed:
+        bot_username = (await bot.me()).username if bot else None
+        if not bot_username or username.casefold() != bot_username.casefold():
+            return
+    if command not in {item.command for item in COMMANDS}:
+        reply = "Unknown command. Use /help for available commands."
+    elif command == "repos":
+        page = arguments[0] if arguments else "1"
+        if len(arguments) > 1 or not (page.isascii() and page.isdecimal() and page.strip("0")):
+            reply = REPOS_USAGE
+        else:
+            catalog = await asyncio.to_thread(load_catalog, str(settings.meta_repo_url))
+            reply = repository_page(catalog, page)
+    elif arguments:
+        reply = f"Usage: /{command}"
+    elif command == "help":
+        reply = HELP
+    elif incoming.thread_id == 1:
+        reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
+    elif command == "clearchat":
+        await store.start_cleanup(incoming, message_id)
+        return
+    else:
+        task = await store.task(incoming.chat_id, incoming.thread_id)
+        if task is None:
+            reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
+        elif command == "status":
+            reply = f"Task #{task.id} · {task.state}"
+        else:
+            reply = task_details(task)
+    await store.queue_reply(incoming, reply)
+
+
+async def handle_update(update: Update, settings: Settings, store: Store, bot: Bot | None = None) -> None:
     message = update.message
     if message is None:
         log.info("Skipped update update_id=%s — no message", update.update_id)
@@ -36,6 +90,8 @@ async def handle_update(update: Update, settings: Settings, store: Store) -> Non
         "Received message update_id=%s chat_id=%s thread_id=%s user_id=%s",
         incoming.update_id, incoming.chat_id, incoming.thread_id, incoming.user_id,
     )
+    command = incoming.text.startswith("/")
+    dedicated = bool(message.is_topic_message and incoming.thread_id and incoming.thread_id > 1)
     if message.sender_chat is not None:
         reason = "sent on behalf of a chat"
     elif message.from_user is None:
@@ -44,26 +100,41 @@ async def handle_update(update: Update, settings: Settings, store: Store) -> Non
         reason = "sent by a bot"
     elif message.text is None:
         reason = "message has no text"
-    elif not message.chat.is_forum or not message.is_topic_message:
+    elif not message.chat.is_forum or (not dedicated and not command):
         reason = "outside a dedicated forum topic"
     else:
-        reason = incoming.access_denial_reason(settings.chat_id, settings.allowed_user_ids)
+        reason = incoming.access_denial_reason(settings.chat_id, settings.allowed_user_ids, allow_general=command)
     if reason is None and await store.was_processed(incoming.update_id):
         reason = "update already processed"
+    elif (
+        dedicated and message.chat.is_forum and incoming.chat_id == settings.chat_id
+        and message.forum_topic_created is None
+    ):
+        await store.track_message(
+            incoming.chat_id, incoming.thread_id, message.message_id, int(message.date.timestamp())
+        )
     if reason is not None:
         log.info("Skipped message update_id=%s — %s", incoming.update_id, reason)
         return
 
     try:
+        if command:
+            if not dedicated:
+                incoming = replace(incoming, thread_id=1)
+            await handle_command(incoming, settings, store, bot or update.bot, message.message_id)
+            return
+        if not incoming.text.startswith("repos:") and await store.task(incoming.chat_id, incoming.thread_id):
+            await store.queue_reply(incoming, CHAT_HINT)
+            return
         request = TaskRequest.parse(incoming.text)
         catalog = await asyncio.to_thread(load_catalog, str(settings.meta_repo_url))
         projects = request.projects(catalog)
     except InvalidRequest as exc:
-        await store.reject(incoming, str(exc))
+        await store.queue_reply(incoming, str(exc))
         log.info("Request rejected update_id=%s — %s", incoming.update_id, exc.log_reason)
     except CatalogUnavailable:
         log.warning("Project catalog unavailable update_id=%s", incoming.update_id)
-        await store.reject(
+        await store.queue_reply(
             incoming, "The project catalog is temporarily unavailable. Please try again later."
         )
     else:
@@ -80,7 +151,7 @@ async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
         try:
             updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message"])
             for update in updates:
-                await handle_update(update, settings, store)
+                await handle_update(update, settings, store, bot)
                 # The next getUpdates call with this offset acknowledges the update.
                 offset = update.update_id + 1
             if not updates:
@@ -98,9 +169,14 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
         return False
 
     try:
-        await bot.send_message(
-            chat_id=reply.chat_id, message_thread_id=reply.thread_id, text=reply.text
-        )
+        destination = {"chat_id": reply.chat_id}
+        if reply.thread_id != 1:
+            destination["message_thread_id"] = reply.thread_id
+        if len(reply.text) > TEXT_LIMIT:
+            document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
+            sent = await bot.send_document(**destination, document=document)
+        else:
+            sent = await bot.send_message(**destination, text=reply.text)
     except TelegramAPIError as exc:
         delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
         log.warning(
@@ -111,7 +187,7 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
         )
         await store.set_next_attempt(reply.update_id, int(time()) + delay)
     else:
-        await store.set_next_attempt(reply.update_id, None)
+        await store.finish_delivery(reply, sent.message_id, int(sent.date.timestamp()))
     return True
 
 

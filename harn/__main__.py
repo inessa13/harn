@@ -6,9 +6,10 @@ from aiogram import Bot
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
+from .cleanup import run_cleanups
 from .config import Settings, settings_error_message
 from .storage import Store
-from .telegram import deliver_replies, poll_updates
+from .telegram import deliver_replies, poll_updates, register_menu
 
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,8 @@ async def main() -> None:
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
+                group.create_task(run_cleanups(bot, store))
+                group.create_task(register_menu(bot, settings.chat_id))
                 group.create_task(deliver_replies(bot, store))
                 log.info("harn started. Starting Telegram polling.")
         finally:

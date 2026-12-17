@@ -1,66 +1,19 @@
 import logging
 import sqlite3
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 from aiogram.types import Update
 from sqlalchemy.exc import OperationalError
 
 from harn.catalog import CatalogUnavailable
-from harn.config import Settings
 from harn.telegram import deliver_one, handle_update, poll_updates
-from tests.fixtures import CATALOG
+from tests.fixtures import event
 
 
-def event(
-    number, text="repos: api\nSample request", *, chat_id=-42, user_id=7, thread_id=10, is_topic=True,
-    is_forum=True, is_bot=False, sender_chat=None,
-):
-    return Update.model_validate(
-        {
-            "update_id": number,
-            "message": {
-                "message_id": number,
-                "date": 1234567890,
-                "text": text,
-                "chat": {"id": chat_id, "type": "supergroup", "is_forum": is_forum},
-                "from": {"id": user_id, "is_bot": is_bot, "first_name": "Test"} if user_id else None,
-                "sender_chat": sender_chat,
-                "is_topic_message": is_topic,
-                "message_thread_id": thread_id,
-            },
-        }
-    )
-
-
-pytestmark = pytest.mark.asyncio
-
-
-@pytest.fixture
-def settings(db_path):
-    return Settings(
-        _env_file=None,
-        bot_token="test",
-        chat_id=-42,
-        allowed_user_ids=[7],
-        meta_repo_url="https://example.org/meta",
-        database_path=db_path,
-    )
-
-
-@pytest.fixture
-def bot():
-    return Mock(spec=Bot)
-
-
-@pytest.fixture(autouse=True)
-def catalog(monkeypatch):
-    loader = Mock(return_value=CATALOG)
-    monkeypatch.setattr("harn.telegram.load_catalog", loader)
-    return loader
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]
 
 
 @pytest.fixture
