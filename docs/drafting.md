@@ -88,11 +88,19 @@ Once the script confirms the worker image and network and applies the orchestrat
 
 To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, write permissions, proxy authentication, continuation in the saved session, in-topic review and approval after restart.
 
+For rootless Docker, run pytest as the same host user that runs the daemon. The test runs the probe and the drafting worker with the container UID and GID that map to that user's bind-mounted fixtures. If you selected a rootless Docker CLI context, point the Python Docker SDK at the same socket before running pytest.
+
+```sh
+export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+```
+
 ```sh
 docker build -t harn-drafting:local worker
 docker build -t harn-orchestrator:test .
-HARN_TEST_DOCKER=1 uv run --locked pytest
+npm exec --yes --package=@fission-ai/openspec@2.4.1 -- env HARN_TEST_DOCKER=1 uv run --locked pytest
 ```
+
+Run the test with Node.js 22 and npm available on the host. The npm command provides `openspec` to pytest and its subprocesses. If OpenSpec 2.4.1 is already on the host's `PATH`, run `HARN_TEST_DOCKER=1 uv run --locked pytest` directly.
 
 For a separate live check, start the configured proxy and send one small request from the worker network. Replace the network name if Compose uses a different project name and select the deployment model.
 

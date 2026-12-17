@@ -49,13 +49,13 @@ harn uses SSH for Bitbucket Cloud, including when the meta-repository or a proje
 
 The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Alongside SQLite, harn keeps a Git copy for each meta-repository URL and branch selection. It fetches before each catalog read and keeps the last successfully parsed revision across service restarts. If fetching or parsing fails, harn logs a warning and uses that revision when available. Compose mounts the host workspace directory at `/var/lib/harn-workspaces`. Keep both storage locations when recreating the service. Run one instance per database and workspace root. The restart policy is `unless-stopped`.
 
-To run the orchestrator outside Compose, install Python 3.12 and Git, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration. Drafting requires Docker Engine, the worker image and the internal proxy. [Drafting runtime](docs/drafting.md)
+To run the orchestrator outside Compose, install Python 3.12, Git and OpenSpec 2.4.1, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration. Drafting requires Docker Engine, the worker image and the internal proxy. [Drafting runtime](docs/drafting.md)
 
 The service polls Telegram for incoming requests. If the bot already has a webhook, disable it and retain pending updates before starting the service. [Telegram Bot API](https://core.telegram.org/bots/api#getupdates)
 
 ## Run tests locally
 
-Run these commands from the root of `harn`. The integration tests require Git and the project’s OpenSpec CLI on `PATH`.
+Run these commands from the root of `harn`. The integration tests require Git and OpenSpec 2.4.1 on `PATH`. Install OpenSpec with npm or use the [pinned npm command in the Docker test guide](docs/drafting.md#verify-the-worker-and-model-proxy).
 
 **With uv**
 

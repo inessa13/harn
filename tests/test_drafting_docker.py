@@ -57,6 +57,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     client = docker.from_env()
     with ExitStack() as stack:
         stack.callback(client.close)
+        # The rootless daemon's host user owns the fixtures and maps to UID/GID 0 inside its containers.
+        security_options = client.info().get("SecurityOptions") or []
+        worker_user = "0:0" if "name=rootless" in security_options else f"{os.getuid()}:{os.getgid()}"
+        runtime = RuntimeRunner(client, settings, user=worker_user)
         net = client.networks.create("harn-test-" + uuid4().hex, internal=True)
         stack.callback(net.remove)
         settings.worker_network = net.name
@@ -96,18 +100,17 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 test ! -e /var/run/docker.sock && test ! -e /var/lib/harn/orchestrator.db
                 test ! -e /run/secrets/meta_key
             """], entrypoint="sh", mounts=worker_mounts(settings, run), network=net.name,
-            user=f"{os.getuid()}:{os.getgid()}", read_only=True, cap_drop=["ALL"], tmpfs={"/tmp": ""},
+            user=worker_user, read_only=True, cap_drop=["ALL"], tmpfs={"/tmp": ""},
             remove=True, use_config_proxy=False,
         )
         assert b"codex-cli" in probe and (root / ".codex/probe").is_file()
         assert (root / "openspec/changes/task-1/probe").is_file()
 
         def remove_worker(run):
-            container = RuntimeRunner(client, settings).find(run)
+            container = runtime.find(run)
             if container:
                 container.remove(force=True)
 
-        runtime = RuntimeRunner(client, settings)
         results = ({"questions": ["Which branch?"]}, {"summary": "Drafted for release"},
                    {"summary": "Added rollback instructions."})
         for turn, expected in enumerate(results):
@@ -118,6 +121,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             command = container.attrs["Config"]["Cmd"]
             assert command[command.index("-m") + 1] == settings.available_models[bool(turn)]
             assert "OPENAI_API_KEY" not in str(container.attrs["Config"]["Env"])
+            assert container.attrs["Config"]["User"] == worker_user
             assert container.attrs["HostConfig"]["ReadonlyRootfs"]
             binds = {m["Destination"]: m["RW"] for m in container.attrs["Mounts"] if m["Type"] == "bind"}
             assert binds == {

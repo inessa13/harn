@@ -68,9 +68,10 @@ def worker_mounts(settings: Settings, run: Run) -> list[Mount]:
 
 
 class RuntimeRunner:
-    def __init__(self, client: docker.DockerClient, settings: Settings):
+    def __init__(self, client: docker.DockerClient, settings: Settings, *, user: str | None = None):
         self.client = client
         self.settings = settings
+        self.user = user if user is not None else f"{os.getuid()}:{os.getgid()}"
 
     def find(self, run: Run):
         try:
@@ -94,7 +95,7 @@ class RuntimeRunner:
                 image, codex_command(run),
                 name=f"harn-draft-{run.run_id}", network=network,
                 mounts=mounts, read_only=True,
-                user=f"{os.getuid()}:{os.getgid()}", cap_drop=["ALL"],
+                user=self.user, cap_drop=["ALL"],
                 security_opt=["no-new-privileges"], tmpfs={"/tmp": "rw,nosuid,nodev,mode=1777"},
                 log_config=LogConfig(type="json-file"), use_config_proxy=False, detach=True,
             )
