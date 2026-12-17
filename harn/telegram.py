@@ -60,6 +60,9 @@ async def handle_command(
         reply = HELP
     elif incoming.thread_id == 1:
         reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
+    elif command == "retry":
+        await store.retry_preparation(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}")
+        return
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)
         return
@@ -180,12 +183,12 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
     except TelegramAPIError as exc:
         delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
         log.warning(
-            "Retrying delivery for update_id=%s in %s seconds (%s)",
-            reply.update_id,
+            "Retrying delivery for reply %s in %s seconds (%s)",
+            reply.id,
             delay,
             type(exc).__name__,
         )
-        await store.set_next_attempt(reply.update_id, int(time()) + delay)
+        await store.set_next_attempt(reply, int(time()) + delay)
     else:
         await store.finish_delivery(reply, sent.message_id, int(sent.date.timestamp()))
     return True

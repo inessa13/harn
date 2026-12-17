@@ -6,11 +6,14 @@ harn coordinates spec-driven development with Codex and Telegram. In a Telegram 
 
 The harn project's meta-repository is [selfmeta on Bitbucket](https://bitbucket.org/davo/selfmeta).
 
-Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs and target branches from `projects.toml` in that repository. It stores approved task specifications in the same repository.
+Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs, target branches and verification settings from `projects.toml` in that repository. It stores approved task specifications in the same repository.
+
+Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
 
 ## Project structure
 
 - [Project documentation](docs/README.md) covers the MVP and Telegram workflows.
+- [Workspace preparation and recovery](docs/workspace.md) covers Git access and `/retry`.
 - [openspec/](openspec/) contains the specifications and proposed changes for harn itself.
 
 ## Deploy with Docker Compose
@@ -20,6 +23,8 @@ On a server with Docker Engine and Docker Compose, run the following commands fr
 ```sh
 cp -n .env.example .env
 vi .env
+# Create the host directory selected in .env (the default is shown here).
+sudo install -d -m 0750 /opt/agent-workspaces
 docker compose config --quiet
 docker compose up -d --build
 docker compose logs -f harn
@@ -31,12 +36,13 @@ docker compose logs -f harn
 | `HARN_CHAT_ID` | Negative numeric chat ID of the authorized forum group |
 | `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can register tasks and issue commands. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |
 | `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@bitbucket.org:davo/selfmeta.git` or `ssh://git@bitbucket.org/davo/selfmeta.git`. The default branch must contain `projects.toml` at its root. |
-| `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository |
-| `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host key of the Git server |
+| `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
+| `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |
+| `HARN_WORKSPACE_ROOT` | Persistent host directory for task workspaces. Defaults to `/opt/agent-workspaces`. Create it before startup and grant the container process read, write and directory traversal permissions. |
 
-For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. For HTTPS, leave both path settings empty.
+For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. For deployments using only public HTTPS repositories, leave both path settings empty. For private repositories, configure noninteractive Git read access for the transport used by each URL. [Workspace configuration](docs/workspace.md)
 
-The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Recreating the container under the same Compose project preserves the database. The restart policy is `unless-stopped`.
+The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Compose mounts the host workspace directory at `/var/lib/harn-workspaces`. Keep both storage locations when recreating the service. Run one instance per database and workspace root. The restart policy is `unless-stopped`.
 
 To run without Docker, install Python 3.12 and Git, configure the application in `.env` and run `uv run --locked --no-dev python -m harn`. Set the SQLite file path with `HARN_DATABASE_PATH`. For SSH, local Git uses your account's SSH configuration.
 
@@ -44,7 +50,7 @@ The service polls Telegram for incoming requests. If the bot already has a webho
 
 ## Run tests locally
 
-Run these commands from the root of `harn`. The catalog test requires Git.
+Run these commands from the root of `harn`. The integration tests require Git and the project’s OpenSpec CLI on `PATH`.
 
 **With uv**
 

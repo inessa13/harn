@@ -13,10 +13,11 @@ from .intake import IncomingMessage
 
 @dataclass(frozen=True)
 class PendingReply:
-    update_id: int
+    id: int
     chat_id: int
     thread_id: int
     text: str
+    preparation_event: bool
 
 
 @dataclass(frozen=True)
@@ -34,6 +35,22 @@ class Task:
     projects: dict[str, str]
     created_at: str | None
     failure: ExecutionFailure | None
+
+
+@dataclass(frozen=True)
+class Preparation:
+    task_id: int
+    attempt: int
+    projects: dict[str, str]
+
+
+@dataclass(frozen=True)
+class ProjectBase:
+    url: str
+    branch: str
+    sha: str
+    verification_image: str
+    verification_command: str
 
 
 MESSAGE_LIFETIME = 48 * 60 * 60
@@ -78,6 +95,25 @@ class Store:
                     await conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN created_at TEXT")
                 if "latest_failure" not in columns:
                     await conn.exec_driver_sql("ALTER TABLE tasks ADD COLUMN latest_failure TEXT")
+                if "preparation_attempt" not in columns:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE tasks ADD COLUMN preparation_attempt INTEGER NOT NULL DEFAULT 0"
+                    )
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS project_bases (
+                        task_id INTEGER NOT NULL REFERENCES tasks(id), alias TEXT NOT NULL,
+                        url TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL,
+                        verification_image TEXT NOT NULL, verification_command TEXT NOT NULL,
+                        PRIMARY KEY (task_id, alias)
+                    )
+                """)
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS preparation_events (
+                        id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+                        attempt INTEGER NOT NULL, reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0,
+                        UNIQUE (task_id, attempt)
+                    )
+                """)
                 # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
@@ -182,6 +218,102 @@ class Store:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("UPDATE tasks SET latest_failure = ? WHERE id = ?", (failure, task_id))
 
+    async def claim_preparation(self) -> Preparation | None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            result = await conn.exec_driver_sql("""
+                SELECT id, state, preparation_attempt, projects FROM tasks
+                WHERE state IN ('PREPARING', 'NEW')
+                ORDER BY state = 'NEW', id LIMIT 1
+            """)
+            row = result.first()
+            if row is None:
+                return None
+            attempt = row.preparation_attempt
+            if row.state == "NEW":
+                attempt += 1
+                await conn.exec_driver_sql(
+                    "UPDATE tasks SET state = 'PREPARING', preparation_attempt = ? WHERE id = ?",
+                    (attempt, row.id),
+                )
+            return Preparation(row.id, attempt, json.loads(row.projects))
+
+    async def project_bases(self, task_id: int) -> dict[str, ProjectBase]:
+        async with self.engine.connect() as conn:
+            rows = await conn.exec_driver_sql(
+                """SELECT alias, url, branch, sha, verification_image, verification_command
+                   FROM project_bases WHERE task_id = ?""", (task_id,),
+            )
+            return {alias: ProjectBase(*fields) for alias, *fields in rows}
+
+    async def save_base(self, task_id: int, alias: str, base: ProjectBase) -> ProjectBase:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                """INSERT INTO project_bases
+                   (task_id, alias, url, branch, sha, verification_image, verification_command)
+                   VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(task_id, alias) DO UPDATE SET
+                   verification_image = excluded.verification_image,
+                   verification_command = excluded.verification_command""",
+                (task_id, alias, base.url, base.branch, base.sha,
+                 base.verification_image, base.verification_command),
+            )
+            result = await conn.exec_driver_sql(
+                """SELECT url, branch, sha, verification_image, verification_command
+                   FROM project_bases WHERE task_id = ? AND alias = ?""", (task_id, alias),
+            )
+            return ProjectBase(*result.one())
+
+    async def finish_preparation(self, job: Preparation, failure: ExecutionFailure | None) -> None:
+        async with self.engine.begin() as conn:
+            where = "WHERE id = ? AND state = 'PREPARING' AND preparation_attempt = ?"
+            key = (job.task_id, job.attempt)
+            if failure is None:
+                await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' " + where, key)
+                return
+            details = json.dumps({"stage": failure.stage, "reason": failure.reason, "project": failure.project})
+            changed = await conn.exec_driver_sql(
+                "UPDATE tasks SET state = 'FAILED', latest_failure = ? " + where, (details, *key),
+            )
+            if changed.rowcount:
+                project = f" ({failure.project})" if failure.project is not None else ""
+                reply = f"Task #{job.task_id} failed during PREPARING{project}: {failure.reason}"
+                await conn.exec_driver_sql(
+                    "INSERT INTO preparation_events (task_id, attempt, reply) VALUES (?, ?, ?)",
+                    (*key, reply),
+                )
+
+    async def retry_preparation(self, message: IncomingMessage, registration_hint: str) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            inserted = await conn.exec_driver_sql(
+                """INSERT INTO processed_updates (update_id, chat_id, thread_id, reply)
+                   VALUES (?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING""",
+                (message.update_id, message.chat_id, message.thread_id, registration_hint),
+            )
+            if not inserted.rowcount:
+                return
+            result = await conn.exec_driver_sql(
+                "SELECT id, state, latest_failure FROM tasks WHERE chat_id = ? AND thread_id = ?",
+                (message.chat_id, message.thread_id),
+            )
+            task = result.first()
+            if task is None:
+                return
+            stage = json.loads(task.latest_failure)["stage"] if task.latest_failure else None
+            if task.state == "FAILED" and stage == "PREPARING":
+                await conn.exec_driver_sql(
+                    """UPDATE tasks SET state = 'PREPARING', preparation_attempt = preparation_attempt + 1
+                       WHERE id = ?""", (task.id,),
+                )
+                reply = f"Resuming preparation for task #{task.id}."
+            else:
+                state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation failure."
+            await conn.exec_driver_sql(
+                "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
+                (reply, task.id, message.update_id),
+            )
+
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
@@ -205,21 +337,31 @@ class Store:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
                 """
-                SELECT update_id, chat_id, thread_id, reply FROM processed_updates
-                WHERE next_attempt_at <= ?
-                ORDER BY next_attempt_at, update_id LIMIT 1
+                SELECT id, chat_id, thread_id, reply, event FROM (
+                    SELECT update_id AS id, chat_id, thread_id, reply, 0 AS event, next_attempt_at
+                    FROM processed_updates WHERE next_attempt_at <= ?
+                    UNION ALL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 1, e.next_attempt_at
+                    FROM preparation_events e JOIN tasks t ON t.id = e.task_id
+                    WHERE e.next_attempt_at <= ?
+                ) ORDER BY next_attempt_at, event, id LIMIT 1
             """,
-                (now,),
+                (now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
 
-    async def set_next_attempt(self, update_id: int, timestamp: int | None) -> None:
+    @staticmethod
+    async def _schedule_reply(conn: AsyncConnection, reply: PendingReply, timestamp: int | None) -> None:
+        if reply.preparation_event:
+            sql = "UPDATE preparation_events SET next_attempt_at = ? WHERE id = ?"
+        else:
+            sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
+        await conn.exec_driver_sql(sql, (timestamp, reply.id))
+
+    async def set_next_attempt(self, reply: PendingReply, timestamp: int) -> None:
         async with self.engine.begin() as conn:
-            await conn.exec_driver_sql(
-                "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?",
-                (timestamp, update_id),
-            )
+            await self._schedule_reply(conn, reply, timestamp)
 
     async def expire_messages(self) -> None:
         async with self.engine.begin() as conn:
@@ -245,9 +387,7 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
-            await conn.exec_driver_sql(
-                "UPDATE processed_updates SET next_attempt_at = NULL WHERE update_id = ?", (reply.update_id,)
-            )
+            await self._schedule_reply(conn, reply, None)
 
     async def start_cleanup(self, message: IncomingMessage, cutoff: int) -> None:
         async with self.engine.begin() as conn:

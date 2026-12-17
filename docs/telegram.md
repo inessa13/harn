@@ -9,6 +9,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description and repositories, and the latest execution failure if recorded. Long replies arrive as UTF-8 text files. |
+| `/retry` | Task's dedicated topic | Resume the same failed preparation after correcting its cause. Any allowlisted member can issue the command without arguments. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
 To register a task, send both lines in a single message in its dedicated topic, substituting an alias from `/repos`.
@@ -30,7 +31,7 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
    Verify task intake
    ```
 
-3. Record the ID from the reply, for example `Task #42 registered.`. With Compose, open the database using `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. For a local deployment, open the file specified by `HARN_DATABASE_PATH`. Run the query below. Check that the ID matches the reply, the chat and topic IDs match the test topic, and the state is `NEW`.
+3. Record the ID from the reply, for example `Task #42 registered.`. With Compose, open the database using `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. For a local deployment, open the file specified by `HARN_DATABASE_PATH`. Run the query below. Check that the ID matches the reply, the chat and topic IDs match the test topic, and the task is present. The preparation worker can already have advanced it from `NEW`.
 
    ```sql
    SELECT id, chat_id, thread_id, state FROM tasks
@@ -41,7 +42,7 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General, check the five commands above, and select `/help`.
+1. Open the command menu in General, check the six commands above, and select `/help`.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic. Check the cleanup result and send `/status` to verify the original ID and state.

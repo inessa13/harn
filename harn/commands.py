@@ -9,6 +9,7 @@ COMMANDS = [
     BotCommand(command="repos", description="List available repository aliases"),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
+    BotCommand(command="retry", description="Resume failed preparation in the task's dedicated topic"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
 TEXT_LIMIT = 4096

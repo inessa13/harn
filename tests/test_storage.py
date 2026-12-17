@@ -102,7 +102,10 @@ async def test_previous_schema_twice_then_new_registration(db_path, open_store):
         store = await open_store()
         task = await store.task(-42, 10)
         assert (task.id, task.description, task.created_at, task.projects) == (1, "Old", None, {"api": "url"})
+        assert await store.project_bases(1) == {}
         with sqlite3.connect(db_path) as db:
+            assert db.execute("SELECT preparation_attempt FROM tasks").fetchall() == [(0,)]
+            assert db.execute("SELECT * FROM preparation_events").fetchall() == []
             assert db.execute("SELECT message_id FROM topic_messages").fetchall() == []
         assert await store.next_reply(119) is None
         assert (await store.next_reply(120)).text == "Task #1 registered."

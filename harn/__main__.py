@@ -8,6 +8,7 @@ from pydantic_settings import SettingsError
 
 from .cleanup import run_cleanups
 from .config import Settings, settings_error_message
+from .preparation import run_preparations
 from .storage import Store
 from .telegram import deliver_replies, poll_updates, register_menu
 
@@ -27,6 +28,7 @@ async def main() -> None:
         try:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
+                group.create_task(run_preparations(settings, store))
                 group.create_task(run_cleanups(bot, store))
                 group.create_task(register_menu(bot, settings.chat_id))
                 group.create_task(deliver_replies(bot, store))

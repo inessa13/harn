@@ -55,7 +55,7 @@ async def test_other_bot_unknown_and_arguments(settings, store, bot, catalog):
     await handle_update(event(1, "/repos@AnotherBot"), settings, store, bot)
     assert not await store.was_processed(1)
     for number, (command, expected) in enumerate([
-        ("/retry", "Unknown command. Use /help"), ("/typo@HarnBot", "Unknown command."),
+        ("/retry 1", "Usage: /retry"), ("/typo@HarnBot", "Unknown command."),
         ("/help 1", "Usage: /help"), ("/details a", "Usage: /details"),
         ("/clearchat 10", "Usage: /clearchat"), ("/status\ntwo", "Usage: /status"),
         ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
@@ -77,7 +77,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert first == second
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
-    assert [item.command for item in menu] == ["help", "repos", "status", "details", "clearchat"]
+    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "clearchat"]
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
         await deliver_one(bot, store)
@@ -210,3 +210,41 @@ async def test_oversized_catalog_alias_fits_text_pages(settings, store, bot, cat
         assert len(text) <= 4096
         parts.append(text.splitlines()[1])
     assert "".join(parts) == alias
+
+
+@pytest.mark.parametrize(("command", "fields", "expected"), [
+    ("/retry", {"user_id": 8}, None),
+    ("/retry", {"chat_id": -43}, None),
+    ("/retry@AnotherBot", {}, None),
+    ("/retry", {"thread_id": None, "is_topic": False}, "dedicated topic"),
+    ("/retry", {"thread_id": 11}, EXAMPLE),
+    ("/retry extra", {}, "Usage: /retry"),
+])
+async def test_retry_routing(command, fields, expected, settings, store, bot):
+    await handle_update(event(1), settings, store)
+    await deliver_one(bot, store)
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("""UPDATE tasks SET state='FAILED', latest_failure='{"stage":"PREPARING","reason":"test"}'""")
+    await handle_update(event(2, command, **fields), settings, store, bot)
+    if expected:
+        assert await deliver_one(bot, store)
+        assert expected in bot.send_message.await_args.kwargs["text"]
+        assert bot.send_message.await_args.kwargs.get("message_thread_id") == fields.get("thread_id", 10)
+    else:
+        assert not await store.was_processed(2)
+    assert (await store.task(-42, 10)).state == "FAILED"
+
+
+@pytest.mark.parametrize("state", ["NEW", "PREPARING", "SPEC_DRAFTING", "FAILED"])
+async def test_ineligible_retry(settings, store, bot, state):
+    await handle_update(event(1), settings, store)
+    await deliver_one(bot, store)
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("UPDATE tasks SET state=?", (state,))
+    await store.record_failure(1, "VERIFYING", "Earlier error")
+    await handle_update(event(2, "/retry"), settings, store, bot)
+    assert await deliver_one(bot, store)
+    assert state in bot.send_message.await_args.kwargs["text"]
+    if state == "FAILED":
+        assert "VERIFYING" in bot.send_message.await_args.kwargs["text"]
+    assert (await store.task(-42, 10)).state == state

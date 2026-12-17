@@ -4,6 +4,8 @@ The [MVP specification](mvp.md) defines the task lifecycle, orchestrator require
 
 For member commands and manual test scenarios, see the [Telegram guide](telegram.md).
 
+For Git access, catalog settings, preparation recovery and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
+
 ## Update Python dependencies
 
 After changing dependencies in `pyproject.toml`, update the lockfile and both pip exports.

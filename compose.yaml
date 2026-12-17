@@ -7,12 +7,18 @@ services:
       HARN_CHAT_ID: ${HARN_CHAT_ID:?Set the forum group ID}
       HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Set a JSON array in .env with at least one Telegram user ID}
       HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Set the meta-repository URL}
+      HARN_WORKSPACE_ROOT: /var/lib/harn-workspaces
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-
         ssh -o BatchMode=yes -o IdentitiesOnly=yes -i /run/secrets/meta_key
         -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/run/secrets/known_hosts
     volumes:
       - harn-data:/var/lib/harn
+      - type: bind
+        source: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
+        target: /var/lib/harn-workspaces
+        bind:
+          create_host_path: false
       - type: bind
         source: ${HARN_SSH_KEY_PATH:-/dev/null}
         target: /run/secrets/meta_key
