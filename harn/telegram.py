@@ -16,7 +16,7 @@ from sqlalchemy.exc import OperationalError
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
-    repository_page, task_details,
+    repository_details, repository_page, task_details,
 )
 from .config import Settings
 from .intake import IncomingMessage, InvalidRequest, TaskRequest
@@ -45,17 +45,20 @@ async def handle_command(
         bot_username = (await bot.me()).username if bot else None
         if not bot_username or username.casefold() != bot_username.casefold():
             return
-    if command not in {item.command for item in COMMANDS}:
+    if command != "repos+" and command not in {item.command for item in COMMANDS}:
         reply = "Unknown command. Use /help for available commands."
     elif command == "repos":
         page = arguments[0] if arguments else "1"
         if len(arguments) > 1 or not (page.isascii() and page.isdecimal() and page.strip("0")):
             reply = REPOS_USAGE
         else:
-            catalog = await asyncio.to_thread(load_catalog, str(settings.meta_repo_url))
+            catalog = await asyncio.to_thread(load_catalog, settings)
             reply = repository_page(catalog, page)
     elif arguments:
         reply = f"Usage: /{command}"
+    elif command == "repos+":
+        catalog = await asyncio.to_thread(load_catalog, settings)
+        reply = repository_details(catalog)
     elif command == "help":
         reply = HELP
     elif incoming.thread_id == 1:
@@ -130,7 +133,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             await store.queue_reply(incoming, CHAT_HINT)
             return
         request = TaskRequest.parse(incoming.text)
-        catalog = await asyncio.to_thread(load_catalog, str(settings.meta_repo_url))
+        catalog = await asyncio.to_thread(load_catalog, settings)
         projects = request.projects(catalog)
     except InvalidRequest as exc:
         await store.queue_reply(incoming, str(exc))

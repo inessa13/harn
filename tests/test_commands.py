@@ -44,8 +44,9 @@ async def test_command_reply_replay_after_failed_send(thread, is_topic, settings
     {"user_id": 8}, {"chat_id": -43}, {"is_bot": True}, {"user_id": None},
     {"is_forum": False}, {"sender_chat": {"id": -42, "type": "supergroup"}},
 ])
-async def test_command_access_precedes_catalog_and_bot_lookup(settings, store, bot, catalog, fields):
-    await handle_update(event(1, "/repos@HarnBot", **fields), settings, store, bot)
+@pytest.mark.parametrize("command", ["/repos@HarnBot", "/repos+@HarnBot"])
+async def test_command_access_precedes_catalog_and_bot_lookup(settings, store, bot, catalog, fields, command):
+    await handle_update(event(1, command, **fields), settings, store, bot)
     catalog.assert_not_called()
     bot.me.assert_not_awaited()
     assert not await store.was_processed(1)
@@ -54,11 +55,13 @@ async def test_command_access_precedes_catalog_and_bot_lookup(settings, store, b
 async def test_other_bot_unknown_and_arguments(settings, store, bot, catalog):
     await handle_update(event(1, "/repos@AnotherBot"), settings, store, bot)
     assert not await store.was_processed(1)
+    await handle_update(event(100, "/repos+@AnotherBot"), settings, store, bot)
+    assert not await store.was_processed(100)
     for number, (command, expected) in enumerate([
         ("/retry 1", "Usage: /retry"), ("/typo@HarnBot", "Unknown command."),
         ("/help 1", "Usage: /help"), ("/details a", "Usage: /details"),
         ("/clearchat 10", "Usage: /clearchat"), ("/status\ntwo", "Usage: /status"),
-        ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
+        ("/repos+ 1", "Usage: /repos+"), ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
         ("/repos 1 2", REPOS_USAGE), ("/repos invalid", REPOS_USAGE),
     ], 2):
         await handle_update(event(number, command), settings, store, bot)
@@ -78,6 +81,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
     assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "clearchat"]
+    assert "/repos+" in next(item.description for item in menu if item.command == "repos")
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
         await deliver_one(bot, store)

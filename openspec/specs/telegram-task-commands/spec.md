@@ -58,6 +58,26 @@ In General and dedicated topics, `/repos` SHALL list the current catalog's proje
 - **WHEN** the catalog cannot be read
 - **THEN** the bot reports a temporary catalog failure and suggests trying again
 
+### Requirement: Display all configured repository settings
+
+In General and dedicated topics, harn SHALL accept `/repos+` and `/repos+@MyBot` addressed to this bot under the same access rules as `/repos`. It SHALL return one block per available alias, in the same alphabetical order as `/repos`, with every configured key and value from one catalog revision. The description of the `/repos` menu entry and the `/help` reply SHALL explain how to type `/repos+` manually.
+
+#### Scenario: The catalog gains a field
+
+- **WHEN** an authorized member types `/repos+` and an available entry has a new field and an empty verification command
+- **THEN** its block includes the new field and its value, and shows the empty command as `""`
+- **AND** entries without a nonblank string URL are omitted
+
+#### Scenario: The complete listing exceeds the Telegram text limit
+
+- **WHEN** a member requests the detailed listing and its text exceeds the Telegram message limit
+- **THEN** the member receives one UTF-8 text file containing all blocks from that revision in the originating topic
+
+#### Scenario: Extra arguments
+
+- **WHEN** a member sends `/repos+ 2`
+- **THEN** the bot replies with usage for `/repos+` without arguments
+
 ### Requirement: Inspect the current topic's task
 
 harn SHALL resolve `/status` and `/details` from the task registered in the originating chat and topic. Both commands SHALL work while the catalog is unavailable.

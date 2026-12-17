@@ -4,7 +4,7 @@ At startup harn resumes interrupted preparation, then picks up the oldest regist
 
 ## Configure the catalog and Git access
 
-Before upgrading, populate both verification fields for every selected alias, including projects in existing `NEW` tasks. Commit the settings to the default branch of the meta-repository. Use an image and command that can verify the corresponding project. Preparation records them for the verification stage.
+Before upgrading, populate both verification fields for every selected alias, including projects in existing `NEW` tasks. Commit the settings to the branch selected by `HARN_META_REPO_BRANCH` (the remote HEAD when unset or empty). Use an image and command that can verify the corresponding project. Preparation reads one catalog snapshot per attempt and records the settings for the verification stage.
 
 ```toml
 [projects.api]
@@ -52,7 +52,7 @@ Send `/retry` in the original topic from any allowlisted personal account. The t
      "SELECT alias, branch, sha FROM project_bases WHERE task_id=42 ORDER BY alias;"
    ```
 
-4. Add the missing command to the test catalog and publish the correction on its default branch. As an allowlisted member, send `/retry` in the original topic. Check for the acknowledgment and then `Task #42 · SPEC_DRAFTING`. Repeat the query and compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
+4. Add the missing command to the test catalog and publish the correction on the selected meta-repository branch. As an allowlisted member, send `/retry` in the original topic. Check for the acknowledgment and then `Task #42 · SPEC_DRAFTING`. Repeat the query and compare both SHAs to the checkouts. The first SHA must match the one saved before retry.
 5. Run the following on the host as the workspace owner (root with the default image), with the OpenSpec CLI on its path. Substitute the configured workspace path and task ID. Check that each alias is present, each branch is `ai/task-42`, each HEAD matches its SQLite SHA and each status output is empty. OpenSpec on the host must list exactly one active change named `task-42`.
 
    ```sh

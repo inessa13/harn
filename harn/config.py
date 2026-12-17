@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     chat_id: NegativeInt
     allowed_user_ids: Annotated[frozenset[PositiveInt], Field(min_length=1)]
     meta_repo_url: RepositoryUrl | ScpRepository
+    meta_repo_branch: str = ""
     workspace_root: Path = Path("/opt/agent-workspaces")
     database_path: Path = Path("data/orchestrator.db")
 
@@ -46,6 +47,7 @@ _SETTING_HINTS = {
     "bot_token": "Set the Telegram bot token from @BotFather in .env.",
     "chat_id": "Set the forum group's negative numeric chat ID in .env.",
     "meta_repo_url": "Set the meta-repository's HTTPS or SSH URL in .env.",
+    "meta_repo_branch": "Set a Git branch name or leave it blank for the remote HEAD.",
     "workspace_root": "Set a writable directory for task workspaces in .env.",
     "database_path": "Set the path to the SQLite database file in .env.",
 }

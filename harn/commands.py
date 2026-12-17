@@ -1,3 +1,5 @@
+import json
+
 from aiogram.types import BotCommand
 
 from .catalog import project_url
@@ -6,7 +8,7 @@ from .storage import Task
 
 COMMANDS = [
     BotCommand(command="help", description="Show commands and how to register a task"),
-    BotCommand(command="repos", description="List available repository aliases"),
+    BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
     BotCommand(command="retry", description="Resume failed preparation in the task's dedicated topic"),
@@ -15,7 +17,7 @@ COMMANDS = [
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
 HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS) + (
-    "\n\nUse /help and /repos in any topic, including General. "
+    "\n\nUse /help, /repos and /repos+ in any topic, including General. "
     "In a dedicated topic, register a task with a message like this:\n"
     f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
@@ -28,8 +30,22 @@ CHAT_HINT = "Use /status to see this task or /help for available commands."
 REPOS_USAGE = "Usage: /repos [positive page number], for example /repos 2."
 
 
+def available_aliases(catalog: dict[str, dict]) -> list[str]:
+    return sorted(alias for alias, entry in catalog.items() if project_url(entry))
+
+
+def repository_details(catalog: dict[str, dict]) -> str:
+    blocks = []
+    for alias in available_aliases(catalog):
+        lines = [alias]
+        for key, value in catalog[alias].items():
+            lines.append(f"{key} = {json.dumps(value, ensure_ascii=False, default=str)}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) or "There are no available repositories."
+
+
 def repository_page(catalog: dict[str, dict], requested: str) -> str:
-    aliases = sorted(alias for alias, entry in catalog.items() if project_url(entry))
+    aliases = available_aliases(catalog)
     if not aliases:
         return "There are no available repositories."
 

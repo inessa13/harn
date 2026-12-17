@@ -48,7 +48,7 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
             base = bases.get(project)
             if base is None or not await asyncio.to_thread(path.exists):
                 if catalog is None:
-                    catalog = await asyncio.to_thread(load_catalog, str(settings.meta_repo_url))
+                    catalog = await asyncio.to_thread(load_catalog, settings)
                 target, image, command = project_settings(catalog, project, url)
                 if base is None:
                     branch, sha = await asyncio.to_thread(resolve_branch, url, target)

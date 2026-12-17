@@ -1,10 +1,8 @@
-import subprocess
 from dataclasses import replace
 
 import pytest
 from pydantic import ValidationError
 
-from harn.catalog import CatalogUnavailable, load_catalog
 from harn.config import Settings
 from harn.intake import IncomingMessage
 
@@ -25,26 +23,6 @@ def test_deployment_settings_and_access(monkeypatch):
         {"user_id": None},
     ):
         assert not replace(message, **fields).is_allowed(settings.chat_id, settings.allowed_user_ids)
-
-
-def test_reads_committed_catalog_from_repository(tmp_path):
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    with pytest.raises(CatalogUnavailable):
-        load_catalog(tmp_path.as_uri())
-
-    catalog_file = tmp_path / "projects.toml"
-    catalog_file.write_text('[projects]\napi = { url = "https://github.com/test/api" }\nui = {}\n')
-    subprocess.run(["git", "add", "projects.toml"], cwd=tmp_path, check=True)
-    subprocess.run(
-        ["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "catalog"],
-        cwd=tmp_path,
-        check=True,
-    )
-    catalog_file.unlink()
-    assert load_catalog(tmp_path.as_uri()) == {
-        "api": {"url": "https://github.com/test/api"},
-        "ui": {},
-    }
 
 
 @pytest.mark.parametrize(

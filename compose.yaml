@@ -7,6 +7,7 @@ services:
       HARN_CHAT_ID: ${HARN_CHAT_ID:?Set the forum group ID}
       HARN_ALLOWED_USER_IDS: ${HARN_ALLOWED_USER_IDS:?Set a JSON array in .env with at least one Telegram user ID}
       HARN_META_REPO_URL: ${HARN_META_REPO_URL:?Set the meta-repository URL}
+      HARN_META_REPO_BRANCH: ${HARN_META_REPO_BRANCH:-}
       HARN_WORKSPACE_ROOT: /var/lib/harn-workspaces
       HARN_DATABASE_PATH: /var/lib/harn/orchestrator.db
       GIT_SSH_COMMAND: >-
