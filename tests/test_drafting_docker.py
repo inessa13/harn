@@ -18,6 +18,7 @@ import pytest
 
 from harn.draft_runs import DraftQueue
 from harn.drafting import RuntimeRunner, process_run, worker_mounts
+from harn.spec_recordings import RecordingQueue
 from harn.storage import ProjectBase
 from harn.telegram import deliver_one, handle_update
 from harn.workspace import ensure_scaffold, task_directory
@@ -37,7 +38,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     bases = {}
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
-        subprocess.run(["git", "init", "--quiet", checkout], check=True)
+        subprocess.run(["git", "init", "--quiet", "-b", "ai/task-1", checkout], check=True)
         (checkout / "README").write_text(alias)
         subprocess.run(["git", "add", "README"], cwd=checkout, check=True)
         subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.org",
@@ -64,6 +65,9 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
         net = client.networks.create("harn-test-" + uuid4().hex, internal=True)
         stack.callback(net.remove)
         settings.worker_network = net.name
+        outbound = client.networks.create("harn-impl-" + uuid4().hex)
+        stack.callback(outbound.remove)
+        settings.implementation_network = outbound.name
         app_image = os.getenv("HARN_TEST_PROXY_IMAGE", "harn-orchestrator:test")
         fixture = Path(__file__).with_name("draft_upstream.py").read_text()
 
@@ -74,6 +78,8 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 use_config_proxy=False,
             )
             stack.callback(container.remove, force=True)
+            if alias == "model-proxy":
+                outbound.connect(container, aliases=[alias])
             container.start()
 
         service("upstream", ["python", "-c", fixture], {
@@ -109,7 +115,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
         def remove_worker(run):
             container = runtime.find(run)
             if container:
-                container.remove(force=True)
+                container.remove(force=True, v=True)
 
         results = ({"questions": ["Which branch?"]}, {"summary": "Drafted for release"},
                    {"summary": "Added rollback instructions."})
@@ -249,3 +255,41 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                     assert "notes/review.txt" in bot.send_message.await_args.kwargs["text"]
                 run = await queue.next_run(int(time()), 120)
                 assert run.resume_thread == thread
+
+        settings.implementation_memory_mib = 704
+        recording = RecordingQueue(store.engine)
+        await recording.finish(await recording.next_recording(), commit=("a" * 40, "https://example.org/spec"))
+        queue = DraftQueue(store.engine, settings)
+        run = await queue.next_run(int(time()), 180)
+        assert run.implementing and run.resume_thread == thread
+        stack.callback(remove_worker, run)
+        await process_run(queue, runtime, run)
+        worker = runtime.find(run)
+        assert worker and list(worker.attrs["NetworkSettings"]["Networks"]) == [outbound.name]
+        assert worker.attrs["HostConfig"]["Memory"] == settings.implementation_memory_mib * 1024**2
+        scratch, = [m for m in worker.attrs["Mounts"] if m["Destination"] == "/tmp"]
+        assert scratch["Type"] == "volume" and scratch["RW"]
+        binds = {m["Destination"]: m["RW"] for m in worker.attrs["Mounts"] if m["Type"] == "bind"}
+        assert binds == {
+            "/task/.codex": True, "/task/openspec/changes/task-1": True, "/task/openspec/config.yaml": False,
+            "/task/repos/api": True, "/task/repos/ui": True,
+        }
+        await store.engine.dispose()
+        assert worker.wait(timeout=150)["StatusCode"] == 0, worker.logs()[-3000:]
+        store = await open_store()
+        queue = DraftQueue(store.engine, settings)
+        recovered = await queue.next_run(int(time()), 180)
+        assert recovered.run_id == run.run_id and recovered.initialized
+        await process_run(queue, runtime, recovered)
+        task = await store.task(-42, 10)
+        assert task.state == "VERIFYING", (task.failure, worker.logs()[-3000:])
+        assert "Node assertion passed" in task.implementation_notice
+        assert bases["ui"].sha in task.implementation_notice
+        assert "[x]" in (root / "openspec/changes/task-1/tasks.md").read_text()
+        checkout = root / "repos/api"
+        assert subprocess.check_output(["git", "log", "-1", "--format=%an"], cwd=checkout) == b"harn\n"
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout).decode().strip() in task.implementation_notice
+        await process_run(queue, runtime, await queue.next_run(int(time()), 180))
+        assert await queue.next_run(int(time()), 180) is None
+        with pytest.raises(docker.errors.NotFound):
+            client.volumes.get(scratch["Name"])

@@ -1,28 +1,119 @@
-# Drafting and recording acceptance on the test server
+# harn test server
 
-Use the configured test forum and the Compose deployment in `/opt/harn/harn`. Keep the existing Compose project, database volume and workspace bind mount through every restart.
+## Connect to staging
 
-## Connect and prepare the images
-
-From your workstation, set the two parameters to the SSH host and the path to your local deployment key.
+From the local `self/harn/` checkout, set the SSH destination and key path for the deployment. This workspace keeps its connection command in the untracked `docs/staging.local.md`. Keep the private key outside the repository. The server's Git identity and Telegram credentials are configured separately.
 
 ```sh
-staging_host='<test-server-host>'
+staging_host='deployer@<test-server-host>'
 staging_key='<path-to-local-ssh-key>'
-ssh -o IdentitiesOnly=yes -i "$staging_key" "deployer@$staging_host"
+ssh -o IdentitiesOnly=yes -i "$staging_key" "$staging_host"
 ```
 
-On the server, use the system Docker daemon.
+| Resource | Location |
+| --- | --- |
+| Server checkout and configuration | `/opt/harn/harn` and `/opt/harn/harn/.env` |
+| Docker Compose | Project `harn`, services `harn` and `model-proxy` |
+| Docker socket | `/var/run/docker.sock` |
+| Worker image and networks | `harn-drafting:local`, internal `harn_drafting`, outbound `harn_implementation` |
+| SQLite | Volume `harn_harn-data`, file `/var/lib/harn/orchestrator.db` inside the orchestrator |
+| Task workspaces | `/opt/harn/agent-workspaces/<id>` on the host, `/var/lib/harn-workspaces/<id>` inside the orchestrator |
+| Test projects | `davo-tools` on GitHub and `personal_site` on Bitbucket Cloud, both targeting `develop` |
+
+## Inspect the active deployment
+
+An acceptance build can run from a separate release directory while the server checkout stays on an earlier commit. On the server, read the running container's Compose label before rebuilding or restarting. Keep the project name, database volume, environment file and workspace bind mount unchanged. Avoid printing the resolved environment or including it in logs.
 
 ```sh
 cd /opt/harn/harn
 export DOCKER_HOST=unix:///var/run/docker.sock
 export HARN_DOCKER_SOCKET=/var/run/docker.sock
+export COMPOSE_PROJECT_NAME=harn
+export COMPOSE_ENV_FILES=/opt/harn/harn/.env
+COMPOSE_FILE=$(docker inspect harn-harn-1 --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}')
+export COMPOSE_FILE
+printf 'Active Compose file %s\n' "$COMPOSE_FILE"
 docker compose config --quiet
-docker compose build worker harn model-proxy
-docker compose up -d harn model-proxy
-docker image inspect harn-drafting:local --format '{{.Id}}'
+docker compose ps
+db() {
+  docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db "$1" </dev/null
+}
+db "SELECT id, thread_id, state FROM tasks ORDER BY id;"
+db "SELECT task_id, stage, state, revision, error FROM draft_runs ORDER BY rowid DESC LIMIT 10;"
 ```
+
+On 2026-12-18 the initial implementation build used `/opt/harn/implement-approved-specification-20261218213121/compose.yaml`. The memory fix used `/opt/harn/implement-approved-specification-20261218213121-memory/compose.yaml`. Both builds used working files copied from the workstation, including uncommitted changes. The Git revision in the server checkout identifies only that checkout.
+
+### Compare a running build with local files
+
+Run the following from the workstation's `self/harn/` directory. The first two hashes cover the application modules and dependency file on the workstation and in the running bot. The last two cover the selected source files, tests and build configuration locally and in the active release directory. Compare each pair separately.
+
+```sh
+sha256sum harn/*.py requirements.txt | LC_ALL=C sort -k2 | sha256sum
+ssh -o IdentitiesOnly=yes -i "$staging_key" "$staging_host" \
+  'docker exec harn-harn-1 sh -c "sha256sum harn/*.py requirements.txt" | LC_ALL=C sort -k2 | sha256sum'
+sha256sum harn/*.py requirements.txt requirements-dev.txt pyproject.toml Dockerfile .dockerignore compose.yaml tests/*.py worker/Dockerfile | LC_ALL=C sort -k2 | sha256sum
+ssh -o IdentitiesOnly=yes -i "$staging_key" "$staging_host" 'bash -se' <<'REMOTE'
+file=$(docker inspect harn-harn-1 --format '{{index .Config.Labels "com.docker.compose.project.config_files"}}')
+cd "$(dirname "$file")"
+docker inspect harn-harn-1 --format '{{.Image}}' >&2
+sha256sum harn/*.py requirements.txt requirements-dev.txt pyproject.toml Dockerfile .dockerignore compose.yaml tests/*.py worker/Dockerfile | LC_ALL=C sort -k2 | sha256sum
+REMOTE
+```
+
+On macOS, use `shasum -a 256` in place of `sha256sum` in the two local commands if needed.
+
+### Recovery and task access
+
+The pre-migration SQLite backup is `/var/lib/harn/pre-implementation-20261218.db` in the same volume. The previous images have the tags `harn-harn:before-implementation` and `harn-model-proxy:before-implementation`. Check the active configuration and current data before any rollback.
+
+Task #3 uses Telegram topic 184. Its approved v2 is [recorded in selfmeta](https://bitbucket.org/davo/selfmeta/commits/ef758250ec8e74b29d06a3b9f43f3800059be178). Use an allowlisted personal Telegram account in the original topic for `/retry`, replies and approvals. Check `/status` and `/details` there. SSH provides access to the service and database. It does not sign the operator into a Telegram account.
+
+## Build and deploy an update
+
+Deploy from the clean server checkout on `develop`. Check the commit against the pushed SHA and select the checkout's Compose file explicitly, even if a previous acceptance build used another directory. Back up SQLite before recreating the services. Build the separate worker target when its Dockerfile changes.
+
+```sh
+cd /opt/harn/harn
+git status --short --branch
+git pull --ff-only origin develop
+git rev-parse HEAD
+export COMPOSE_FILE=/opt/harn/harn/compose.yaml
+docker compose config --quiet
+docker compose exec -T harn python - <<'PYTHON'
+import os
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+
+os.umask(0o077)
+source = Path("/var/lib/harn/orchestrator.db")
+stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+backup = source.with_name(f"pre-deploy-{stamp}.db")
+with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as db, closing(sqlite3.connect(backup)) as copy:
+    db.backup(copy)
+    assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+print(backup)
+PYTHON
+docker compose up -d --build
+docker image inspect harn-drafting:local --format '{{.Id}}'
+docker compose ps
+db "PRAGMA integrity_check;"
+```
+
+## Check worker resource usage
+
+This server has about 2 GiB RAM and no swap. Implementation workers default to 768 MiB and use an anonymous Docker volume for `/tmp`. Use the active implementation run ID from SQLite. The worker name retains the historical `harn-draft-` prefix for both stages.
+
+```sh
+db "SELECT task_id, run_id, stage, state FROM draft_runs WHERE cleaned=0;"
+docker stats --no-stream
+docker events --since 1h --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --filter event=oom \
+  --format '{{.Time}} {{.Actor.Attributes.name}} {{.Action}}'
+```
+
+If Docker reports an out-of-memory kill, compare the worker name with the failed run and check available memory before retrying. A larger worker limit also requires enough spare host memory for the bot and proxy.
 
 ## Verify a live response through the proxy
 
@@ -80,9 +171,6 @@ Use the ID from the registration reply. Record both bases and capture the runnin
 
 ```sh
 task_id=42  # Substitute the registered task ID.
-db() {
-  docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db "$1"
-}
 db "SELECT alias, branch, sha FROM project_bases WHERE task_id=$task_id ORDER BY alias;"
 run_id=$(db "SELECT run_id FROM draft_runs WHERE task_id=$task_id AND state='launched';" |
   tr -d "(),' ")
@@ -169,25 +257,23 @@ After `harn` starts, wait for the v2 card. Repeat the query and check that the v
 
 ## Verify the approval and run the suite
 
-Restart `harn` again. Check for the specification commit notice and `IMPLEMENTING` on the original task. Use the [snapshot check](telegram.md#verify-approval-in-a-test-forum) to compare the file from the phone reader with the saved archive, and the card hash with both the archive hash and the approval hash. Confirm one approval and one Codex thread, and compare both recorded base SHAs to clean checkout HEADs.
+Restart `harn` again. Check for the specification commit notice and `IMPLEMENTING` on the original task. Use the [snapshot check](telegram.md#verify-approval-in-a-test-forum) to compare the file from the phone reader with the saved archive, and the card hash with both the archive hash and the approval hash. Confirm one approval and one Codex thread, and compare both recorded base SHAs with the saved implementation heads once the task reaches `VERIFYING`.
 
 ```sh
 docker compose restart -t 2 harn
 db "SELECT id, thread_id, state FROM tasks WHERE id=$task_id;"
-docker compose exec -T harn sh -ec '
-  for checkout in "$HARN_WORKSPACE_ROOT/$1"/repos/*; do
-    printf "%s " "${checkout##*/}"
-    git -C "$checkout" rev-parse HEAD
-    test -z "$(git -C "$checkout" status --porcelain)"
-  done
-' sh "$task_id"
+db "SELECT b.alias, b.sha AS base, h.sha AS final, r.result
+    FROM draft_runs r JOIN implementation_heads h USING(run_id)
+    JOIN project_bases b ON b.task_id=r.task_id AND b.alias=h.alias
+    WHERE r.task_id=$task_id ORDER BY b.alias;"
 ```
 
-On the test server, use the orchestrator image for the pinned Python and OpenSpec tools. Mount a temporary test directory at the same absolute path inside the test container and on the host, so the Docker daemon can bind its fixtures into the test worker.
+Use the orchestrator image for the pinned Python and OpenSpec tools. Use a disk-backed directory under `/opt/harn` for test fixtures. The server mounts `/tmp` in RAM. Mount the test directory at the same absolute path inside the test container and on the host so Docker can bind its fixtures into the test worker.
 
 ```sh
+cd "$(dirname "$COMPOSE_FILE")"
 docker build -t harn-orchestrator:test .
-test_dir=$(mktemp -d)
+test_dir=$(mktemp -d /opt/harn/test-run.XXXXXXXX)
 docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$PWD:/src:ro" -v "$test_dir:$test_dir" -w /src \
@@ -197,14 +283,17 @@ docker run --rm \
     "$1/venv/bin/python" -m pytest -p no:cacheprovider --basetemp "$1/pytest"
     openspec validate --all --strict
   ' sh "$test_dir"
+docker run --rm --network none -v "$test_dir:/scratch" --entrypoint python harn-orchestrator:test \
+  -c "import shutil; shutil.rmtree('/scratch/venv'); shutil.rmtree('/scratch/pytest')"
+rmdir "$test_dir"
 ```
 
 ## Verify specification recording after an upgrade
 
 Before deployment, give the orchestrator's Git identity direct push access to the selected meta-repository branch. For provider acceptance, repeat recording on a disposable test branch on GitHub.com and on Bitbucket Cloud. Seed each branch from the repository's normal default branch and configure the test deployment to use it before approving a disposable task. Verify the commit link while signed in to that provider. Use the existing settings and database for the task #3 upgrade check.
 
-1. Before upgrading, check that task #3 is in `RECORDING_SPEC` with approved revision v2. Upgrade using the same Compose project, database volume and workspace mount.
-2. Send `/retry` in task #3's original topic from an allowlisted account. Check for one recording operation even if you send the command twice. Wait for the notice showing `IMPLEMENTING`, the full SHA and the link to the commit. If the task fails, inspect the reason in `/details`, restore the saved branch or correct Git access and use `/retry` in the same topic.
+1. Before upgrading, check that task #3 is in `IMPLEMENTING` with recorded revision v2. Save its model, thread, approval digest, specification SHA and project bases. Upgrade using the same Compose project, database volume and workspace mount.
+2. Send `/retry` in task #3's original topic from an allowlisted account. Repeat the command. Check for one implementation run for that approval and confirm the existing specification SHA stays unchanged. If the task fails, inspect `/details`, correct the cause and retry in the same topic.
 3. Restart `harn`. Open the link from the notice, confirm the same full SHA in `/details`, and compare the task ID and topic with the pre-upgrade record.
 4. Run this check inside the orchestrator. It compares the saved archive and the reachable commit file by file using the same remote and Git identity as the service.
 
@@ -235,7 +324,7 @@ with closing(sqlite3.connect(Settings().database_path)) as db:
         WHERE s.task_id = ? AND s.revision = ?
     """, (task_id, revision)).fetchall()
 saved_id, topic, state, branch, remote, sha, link, digest, snapshot, notice_id = row
-assert saved_id == task_id and state == "IMPLEMENTING" and notice_id is not None
+assert saved_id == task_id and state in {"IMPLEMENTING", "VERIFYING"} and notice_id is not None
 assert hashlib.sha256(snapshot).hexdigest() == digest
 assert link == commit_url(remote, sha)
 with TemporaryDirectory() as directory:
@@ -260,3 +349,18 @@ print(f"Task #{task_id} · revision v{revision} · {state} · topic {topic} · T
 print(sha, link)
 PYTHON
 ```
+
+## Verify implementation and a replacement approval
+
+Use the database helper above to inspect task #3 after migration and again after restarting the service.
+
+```sh
+db "SELECT run_id, stage, state, model, resume_thread, thread_id, revision, sha256, spec_commit, error
+    FROM draft_runs WHERE task_id=3 ORDER BY rowid;"
+```
+
+Check the implementation binding against the original approval and compare the resumed thread with the drafting thread. The selected model is fixed when the reservation starts. Confirm the test results and all local SHAs with `/details`. For unchanged projects expect the saved bases and, if all are unchanged, an explanation of existing coverage.
+
+Register a separate task in a new dedicated topic using one disposable GitHub alias and one Bitbucket alias. Request a small code change and tests in each project. Approve the draft and check that implementation starts automatically. Restart the orchestrator during the run and confirm that the worker ID, thread and reservation survive. Compare both local SHAs with their bases using the query above. Check that neither remote has a new task branch or PR.
+
+For a requirements change, use a report fixture with daily totals. Approve an hourly report in v1. When the worker reports that hourly data is unavailable, confirm `WAITING_CLARIFICATION` and reply “A daily report works” to the question. Confirm that `SPEC_DRAFTING` resumes on the same thread. Read and approve v2. Verify two different recorded commits, one task ID and a new implementation run bound to v2. Check that the final notice reports daily behavior and the agent's tests.

@@ -21,12 +21,13 @@ try:
             client.images.get(image)
         except docker.errors.ImageNotFound:
             sys.exit(f"Worker image {image} is missing. Run 'docker compose build worker' and try again.")
-        network = os.environ["HARN_WORKER_NETWORK"]
-        try:
-            client.networks.get(network)
-        except docker.errors.NotFound:
-            sys.exit(f"Drafting network {network} is missing. Check the Compose project and run 'docker compose up -d model-proxy'.")
-        print(f"Docker connection verified. Found worker image {image} and network {network}.")
+        for key in ("HARN_WORKER_NETWORK", "HARN_IMPLEMENTATION_NETWORK"):
+            network = os.environ[key]
+            try:
+                client.networks.get(network)
+            except docker.errors.NotFound:
+                sys.exit(f"Worker network {network} is missing. Check the Compose project and run 'docker compose up -d model-proxy'.")
+            print(f"Docker connection verified. Found worker image {image} and network {network}.")
 except (docker.errors.DockerException, RequestException) as exc:
     sys.exit(f"Docker check failed: {exc}")
 PY

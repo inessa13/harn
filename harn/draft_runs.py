@@ -1,17 +1,18 @@
-"""Reserve drafting work and retain its session and result across restarts."""
+"""Reserve Codex work and retain its session and result across restarts."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .config import Settings
+from .implementation import clarification, report
 from .revisions import Snapshot, binding
 
 
 class DraftError(Exception):
-    """A terminal drafting failure safe to show in the task topic."""
+    """A terminal Codex failure safe to show in the task topic."""
 
 
 def parse_result(message: str | None) -> dict:
@@ -48,6 +49,20 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         )
     """)
     columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(draft_runs)")}
+    # Keep the original table, session IDs and single-slot index across upgrades.
+    for name, definition in (
+        ("stage", "TEXT NOT NULL DEFAULT 'SPEC_DRAFTING'"),
+        ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
+        ("initialized", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            await conn.exec_driver_sql(f"ALTER TABLE draft_runs ADD COLUMN {name} {definition}")
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS implementation_heads (
+            run_id TEXT NOT NULL REFERENCES draft_runs(run_id), alias TEXT NOT NULL,
+            sha TEXT NOT NULL, PRIMARY KEY(run_id, alias)
+        )
+    """)
     if "failed_from" not in columns:
         await conn.exec_driver_sql("ALTER TABLE draft_runs ADD COLUMN failed_from TEXT")
         # These diagnostics in the previous release were emitted only before launch.
@@ -126,7 +141,7 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
     # latest result for tasks still at the handoff, including already-cleaned runs.
     rows = (await conn.exec_driver_sql("""
         SELECT r.run_id, r.task_id, r.result FROM draft_runs r JOIN tasks t ON t.id = r.task_id
-        WHERE t.state = 'SPEC_DRAFTING' AND r.state = 'completed'
+        WHERE t.state = 'SPEC_DRAFTING' AND r.stage = t.state AND r.state = 'completed'
           AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
     """)).all()
     for row in rows:
@@ -143,12 +158,13 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
             await ask_questions(conn, row.run_id, row.task_id, result["questions"])
 
 
-async def record_failure(conn: AsyncConnection, run_id: str, task_id: int, error: str) -> None:
+async def record_failure(conn: AsyncConnection, run_id: str, task_id: int, error: str,
+                         stage: str = "SPEC_DRAFTING") -> None:
     await conn.exec_driver_sql(
         "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'failure', ?)",
-        (run_id, f"Task #{task_id} failed during SPEC_DRAFTING: {error} Use /retry to try again."),
+        (run_id, f"Task #{task_id} failed during {stage}: {error} Use /retry to try again."),
     )
-    failure = json.dumps({"stage": "SPEC_DRAFTING", "reason": error})
+    failure = json.dumps({"stage": stage, "reason": error})
     await conn.exec_driver_sql("UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?", (failure, task_id))
 
 
@@ -185,16 +201,39 @@ async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str)
     return bool(inserted.rowcount)
 
 
-async def retry_failure(conn: AsyncConnection, task_id: int) -> bool:
+async def enqueue_implementation(conn: AsyncConnection, task_id: int) -> bool:
+    """Bind the run to the latest approval only once its commit is confirmed."""
     inserted = await conn.exec_driver_sql("""
-        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state)
-        SELECT ?, task_id, input, COALESCE(thread_id, resume_thread), 'queued' FROM draft_runs
-        WHERE rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
-          AND state = 'failed'
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, stage, revision, sha256, spec_commit)
+        SELECT ?, t.id, 'Follow the approved working change.', COALESCE(r.thread_id, d.thread_id),
+               'queued', 'IMPLEMENTING', a.revision, a.sha256, s.commit_sha
+        FROM tasks t JOIN draft_approvals a ON a.task_id = t.id
+        JOIN spec_recordings s ON s.task_id = a.task_id AND s.revision = a.revision
+        JOIN draft_revisions v ON v.task_id = a.task_id AND v.revision = a.revision
+        JOIN draft_runs r ON r.run_id = v.run_id AND r.task_id = t.id
+        LEFT JOIN draft_sessions d ON d.task_id = t.id
+        WHERE t.id = ? AND t.state = 'IMPLEMENTING' AND s.commit_sha IS NOT NULL
+          AND a.revision = (SELECT MAX(revision) FROM draft_approvals WHERE task_id = t.id)
+          AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE task_id = t.id
+                          AND stage = 'IMPLEMENTING' AND revision = a.revision)
     """, (uuid4().hex, task_id))
+    return bool(inserted.rowcount)
+
+
+async def retry_failure(conn: AsyncConnection, task_id: int, stage: str) -> bool:
+    inserted = await conn.exec_driver_sql("""
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, stage,
+                               revision, sha256, spec_commit, initialized)
+        SELECT ?, task_id, CASE WHEN stage = 'IMPLEMENTING' THEN 'Previous attempt failed. ' || error
+                                ELSE input END,
+               COALESCE(thread_id, resume_thread), 'queued', stage,
+               revision, sha256, spec_commit, initialized FROM draft_runs
+        WHERE rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
+          AND state = 'failed' AND stage = ?
+    """, (uuid4().hex, task_id, stage))
     if inserted.rowcount:
         await conn.exec_driver_sql(
-            "UPDATE tasks SET state = 'SPEC_DRAFTING', latest_failure = NULL WHERE id = ?", (task_id,)
+            "UPDATE tasks SET state = ?, latest_failure = NULL WHERE id = ?", (stage, task_id)
         )
     return bool(inserted.rowcount)
 
@@ -217,6 +256,16 @@ class Run:
     projects: list[str]
     thread_id: str | None
     model: str | None
+    stage: str = "SPEC_DRAFTING"
+    revision: int | None = None
+    sha256: str | None = None
+    spec_commit: str | None = None
+    initialized: bool = False
+    bases: dict[str, dict[str, str]] = field(default_factory=dict)
+
+    @property
+    def implementing(self) -> bool:
+        return self.stage == "IMPLEMENTING"
 
 
 class DraftQueue:
@@ -229,7 +278,8 @@ class DraftQueue:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             # Finish cleanup after a crash before claiming the next workspace.
             row = (await conn.exec_driver_sql("""
-                SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects, r.thread_id, r.model, t.chat_id
+                SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects,
+                       r.thread_id, r.model, t.chat_id, r.stage, r.revision, r.sha256, r.spec_commit, r.initialized
                 FROM draft_runs r JOIN tasks t ON r.task_id = t.id
                 WHERE r.cleaned = 0 ORDER BY r.state = 'queued', r.rowid LIMIT 1
             """)).one_or_none()
@@ -243,8 +293,33 @@ class DraftQueue:
                     "UPDATE draft_runs SET state = ?, deadline = ?, model = ? WHERE run_id = ?",
                     (state, deadline, model, row.run_id),
                 )
+            bases = {}
+            if row.stage == "IMPLEMENTING":
+                rows = await conn.exec_driver_sql("""
+                    SELECT alias, url, sha, verification_command FROM project_bases WHERE task_id = ?
+                """, (row.task_id,))
+                bases = {r.alias: {"url": r.url, "sha": r.sha, "command": r.verification_command} for r in rows}
             return Run(row.run_id, row.task_id, row.input, row.resume_thread, state,
-                       deadline, list(json.loads(row.projects)), row.thread_id, model)
+                       deadline, list(json.loads(row.projects)), row.thread_id, model, row.stage,
+                       row.revision, row.sha256, row.spec_commit, bool(row.initialized), bases)
+
+    async def approved_archive(self, run: Run) -> bytes:
+        async with self.engine.connect() as conn:
+            archive = (await conn.exec_driver_sql("""
+                SELECT v.archive FROM draft_revisions v
+                JOIN draft_approvals a USING(task_id, revision, sha256)
+                JOIN spec_recordings s USING(task_id, revision)
+                WHERE v.task_id = ? AND v.revision = ? AND v.sha256 = ? AND s.commit_sha = ?
+            """, (run.task_id, run.revision, run.sha256, run.spec_commit))).scalar_one_or_none()
+            if archive is None:
+                raise DraftError("The recorded approval does not match this implementation.")
+            return archive
+
+    async def initialized(self, run: Run) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql(
+                "UPDATE draft_runs SET initialized = 1 WHERE run_id = ? AND state = 'reserved'", (run.run_id,)
+            )
 
     async def launched(self, run: Run) -> None:
         async with self.engine.begin() as conn:
@@ -269,17 +344,19 @@ class DraftQueue:
         async with self.engine.connect() as conn:
             return (await conn.exec_driver_sql("""
                 SELECT r.run_id, r.task_id, r.result FROM tasks t JOIN draft_runs r ON t.id = r.task_id
-                WHERE t.state = 'SPEC_DRAFTING' AND r.state = 'completed'
+                WHERE t.state = 'SPEC_DRAFTING' AND r.stage = t.state AND r.state = 'completed'
                   AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
                 ORDER BY r.rowid LIMIT 1
             """)).first()
 
     async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None,
-                     snapshot: Snapshot | None = None) -> None:
-        await self.save_result(run.run_id, run.task_id, result, error, snapshot)
+                     snapshot: Snapshot | None = None, heads: dict[str, str] | None = None) -> None:
+        await self.save_result(run.run_id, run.task_id, result, error, snapshot, stage=run.stage,
+                               heads=heads, revision=run.revision)
 
     async def save_result(self, run_id: str, task_id: int, result: dict | None, error: str | None,
-                          snapshot: Snapshot | None, *, legacy: bool = False) -> None:
+                          snapshot: Snapshot | None, *, legacy: bool = False, stage: str = "SPEC_DRAFTING",
+                          heads: dict[str, str] | None = None, revision: int | None = None) -> None:
         async with self.engine.begin() as conn:
             changed = await conn.exec_driver_sql("""
                 UPDATE draft_runs SET failed_from = CASE WHEN ? IS NOT NULL THEN state END,
@@ -287,12 +364,27 @@ class DraftQueue:
                 WHERE run_id = ? AND task_id = ?
                   AND ((? = 0 AND state IN ('reserved', 'launched')) OR (? AND state = 'completed'))
                   AND rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
-                  AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND state = 'SPEC_DRAFTING')
+                  AND EXISTS (SELECT 1 FROM tasks WHERE id = ? AND state = draft_runs.stage) AND stage = ?
             """, (error, "failed" if error else "completed", json.dumps(result) if result else None,
-                  error, run_id, task_id, legacy, legacy, task_id, task_id))
+                  error, run_id, task_id, legacy, legacy, task_id, task_id, stage))
             if not changed.rowcount:
                 return
-            if result and "questions" in result:
+            if error:
+                await record_failure(conn, run_id, task_id, error, stage)
+            elif stage == "IMPLEMENTING":
+                if "requirement" in result:
+                    await ask_questions(conn, run_id, task_id, [clarification(result)])
+                    return
+                await conn.exec_driver_sql(
+                    "INSERT INTO implementation_heads(run_id, alias, sha) VALUES (?, ?, ?)",
+                    [(run_id, alias, sha) for alias, sha in heads.items()],
+                )
+                await conn.exec_driver_sql("UPDATE tasks SET state = 'VERIFYING' WHERE id = ?", (task_id,))
+                notice = f"Task #{task_id} · VERIFYING · revision v{revision}\n{report(result, heads)}"
+                await conn.exec_driver_sql(
+                    "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'implementation', ?)", (run_id, notice)
+                )
+            elif result and "questions" in result:
                 await ask_questions(conn, run_id, task_id, result["questions"])
             elif snapshot is not None:
                 revision = (await conn.exec_driver_sql(
@@ -310,8 +402,6 @@ class DraftQueue:
                     [(run_id, "summary", f"Task #{task_id} · revision v{revision}\n{summary}"),
                      (run_id, "card", "")],
                 )
-            if error:
-                await record_failure(conn, run_id, task_id, error)
 
     async def cleaned(self, run: Run) -> None:
         async with self.engine.begin() as conn:

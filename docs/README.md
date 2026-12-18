@@ -6,9 +6,9 @@ For member commands and manual test scenarios, see the [Telegram guide](telegram
 
 For Git access, catalog settings, preparation recovery and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
 
-For worker mounts, model access and upgrade behavior, see the [drafting runtime](drafting.md).
+For worker mounts, model access and upgrade behavior, see the [Codex runtime](drafting.md).
 
-For SSH, live proxy checks and restart acceptance, see the [test server guide](staging.md).
+The [test server guide](staging.md) lists the SSH connection, active Compose configuration, database, workspaces and Telegram acceptance steps.
 
 ## Update Python dependencies
 

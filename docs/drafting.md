@@ -1,27 +1,33 @@
-# Drafting runtime
+# Codex runtime
 
 Build the worker with `docker compose build worker` before starting the services. The orchestrator uses its Docker socket to create one named worker at a time. Compose creates an internal drafting network shared by the worker and model proxy. The proxy forwards POST requests to the OpenAI Responses API using the deployment's `OPENAI_API_KEY`. Set `HARN_DRAFT_MODEL` to a model enabled for that project.
 
-Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose mounts that directory into the orchestrator and passes the original path as `HARN_HOST_WORKSPACE_ROOT` for sibling worker bind mounts. With an orchestrator running on the daemon host, this second setting defaults to the orchestrator's workspace root. The worker runs as the orchestrator's UID and GID. Configure `HARN_WORKER_NETWORK` to match the Compose drafting network when running the orchestrator separately.
+Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose mounts that directory into the orchestrator and passes the original path as `HARN_HOST_WORKSPACE_ROOT` for sibling worker bind mounts. With an orchestrator running on the daemon host, this second setting defaults to the orchestrator's workspace root. The worker runs as the orchestrator's UID and GID. When running the orchestrator separately, set `HARN_WORKER_NETWORK` and `HARN_IMPLEMENTATION_NETWORK` to match the Compose drafting and implementation networks. Both networks connect to the proxy. The implementation network also allows outbound connections so builds can download dependencies. Use trusted projects and review deployment egress rules before enabling implementation.
 
 | Worker path | Access |
 | --- | --- |
-| `/task/repos/<alias>` for each registered project | Read |
+| `/task/repos/<alias>` for each registered project | Read during drafting, read and write during implementation |
 | `/task/openspec/config.yaml` | Read |
 | `/task/openspec/changes/task-<id>` | Read and write |
 | `/task/.codex` | Read and write, persisted for continuation |
-| `/tmp` | Temporary writes |
+| `/tmp` | Drafts use tmpfs. Implementation uses a disposable Docker volume for build tools and caches. |
+
+`HARN_IMPLEMENTATION_MEMORY_MIB` sets the implementation worker's memory limit in MiB (default 768). Choose a value that leaves enough memory for the host, orchestrator and proxy. The scheduler removes the anonymous volume together with its worker after saving the result. Tools stored there need to be installed again on retry. Check Docker memory events and free disk space before retrying a resource failure.
 
 Successful preparation queues the first run. Tasks already prepared when upgrading wait for an allowlisted member to send `/retry` in their topic. Repeating the command or restarting the service preserves the same reservation. Failed preparation still uses the original retry workflow.
 
-The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions go to the task topic. A drafting failure appears in the topic and in `/details`. Fix its cause and send `/retry` to repeat the saved input in the same workspace and session. To inspect progress, run this query against the orchestrator database.
+Recording a specification commit queues implementation in the same SQLite transaction. An existing task in `IMPLEMENTING` without an attempt waits for `/retry` in its topic. Drafting and implementation share the same worker slot, deadline policy and forum model selection. The worker resumes the saved thread. The first attempt for each revision restores the approved archive after verifying its hash. Retries retain the working change, task checkboxes and partial repository work.
+
+Codex runs the saved check commands and makes local commits as `harn` on `ai/task-<id>`. After the worker exits, a separate offline container mounts only the selected repositories read-only. It checks the origins, branches, ancestry and working trees. The resulting `implementation_heads` rows include unchanged projects at their bases. The agent report and test results are in `draft_runs.result`. Independent verification and publication are future stages.
+
+The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions go to the task topic. A drafting or implementation failure appears in the topic and in `/details`. Fix its cause and send `/retry` to repeat the saved input in the same workspace and session. To inspect progress, run this query against the orchestrator database.
 
 ```sql
-SELECT task_id, run_id, state, thread_id, model, datetime(deadline, 'unixepoch') AS deadline_utc, result, error
+SELECT task_id, run_id, stage, revision, sha256, spec_commit, state, thread_id, model, datetime(deadline, 'unixepoch') AS deadline_utc, result, error
 FROM draft_runs ORDER BY rowid;
 ```
 
-## Select the drafting model
+## Select the Codex model
 
 Set `HARN_DRAFT_MODELS` to a JSON array of distinct model IDs that includes `HARN_DRAFT_MODEL`. Leave the list blank to offer only the default. An allowlisted member can select an available model with `/model` in General. The selection survives restarts. If a later configuration removes that model, the forum falls back to the default.
 
@@ -51,7 +57,7 @@ docker context inspect --format '{{.Endpoints.docker.Host}}'
 
 For `unix:///run/user/1000/docker.sock`, set `HARN_DOCKER_SOCKET=/run/user/1000/docker.sock` in `.env`. For another local Unix endpoint, use its absolute path. Compose mounts this socket at `/var/run/docker.sock` in `harn`. Rootless Docker typically puts its socket under `$XDG_RUNTIME_DIR`. [Rootless Docker socket location](https://docs.docker.com/engine/security/rootless/tips/#daemon)
 
-With the updated `compose.yaml` in place, run the following commands as the deployment account. The reconnect script checks the daemon ID, worker image and network in a temporary orchestrator container. After those checks pass, it applies the configuration to the `harn` service.
+With the updated `compose.yaml` in place, run the following commands as the deployment account. The reconnect script checks the daemon ID, worker image and both networks in a temporary orchestrator container. After those checks pass, it applies the configuration to the `harn` service.
 
 ```sh
 sh scripts/reconnect-drafting.sh
@@ -82,11 +88,11 @@ docker compose up -d model-proxy
 sh scripts/reconnect-drafting.sh
 ```
 
-Once the script confirms the worker image and network and applies the orchestrator update, send `/retry` in the original Telegram topic. A failed pre-launch attempt, including the older “configured drafting image or network is missing” error, gets one new run ID and deadline. The task keeps its workspace, input and existing session. The failed attempt stays in its history. Use /details to inspect the new attempt.
+Once the script confirms the worker image and both networks and applies the orchestrator update, send `/retry` in the original Telegram topic. A failed pre-launch attempt, including the older “configured drafting image or network is missing” error, gets one new run ID and deadline. The task keeps its workspace, input and existing session. The failed attempt stays in its history. Use /details to inspect the new attempt.
 
 ## Verify the worker and model proxy
 
-To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, write permissions, proxy authentication, continuation in the saved session, in-topic review and approval after restart.
+To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, mount permissions, proxy authentication, session continuation, review, approval, implementation and recovery after restart. The implementation worker downloads is-number@7.0.0 from npm, runs a Node assertion and commits in one of two repositories. The test needs outbound HTTPS to the npm registry.
 
 For rootless Docker, run pytest as the same host user that runs the daemon. The test runs the probe and the drafting worker with the container UID and GID that map to that user's bind-mounted fixtures. If you selected a rootless Docker CLI context, point the Python Docker SDK at the same socket before running pytest.
 

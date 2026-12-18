@@ -16,7 +16,7 @@ harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat`, `/ret
 - **THEN** the listed menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
 - **AND** the reply directs the member to a dedicated topic for task registration and inspection
 - **AND** help explains that `/clearchat` removes tracked messages under 48 hours old in a dedicated topic and requires the bot to have deletion rights
-- **AND** help describes `/retry` as resuming failed preparation, drafting or recording, or starting pre-upgrade drafting or recording in its dedicated topic
+- **AND** help describes `/retry` as resuming failed preparation, drafting, recording or implementation, or starting pre-upgrade drafting, recording or implementation in its dedicated topic
 - **AND** help explains where `/model` displays the current choice and where members can change it
 
 ### Requirement: Command access and addressing
@@ -211,7 +211,7 @@ Any allowlisted member SHALL be able to use `/retry` without arguments in a task
 
 #### Scenario: Ineligible state or arguments
 
-- **WHEN** a member sends `/retry` while the task is preparing, already queued for drafting or failed at a stage other than preparation, specification drafting or specification recording
+- **WHEN** a member sends `/retry` while the task is preparing, already queued for drafting or failed at a stage other than preparation, specification drafting, specification recording or implementation
 - **THEN** harn explains why preparation cannot be retried in the current state and leaves the task unchanged
 - **WHEN** a member supplies arguments to `/retry`
 - **THEN** harn replies with usage and leaves the task unchanged
@@ -292,3 +292,11 @@ An allowlisted member SHALL be able to send `/retry` without arguments in the de
 
 - **WHEN** a member inspects a task after recording
 - **THEN** `/status` shows `IMPLEMENTING` and `/details` includes the confirmed revision SHA and commit link
+
+### Requirement: Inspect and retry implementation
+
+harn SHALL show the current state in /status and the recorded revision, implementation progress and available report, final SHAs or failure reason in /details. Authorized members SHALL be able to use /retry in the dedicated topic to start pre-upgrade IMPLEMENTING tasks and retry failures at that stage.
+
+#### Scenario: Overlapping retries
+- **WHEN** two members retry one eligible task and Telegram replays an update after restart
+- **THEN** one attempt resumes the saved session and workspace

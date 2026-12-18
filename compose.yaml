@@ -8,7 +8,7 @@ services:
     build: .
     command: ["python", "-m", "harn.model_proxy"]
     restart: unless-stopped
-    networks: [drafting, default]
+    networks: [drafting, implementation, default]
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set the project API key}
 
@@ -24,6 +24,8 @@ services:
       HARN_META_REPO_BRANCH: ${HARN_META_REPO_BRANCH:-}
       HARN_WORKSPACE_ROOT: /var/lib/harn-workspaces
       HARN_HOST_WORKSPACE_ROOT: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
+      HARN_IMPLEMENTATION_MEMORY_MIB: ${HARN_IMPLEMENTATION_MEMORY_MIB:-768}
+      HARN_IMPLEMENTATION_NETWORK: ${COMPOSE_PROJECT_NAME}_implementation
       HARN_WORKER_NETWORK: ${COMPOSE_PROJECT_NAME}_drafting
       HARN_WORKER_IMAGE: ${HARN_WORKER_IMAGE:-harn-drafting:local}
       HARN_DRAFT_MODELS: ${HARN_DRAFT_MODELS:-}
@@ -63,3 +65,4 @@ volumes:
 networks:
   drafting:
     internal: true
+  implementation: {}

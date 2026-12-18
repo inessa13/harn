@@ -11,7 +11,7 @@ COMMANDS = [
     BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
-    BotCommand(command="retry", description="Retry preparation, drafting or recording in this topic"),
+    BotCommand(command="retry", description="Retry preparation, drafting, recording or implementation in this topic"),
     BotCommand(command="model", description="Show the forum model or choose it in General"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
@@ -24,7 +24,8 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "
     "send /retry in the task's topic. Repeated requests queue one run for that task. "
     "Use /retry to record a specification approved before the upgrade. "
-    "After a preparation, drafting or recording failure, fix the cause and send /retry in the same topic. "
+    "Use /retry to start implementation for tasks recorded before the upgrade. "
+    "After a preparation, drafting, recording or implementation failure, fix the cause and send /retry in the same topic. "
     "Reply to the current clarification message to continue drafting. "
     "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
@@ -115,6 +116,15 @@ def task_details(task: Task) -> str:
             fields.append(f"Recording approved revision v{task.approved_revision} is queued.")
         else:
             fields.append("Use /retry in this topic to record the saved approval.")
+    if task.state == "IMPLEMENTING":
+        fields.append({
+            None: "Use /retry in this topic to start implementation.",
+            "queued": "Implementation is queued.",
+            "reserved": "Implementation is reserved.",
+            "launched": "Implementation is running.",
+        }[task.implementation])
+    if task.implementation_notice:
+        fields.append(task.implementation_notice)
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:

@@ -53,6 +53,8 @@ class Task:
     recording_candidate: str | None = None
     spec_commit: str | None = None
     spec_url: str | None = None
+    implementation: str | None = None
+    implementation_notice: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,9 +239,9 @@ class Store:
     async def task(self, chat_id: int, thread_id: int) -> Task | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
-                """SELECT tasks.id, state, description, projects, created_at, latest_failure,
-                          (SELECT state FROM draft_runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1)
-                          AS drafting,
+                """SELECT tasks.id, tasks.state, description, projects, created_at, latest_failure,
+                          (SELECT state FROM draft_runs WHERE task_id = tasks.id AND stage = 'SPEC_DRAFTING'
+                           ORDER BY rowid DESC LIMIT 1) AS drafting,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
                                                  ORDER BY rowid DESC LIMIT 1)) AS prompt_sent,
@@ -248,11 +250,16 @@ class Store:
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
                                                  ORDER BY rowid DESC LIMIT 1)) AS card_sent,
                           a.revision AS approved_revision, s.task_id IS NOT NULL AS recording_scheduled,
-                          s.candidate_sha, s.commit_sha, s.commit_url
+                          s.candidate_sha, s.commit_sha, s.commit_url,
+                          i.state AS implementation, notice.reply AS implementation_notice
                    FROM tasks
                    LEFT JOIN draft_approvals a ON a.task_id = tasks.id AND a.revision = (
                        SELECT MAX(revision) FROM draft_approvals WHERE task_id = tasks.id)
                    LEFT JOIN spec_recordings s ON s.task_id = a.task_id AND s.revision = a.revision
+                   LEFT JOIN draft_runs i ON i.rowid = (
+                       SELECT MAX(rowid) FROM draft_runs WHERE task_id = tasks.id AND stage = 'IMPLEMENTING'
+                           AND revision = a.revision)
+                   LEFT JOIN draft_events notice ON notice.run_id = i.run_id AND notice.kind = 'implementation'
                    WHERE tasks.chat_id = ? AND tasks.thread_id = ?""",
                 (chat_id, thread_id),
             )
@@ -263,7 +270,7 @@ class Store:
             return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
                         failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
-                        row.commit_sha, row.commit_url)
+                        row.commit_sha, row.commit_url, row.implementation, row.implementation_notice)
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -366,11 +373,17 @@ class Store:
                        WHERE id = ?""", (task.id,),
                 )
                 reply = f"Resuming preparation for task #{task.id}."
-            elif task.state == "FAILED" and stage == "SPEC_DRAFTING":
-                if await draft_runs.retry_failure(conn, task.id):
-                    reply = f"Specification drafting queued again for task #{task.id}."
+            elif task.state == "IMPLEMENTING":
+                if await draft_runs.enqueue_implementation(conn, task.id):
+                    reply = f"Implementation queued for task #{task.id}."
                 else:
-                    reply = f"Task #{task.id} failed during drafting. Use /details to inspect the failure."
+                    reply = f"No new implementation scheduled for task #{task.id}. Use /details to inspect progress."
+            elif task.state == "FAILED" and stage in {"SPEC_DRAFTING", "IMPLEMENTING"}:
+                label = "Implementation" if stage == "IMPLEMENTING" else "Specification drafting"
+                if await draft_runs.retry_failure(conn, task.id, stage):
+                    reply = f"{label} queued again for task #{task.id}."
+                else:
+                    reply = f"Task #{task.id} failed during {stage}. Use /details to inspect the failure."
             elif task.state == "RECORDING_SPEC" or (task.state == "FAILED" and stage == "RECORDING_SPEC"):
                 reply = await spec_recordings.retry(conn, task.id, task.state == "FAILED", settings)
             elif task.state == "SPEC_DRAFTING":
@@ -380,7 +393,7 @@ class Store:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting or recording failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording or implementation failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),

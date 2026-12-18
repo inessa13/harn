@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .config import Settings
+from .draft_runs import enqueue_implementation
 
 
 @dataclass(frozen=True)
@@ -107,6 +108,15 @@ class RecordingQueue:
         self, job: Recording, *, commit: tuple[str, str] | None = None, error: str | None = None
     ) -> None:
         async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            current = (await conn.exec_driver_sql("""
+                SELECT 1 FROM spec_recordings s JOIN tasks t ON t.id = s.task_id
+                WHERE s.task_id = ? AND s.revision = ? AND s.attempt = ?
+                  AND s.commit_sha IS NULL AND t.state = 'RECORDING_SPEC'
+                  AND s.revision = (SELECT MAX(revision) FROM draft_approvals WHERE task_id = t.id)
+            """, (*job.key, job.attempt))).first()
+            if not current:
+                return
             if commit is not None:
                 sha, url = commit
                 await conn.exec_driver_sql("""
@@ -125,3 +135,5 @@ class RecordingQueue:
             await conn.exec_driver_sql("""
                 INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)
             """, (job.run_id, kind, reply))
+            if commit is not None and not await enqueue_implementation(conn, job.task_id):
+                raise RuntimeError("Could not schedule the confirmed approval.")

@@ -39,6 +39,31 @@ async def responses(request):
             item = {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id,
                     "name": "exec_command", "arguments": json.dumps({"cmd": "python3 -c " + shlex.quote(script)}),
                     "status": "completed"}
+    if "Implement approved revision v2" in inputs:
+        call_id = "call_implement"
+        completed = next((entry for entry in body["input"] if entry.get("type") == "function_call_output"
+                          and entry.get("call_id") == call_id), None)
+        if completed:
+            report = {"changes": "Updated API", "tests": "Node assertion passed"}
+            if "implementation-check-passed" not in str(completed["output"]):
+                report = {"error": str(completed["output"])}
+            item = {"type": "message", "role": "assistant", "id": "msg_implemented", "status": "completed",
+                    "content": [{"type": "output_text", "text": json.dumps(report)}]}
+        else:
+            script = r"""set -eu
+                test -z "${OPENAI_API_KEY+x}${HARN_BOT_TOKEN+x}${GIT_SSH_COMMAND+x}"
+                test ! -e /run/secrets/meta_key && test ! -e /var/run/docker.sock
+                grep -q 'rollback instructions' openspec/changes/task-1/design.md
+                sed -i 's/\[ \]/[x]/' openspec/changes/task-1/tasks.md
+                npm install --prefix /tmp --fetch-retries=1 --no-audit --no-fund is-number@7.0.0
+                node -e "require('assert')(require('/tmp/node_modules/is-number')(123))"
+                echo updated >> repos/api/README
+                git -C repos/api commit -am "Update API"
+                echo implementation-check-passed
+            """
+            item = {"type": "function_call", "id": "fc_implement", "call_id": call_id,
+                    "name": "exec_command", "arguments": json.dumps({"cmd": script, "yield_time_ms": 30000}),
+                    "status": "completed"}
     response = {"id": "resp_test", "object": "response", "status": "completed", "output": [item]}
     events = [
         {"type": "response.created", "response": {**response, "status": "in_progress", "output": []}},
