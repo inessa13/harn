@@ -9,7 +9,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import draft_runs
+from . import draft_runs, spec_recordings
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -48,6 +48,11 @@ class Task:
     prompt_sent: bool = False
     revision: int | None = None
     card_sent: bool = False
+    approved_revision: int | None = None
+    recording_scheduled: bool = False
+    recording_candidate: str | None = None
+    spec_commit: str | None = None
+    spec_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +133,7 @@ class Store:
                     )
                 """)
                 await draft_runs.migrate(conn, legacy_model)
+                await spec_recordings.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
@@ -231,7 +237,7 @@ class Store:
     async def task(self, chat_id: int, thread_id: int) -> Task | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
-                """SELECT id, state, description, projects, created_at, latest_failure,
+                """SELECT tasks.id, state, description, projects, created_at, latest_failure,
                           (SELECT state FROM draft_runs WHERE task_id = tasks.id ORDER BY rowid DESC LIMIT 1)
                           AS drafting,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
@@ -240,8 +246,14 @@ class Store:
                           (SELECT MAX(revision) FROM draft_revisions WHERE task_id = tasks.id) AS revision,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'card' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
-                                                 ORDER BY rowid DESC LIMIT 1)) AS card_sent
-                   FROM tasks WHERE chat_id = ? AND thread_id = ?""",
+                                                 ORDER BY rowid DESC LIMIT 1)) AS card_sent,
+                          a.revision AS approved_revision, s.task_id IS NOT NULL AS recording_scheduled,
+                          s.candidate_sha, s.commit_sha, s.commit_url
+                   FROM tasks
+                   LEFT JOIN draft_approvals a ON a.task_id = tasks.id AND a.revision = (
+                       SELECT MAX(revision) FROM draft_approvals WHERE task_id = tasks.id)
+                   LEFT JOIN spec_recordings s ON s.task_id = a.task_id AND s.revision = a.revision
+                   WHERE tasks.chat_id = ? AND tasks.thread_id = ?""",
                 (chat_id, thread_id),
             )
             row = result.first()
@@ -249,7 +261,9 @@ class Store:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
             return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
-                        failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent))
+                        failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
+                        row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
+                        row.commit_sha, row.commit_url)
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -328,7 +342,7 @@ class Store:
         if failure is None:
             log.info("Task #%s: PREPARING → SPEC_DRAFTING", job.task_id)
 
-    async def retry_task(self, message: IncomingMessage, registration_hint: str) -> None:
+    async def retry_task(self, message: IncomingMessage, registration_hint: str, settings: Settings) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             inserted = await conn.exec_driver_sql(
@@ -357,6 +371,8 @@ class Store:
                     reply = f"Specification drafting queued again for task #{task.id}."
                 else:
                     reply = f"Task #{task.id} failed during drafting. Use /details to inspect the failure."
+            elif task.state == "RECORDING_SPEC" or (task.state == "FAILED" and stage == "RECORDING_SPEC"):
+                reply = await spec_recordings.retry(conn, task.id, task.state == "FAILED", settings)
             elif task.state == "SPEC_DRAFTING":
                 if await draft_runs.enqueue_initial(conn, task.id):
                     reply = f"Specification drafting queued for task #{task.id}."
@@ -364,7 +380,7 @@ class Store:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation or drafting failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting or recording failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),
@@ -439,7 +455,7 @@ class Store:
             """, (task_id, message_id))
 
     async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
-                      message_id: int, key: str) -> bool:
+                      message_id: int, key: str, settings: Settings) -> bool:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             review = (await conn.exec_driver_sql("""
@@ -470,6 +486,7 @@ class Store:
             await conn.exec_driver_sql(
                 "UPDATE tasks SET state = 'RECORDING_SPEC' WHERE id = ?", (review.task_id,)
             )
+            await spec_recordings.enqueue(conn, review.task_id, review.revision, settings)
             await self.retire_button(conn, review.run_id)
             return True
 

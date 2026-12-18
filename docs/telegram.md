@@ -9,8 +9,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
-| `/details` | Task's dedicated topic | Show UTC creation time, original description and repositories. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
-| `/retry` | Task's dedicated topic | Resume failed preparation or specification drafting, or start drafting a task prepared before upgrading. Any allowlisted member can issue the command without arguments. |
+| `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and specification recording progress or commit link. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
+| `/retry` | Task's dedicated topic | Resume failed preparation, drafting or specification recording. Start drafting or recording a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
@@ -33,7 +33,7 @@ In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with t
 
 To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
-Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. A restart resumes pending delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
+Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot in the configured meta-repository branch and posts the revision, full commit SHA and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
 
 ## Verify approval in a test forum
 
@@ -43,7 +43,7 @@ For the Compose commands, live proxy probe and controlled delivery restart on th
 2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
 3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
 4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
-5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `RECORDING_SPEC`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
+5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `IMPLEMENTING` after the commit notice arrives. Open the link and compare the full SHA with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
 
 Substitute the actual task ID and the path read in Telegram in this check.
 
@@ -63,7 +63,7 @@ task_id = int(sys.argv[1])
 path = sys.argv[2]
 with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
     state, = db.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    assert state == "RECORDING_SPEC"
+    assert state == "IMPLEMENTING"
     approval, = db.execute(
         "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id = ?", (task_id,)
     ).fetchall()

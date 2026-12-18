@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
@@ -104,3 +104,28 @@ def capture(workspace_root: Path, task_id: int) -> Snapshot:
         raise RevisionError("OpenSpec strict validation timed out.") from exc
     except (OSError, UnicodeError, RuntimeError) as exc:
         raise RevisionError(f"Could not capture and validate the shared change: {exc}") from exc
+
+
+def approved_files(data: bytes, digest: str) -> dict[str, bytes]:
+    """Read regular files at safe, unique Git paths from the approved archive."""
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise RevisionError("The saved snapshot hash does not match the approval.")
+    files: dict[str, bytes] = {}
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            for entry in archive.infolist():
+                path = entry.orig_filename
+                if (any(part in {"", ".", ".."} or part.casefold() == ".git" for part in path.split("/"))
+                        or "\\" in path or "\0" in path or path in files):
+                    raise RevisionError("The approved archive contains an invalid or duplicate file path.")
+                mode = (entry.external_attr >> 16) & 0o170000
+                if mode not in {0, 0o100000}:
+                    raise RevisionError("The approved archive contains an entry that is not a regular file.")
+                files[path] = archive.read(entry)
+    except (BadZipFile, OSError, RuntimeError, NotImplementedError) as exc:
+        raise RevisionError("The saved snapshot could not be opened.") from exc
+    if not files:
+        raise RevisionError("The approved archive is empty.")
+    if any(parent.as_posix() in files for path in files for parent in PurePosixPath(path).parents):
+        raise RevisionError("The approved archive uses the same path for a file and a directory.")
+    return files

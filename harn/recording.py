@@ -1,0 +1,230 @@
+"""Publish approved specification snapshots with an isolated Git index."""
+
+import asyncio
+import fcntl
+import logging
+import os
+import signal
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from sqlalchemy.exc import OperationalError
+
+from .config import Settings
+from .git_urls import commit_url, git_remote_url
+from .revisions import RevisionError, approved_files
+from .spec_recordings import Recording, RecordingQueue
+
+
+log = logging.getLogger(__name__)
+GIT_TIMEOUT = 60
+
+
+class RecordingError(Exception):
+    pass
+
+
+class RecordingRepository:
+    def __init__(self, root: Path, job: Recording, files: dict[str, bytes]):
+        self.root = root
+        self.remote = git_remote_url(job.repo_url)
+        self.path = f"openspec/changes/task-{job.task_id}"
+        self.files = files
+        self.blobs: dict[bytes, bytes] = {}
+
+    async def git(
+        self, command: str, *args: str, data: bytes | None = None,
+        env: dict[str, str] | None = None, absent: int | None = None,
+        failure: str = "",
+    ) -> bytes | None:
+        process = await asyncio.create_subprocess_exec(
+            "git", "--no-replace-objects", "--git-dir", str(self.root),
+            "-c", f"core.hooksPath={self.root / 'hooks'}",
+            "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
+            command, *args,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_INDEX_FILE": str(self.root / "index"), **(env or {})},
+            stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(data), GIT_TIMEOUT)
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await process.communicate()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise RecordingError(f"Git {command} timed out. {failure}".rstrip()) from None
+        if process.returncode == 0:
+            return stdout
+        if process.returncode == absent:
+            return None
+        # Transport diagnostics may contain credentials.
+        raise RecordingError(failure or f"Git {command} failed (exit code {process.returncode}).")
+
+    async def initialize(self) -> None:
+        await self.git("init", "--bare", "--template=", "--object-format=sha1")
+        hooks = self.root / "hooks"
+        hooks.mkdir()
+        # Git checks the advertised old SHA again on the server. Checking it here
+        # also rejects a rewind to an ancestor that an ordinary push could fast-forward.
+        hook = hooks / "pre-push"
+        hook.write_text(
+            '#!/bin/sh\n'
+            'while read -r local_ref local_sha remote_ref remote_sha; do\n'
+            '    test "$remote_sha" = "$HARN_RECORDING_PARENT" || exit 1\n'
+            'done\n',
+            encoding="ascii",
+        )
+        hook.chmod(0o700)
+        for path, data in self.files.items():
+            blob = await self.git("hash-object", "--no-filters", "-w", "--stdin", data=data)
+            self.blobs[f"{self.path}/{path}".encode()] = blob.strip()
+
+    async def default_branch(self) -> str:
+        output = await self.git(
+            "ls-remote", "--symref", "--", self.remote, "HEAD",
+            failure="Could not resolve the meta-repository HEAD. Check the repository URL and Git read access.",
+        )
+        for line in output.decode("utf-8", errors="replace").splitlines():
+            value, _, ref = line.partition("\t")
+            if ref == "HEAD" and value.startswith("ref: refs/heads/"):
+                return value.removeprefix("ref: refs/heads/")
+        raise RecordingError("The meta-repository did not advertise a default branch.")
+
+    async def fetch(self, ref: str) -> str:
+        await self.git(
+            "fetch", "--no-tags", "--no-recurse-submodules", "--", self.remote, ref,
+            failure=f"Could not fetch {ref}. Check that the branch exists and the service has Git read access.",
+        )
+        return (await self.git("rev-parse", "--verify", "FETCH_HEAD^{commit}")).decode().strip()
+
+    async def includes(self, ancestor: str, head: str) -> bool:
+        if await self.git("cat-file", "-t", ancestor, absent=128) != b"commit\n":
+            return False
+        return await self.git("merge-base", "--is-ancestor", ancestor, head, absent=1) is not None
+
+    async def changed_since(self, parent: str, head: str) -> bool:
+        changes = await self.git("rev-list", "--full-history", "-1", f"{parent}..{head}", "--", self.path)
+        return bool(changes)
+
+    async def verify_tree(self, sha: str) -> None:
+        tree = await self.git("ls-tree", "-rz", sha, "--", self.path)
+        expected = {b"100644 blob " + blob + b"\t" + path for path, blob in self.blobs.items()}
+        if set(tree.rstrip(b"\0").split(b"\0")) != expected:
+            raise RecordingError("The commit tree does not match the approved archive.")
+
+    async def build_commit(self, job: Recording, parent: str) -> str:
+        for directory in ("openspec", "openspec/changes"):
+            entries = await self.git("ls-tree", "-z", parent, "--", directory)
+            if entries and not entries.startswith(b"040000 tree "):
+                raise RecordingError(f"The meta-repository path {directory} must be a directory.")
+        await self.git("read-tree", parent)
+        paths = await self.git("ls-files", "-z", "--", self.path)
+        removals = b"".join(b"0 " + b"0" * 40 + b"\t" + path + b"\0" for path in paths.split(b"\0") if path)
+        additions = b"".join(b"100644 " + blob + b"\t" + path + b"\0" for path, blob in self.blobs.items())
+        await self.git("update-index", "-z", "--index-info", data=removals + additions)
+        tree = (await self.git("write-tree")).decode().strip()
+        author = {
+            "GIT_AUTHOR_NAME": "harn", "GIT_AUTHOR_EMAIL": "harn@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "harn", "GIT_COMMITTER_EMAIL": "harn@users.noreply.github.com",
+            "GIT_AUTHOR_DATE": f"{job.approved_at} +0000", "GIT_COMMITTER_DATE": f"{job.approved_at} +0000",
+        }
+        message = (f"Record approved specification for task #{job.task_id} v{job.revision}\n\n"
+                   f"Approved snapshot SHA-256: {job.sha256}")
+        sha = (await self.git("commit-tree", "--no-gpg-sign", tree, "-p", parent,
+                              "-m", message, env=author)).decode().strip()
+        await self.verify_tree(sha)
+        return sha
+
+    async def push(self, ref: str, parent: str, candidate: str) -> None:
+        await self.git(
+            "push", "--no-follow-tags", "--recurse-submodules=no", "--", self.remote, f"{candidate}:{ref}",
+            env={"HARN_RECORDING_PARENT": parent},
+            failure=f"Could not push to {ref}. Check the service's Git write access and branch restrictions.",
+        )
+
+
+async def reconcile(queue: RecordingQueue, job: Recording, repo: RecordingRepository) -> str:
+    branch = job.branch
+    if not branch:
+        branch = await repo.default_branch()
+        await queue.save_branch(job, branch)
+    ref = f"refs/heads/{branch}"
+    await repo.git("check-ref-format", ref, failure="The saved meta-repository branch name is invalid.")
+    head = await repo.fetch(ref)
+    while True:
+        if job.candidate_sha and await repo.includes(job.candidate_sha, head):
+            await repo.verify_tree(job.candidate_sha)
+            return job.candidate_sha
+
+        advanced = job.parent_sha is not None and head != job.parent_sha
+        if advanced:
+            if not await repo.includes(job.parent_sha, head):
+                raise RecordingError(f"The history of {ref} was rewritten after recording began.")
+            if await repo.changed_since(job.parent_sha, head):
+                raise RecordingError(f"{ref} changed the task tree at {repo.path} during recording.")
+            if job.rebuilt:
+                raise RecordingError(f"{ref} advanced again after the candidate was rebuilt.")
+
+        candidate = await repo.build_commit(job, head)
+        if job.candidate_sha and not advanced and job.candidate_sha != candidate:
+            raise RecordingError("The saved commit candidate could not be reproduced.")
+        if candidate != job.candidate_sha:
+            await queue.save_candidate(job, head, candidate, job.rebuilt or advanced)
+            job = replace(job, parent_sha=head, candidate_sha=candidate, rebuilt=job.rebuilt or advanced)
+        push_error = None
+        try:
+            await repo.push(ref, head, candidate)
+        except RecordingError as exc:
+            push_error = exc
+        head = await repo.fetch(ref)
+        if await repo.includes(candidate, head):
+            await repo.verify_tree(candidate)
+            return candidate
+        if push_error is None:
+            raise RecordingError(f"The accepted commit is missing from {ref} after push. Check the branch history.")
+        if head == job.parent_sha:
+            raise push_error
+
+
+async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
+    # One recorder per SQLite database, including during service replacement.
+    with settings.database_path.with_suffix(".recording.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        job = await queue.next_recording()
+        if job is None:
+            return False
+        try:
+            url_prefix = commit_url(job.repo_url, "")
+            files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
+            with TemporaryDirectory(prefix="harn-recording-") as root:
+                repo = RecordingRepository(Path(root), job, files)
+                await repo.initialize()
+                sha = await reconcile(queue, job, repo)
+        except (RecordingError, RevisionError, ValueError) as exc:
+            await queue.finish(job, error=str(exc))
+            log.warning("Task #%s specification recording failed: %s", job.task_id, exc)
+        except OSError:
+            error = "Could not access the temporary Git repository or run Git."
+            await queue.finish(job, error=error)
+            log.warning("Task #%s specification recording failed: %s", job.task_id, error)
+        else:
+            await queue.finish(job, commit=(sha, url_prefix + sha))
+        return True
+
+
+async def run_recordings(settings: Settings, queue: RecordingQueue) -> None:
+    while True:
+        try:
+            if not await record_one(settings, queue):
+                await asyncio.sleep(1)
+        except OperationalError:
+            log.warning("SQLite temporarily unavailable for specification recording")
+            await asyncio.sleep(3)

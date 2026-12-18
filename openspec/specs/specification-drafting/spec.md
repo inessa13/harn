@@ -74,7 +74,7 @@ harn SHALL send the revision summary and a card showing its number, SHA-256, **R
 
 ### Requirement: Accept approval of the displayed snapshot
 
-harn SHALL accept approval only from an authorized personal account in the original group and topic from the current review card. It SHALL bind the action to the task, revision number and snapshot hash. A single SQLite transaction SHALL record the revision, hash, member ID and UTC approval time and enter `RECORDING_SPEC` for the later meta-repository write.
+harn SHALL accept approval only from an authorized personal account in the original group and topic from the current review card. It SHALL bind the action to the task, revision number and snapshot hash. A single SQLite transaction SHALL record the revision, hash, member ID and UTC approval time, enter `RECORDING_SPEC` and enqueue one recording operation for the approved revision.
 
 #### Scenario: Approval races with feedback or a repeated click
 

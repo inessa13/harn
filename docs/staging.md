@@ -1,4 +1,4 @@
-# Drafting acceptance on the test server
+# Drafting and recording acceptance on the test server
 
 Use the configured test forum and the Compose deployment in `/opt/harn/harn`. Keep the existing Compose project, database volume and workspace bind mount through every restart.
 
@@ -169,7 +169,7 @@ After `harn` starts, wait for the v2 card. Repeat the query and check that the v
 
 ## Verify the approval and run the suite
 
-Restart `harn` again. Check for `RECORDING_SPEC` on the original task. Use the [snapshot check](telegram.md#verify-approval-in-a-test-forum) to compare the file from the phone reader with the saved archive, and the card hash with both the archive hash and the approval hash. Confirm one approval and one Codex thread, and compare both recorded base SHAs to clean checkout HEADs.
+Restart `harn` again. Check for the specification commit notice and `IMPLEMENTING` on the original task. Use the [snapshot check](telegram.md#verify-approval-in-a-test-forum) to compare the file from the phone reader with the saved archive, and the card hash with both the archive hash and the approval hash. Confirm one approval and one Codex thread, and compare both recorded base SHAs to clean checkout HEADs.
 
 ```sh
 docker compose restart -t 2 harn
@@ -197,4 +197,66 @@ docker run --rm \
     "$1/venv/bin/python" -m pytest -p no:cacheprovider --basetemp "$1/pytest"
     openspec validate --all --strict
   ' sh "$test_dir"
+```
+
+## Verify specification recording after an upgrade
+
+Before deployment, give the orchestrator's Git identity direct push access to the selected meta-repository branch. For provider acceptance, repeat recording on a disposable test branch on GitHub.com and on Bitbucket Cloud. Seed each branch from the repository's normal default branch and configure the test deployment to use it before approving a disposable task. Verify the commit link while signed in to that provider. Use the existing settings and database for the task #3 upgrade check.
+
+1. Before upgrading, check that task #3 is in `RECORDING_SPEC` with approved revision v2. Upgrade using the same Compose project, database volume and workspace mount.
+2. Send `/retry` in task #3's original topic from an allowlisted account. Check for one recording operation even if you send the command twice. Wait for the notice showing `IMPLEMENTING`, the full SHA and the link to the commit. If the task fails, inspect the reason in `/details`, restore the saved branch or correct Git access and use `/retry` in the same topic.
+3. Restart `harn`. Open the link from the notice, confirm the same full SHA in `/details`, and compare the task ID and topic with the pre-upgrade record.
+4. Run this check inside the orchestrator. It compares the saved archive and the reachable commit file by file using the same remote and Git identity as the service.
+
+```sh
+docker compose exec -T harn python - 3 2 <<'PYTHON'
+import hashlib
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from harn.config import Settings
+from harn.git_urls import commit_url, git_remote_url
+
+task_id, revision = map(int, sys.argv[1:])
+with closing(sqlite3.connect(Settings().database_path)) as db:
+    row, = db.execute("""
+        SELECT t.id, t.thread_id, t.state, s.branch, s.repo_url, s.commit_sha, s.commit_url,
+               a.sha256, v.archive, e.message_id
+        FROM spec_recordings s JOIN tasks t ON t.id = s.task_id
+        JOIN draft_approvals a USING(task_id, revision)
+        JOIN draft_revisions v USING(task_id, revision)
+        JOIN draft_events e ON e.run_id = v.run_id AND e.kind = 'recording_success'
+        WHERE s.task_id = ? AND s.revision = ?
+    """, (task_id, revision)).fetchall()
+saved_id, topic, state, branch, remote, sha, link, digest, snapshot, notice_id = row
+assert saved_id == task_id and state == "IMPLEMENTING" and notice_id is not None
+assert hashlib.sha256(snapshot).hexdigest() == digest
+assert link == commit_url(remote, sha)
+with TemporaryDirectory() as directory:
+    repo = Path(directory) / "meta.git"
+
+    def git(*args):
+        return subprocess.check_output(["git", "--git-dir", str(repo), *args])
+
+    git("init", "--bare")
+    git("fetch", "--no-tags", "--", git_remote_url(remote), f"refs/heads/{branch}")
+    git("merge-base", "--is-ancestor", sha, "FETCH_HEAD")
+    title = f"Record approved specification for task #{task_id} v{revision}"
+    history = git("log", "--format=%H", "--fixed-strings", f"--grep={title}", "FETCH_HEAD")
+    assert history.decode().splitlines() == [sha]
+    prefix = f"openspec/changes/task-{task_id}/"
+    entries = git("ls-tree", "-rz", "--name-only", sha, "--", prefix)
+    with ZipFile(BytesIO(snapshot)) as archive:
+        assert set(entries.decode().rstrip("\0").split("\0")) == {prefix + name for name in archive.namelist()}
+        for name in archive.namelist():
+            assert archive.read(name) == git("show", f"{sha}:{prefix}{name}")
+print(f"Task #{task_id} · revision v{revision} · {state} · topic {topic} · Telegram message {notice_id}")
+print(sha, link)
+PYTHON
 ```

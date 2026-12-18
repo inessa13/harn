@@ -16,7 +16,7 @@ harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat`, `/ret
 - **THEN** the listed menu commands appear in the English help reply with a two-line example using `repos:` on the first line and a description on the second
 - **AND** the reply directs the member to a dedicated topic for task registration and inspection
 - **AND** help explains that `/clearchat` removes tracked messages under 48 hours old in a dedicated topic and requires the bot to have deletion rights
-- **AND** help describes `/retry` as resuming failed preparation or specification drafting, or starting a pre-upgrade prepared task in its dedicated topic
+- **AND** help describes `/retry` as resuming failed preparation, drafting or recording, or starting pre-upgrade drafting or recording in its dedicated topic
 - **AND** help explains where `/model` displays the current choice and where members can change it
 
 ### Requirement: Command access and addressing
@@ -211,7 +211,7 @@ Any allowlisted member SHALL be able to use `/retry` without arguments in a task
 
 #### Scenario: Ineligible state or arguments
 
-- **WHEN** a member sends `/retry` while the task is preparing, already queued for drafting or failed at a stage other than preparation or specification drafting
+- **WHEN** a member sends `/retry` while the task is preparing, already queued for drafting or failed at a stage other than preparation, specification drafting or specification recording
 - **THEN** harn explains why preparation cannot be retried in the current state and leaves the task unchanged
 - **WHEN** a member supplies arguments to `/retry`
 - **THEN** harn replies with usage and leaves the task unchanged
@@ -278,3 +278,17 @@ An allowlisted member SHALL be able to send `/retry` without arguments in the de
 - **WHEN** the active configuration no longer includes the saved selection
 - **THEN** harn displays and reserves future operations with `HARN_DRAFT_MODEL`
 - **AND** operations with an existing model reservation continue with their saved model
+
+### Requirement: Inspect and retry specification recording
+
+An allowlisted member SHALL be able to send `/retry` without arguments in the dedicated topic to start recording an existing approval from before the upgrade or retry a failure at `RECORDING_SPEC`. A replay or overlapping retry SHALL preserve one operation for the same task and revision. `/status` SHALL show the task state and `/details` SHALL show recording progress, its confirmed link or the recorded failure.
+
+#### Scenario: A previously approved task is upgraded
+
+- **WHEN** an allowlisted member sends `/retry` twice in the task's original topic and harn restarts
+- **THEN** harn resumes one recording operation using the saved approval and archive
+
+#### Scenario: The approved commit is confirmed
+
+- **WHEN** a member inspects a task after recording
+- **THEN** `/status` shows `IMPLEMENTING` and `/details` includes the confirmed revision SHA and commit link

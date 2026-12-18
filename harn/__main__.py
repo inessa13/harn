@@ -10,6 +10,8 @@ from .cleanup import run_cleanups
 from .config import Settings, settings_error_message
 from .drafting import run_drafting
 from .preparation import run_preparations
+from .recording import run_recordings
+from .spec_recordings import RecordingQueue
 from .storage import Store
 from .telegram import deliver_replies, poll_updates, register_menu
 
@@ -30,6 +32,7 @@ async def main() -> None:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
                 group.create_task(run_preparations(settings, store))
+                group.create_task(run_recordings(settings, RecordingQueue(store.engine)))
                 group.create_task(run_drafting(settings, store))
                 group.create_task(run_cleanups(bot, store))
                 group.create_task(register_menu(bot, settings.chat_id))

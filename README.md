@@ -6,7 +6,7 @@ harn coordinates spec-driven development with Codex and Telegram. In a Telegram 
 
 The harn project's meta-repository is [selfmeta on Bitbucket](https://bitbucket.org/davo/selfmeta).
 
-Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs, target branches and verification settings from `projects.toml` at the root of the selected branch. The MVP design also uses that branch for approved task specifications.
+Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs, target branches and verification settings from `projects.toml` at the root of the selected branch. The recorder commits approved specifications to that branch. The orchestrator's Git identity needs direct write access to it.
 
 Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
 

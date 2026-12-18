@@ -92,7 +92,7 @@ async def handle_command(
     elif incoming.thread_id == 1:
         reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
     elif command == "retry":
-        await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}")
+        await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
         return
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)
@@ -151,7 +151,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                     response = shorten(f"Forum model: {chosen}", 200) if changed else "This selection was already handled."
             elif dedicated and data.startswith("approve:"):
                 accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
-                                               message.message_thread_id, message.message_id, data[8:])
+                                               message.message_thread_id, message.message_id, data[8:], settings)
                 response = "Revision approved." if accepted else "This approval is unavailable."
             elif dedicated and client and data.startswith(("read:", "view:")):
                 try:

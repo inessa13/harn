@@ -11,7 +11,7 @@ COMMANDS = [
     BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
-    BotCommand(command="retry", description="Retry failed preparation or drafting, or start a pre-upgrade draft"),
+    BotCommand(command="retry", description="Retry preparation, drafting or recording in this topic"),
     BotCommand(command="model", description="Show the forum model or choose it in General"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
@@ -23,7 +23,8 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
     "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "
     "send /retry in the task's topic. Repeated requests queue one run for that task. "
-    "If drafting failed, fix the cause and send /retry in the same topic. "
+    "Use /retry to record a specification approved before the upgrade. "
+    "After a preparation, drafting or recording failure, fix the cause and send /retry in the same topic. "
     "Reply to the current clarification message to continue drafting. "
     "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
@@ -105,6 +106,15 @@ def task_details(task: Task) -> str:
     if task.state == "WAITING_CLARIFICATION":
         fields.append("Reply to the current question message to continue drafting." if task.prompt_sent
                       else "The clarification questions are waiting for delivery to this topic.")
+    if task.spec_url:
+        fields.append(f"Recorded revision v{task.approved_revision}: {task.spec_commit}\n{task.spec_url}")
+    elif task.state == "RECORDING_SPEC":
+        if task.recording_candidate:
+            fields.append(f"Recording revision v{task.approved_revision}. Checking commit {task.recording_candidate}.")
+        elif task.recording_scheduled:
+            fields.append(f"Recording approved revision v{task.approved_revision} is queued.")
+        else:
+            fields.append("Use /retry in this topic to record the saved approval.")
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:
