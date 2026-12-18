@@ -84,9 +84,9 @@ harn SHALL persist a preparation failure with state `FAILED`, stage `PREPARING`,
 - **WHEN** harn fails to create the task directory and restarts before Telegram receives the notification
 - **THEN** it delivers the queued reason to the original topic with the task ID and stage, and the latest failure has no project alias
 
-### Requirement: Report the handoff to specification drafting
+### Requirement: Announce the handoff to automatic drafting
 
-When preparation commits the transition to `SPEC_DRAFTING`, harn SHALL log the task ID and the transition from `PREPARING`, and queue one notice for the task's original topic. While automatic drafting is unavailable, the notice SHALL tell the member that the workspace is ready and this version does not start drafting automatically.
+When preparation commits the transition to `SPEC_DRAFTING`, harn SHALL log the task ID and the transition from `PREPARING`, and queue one notice for the task's original topic. The notice SHALL explain that the workspace is ready and the task is queued for automatic drafting.
 
 #### Scenario: The workspace is ready after a retry
 

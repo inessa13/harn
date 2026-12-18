@@ -8,6 +8,8 @@ For Git access, catalog settings, preparation recovery and the EC2 acceptance pr
 
 For worker mounts, model access and upgrade behavior, see the [drafting runtime](drafting.md).
 
+For SSH, live proxy checks and restart acceptance, see the [test server guide](staging.md).
+
 ## Update Python dependencies
 
 After changing dependencies in `pyproject.toml`, update the lockfile and both pip exports.

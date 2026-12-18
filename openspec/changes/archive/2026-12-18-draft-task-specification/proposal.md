@@ -2,7 +2,7 @@
 
 ## Why
 
-Preparation leaves the team with clean checkouts and an empty shared change. The next step in the MVP is to turn the task description into a specification the team can discuss and approve in its original topic. [Task lifecycle](../../../docs/mvp.md)
+Preparation leaves the team with clean checkouts and an empty shared change. The next step in the MVP is to turn the task description into a specification the team can discuss and approve in its original topic. [Task lifecycle](../../../../docs/mvp.md)
 
 ## What Changes
 

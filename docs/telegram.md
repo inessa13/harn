@@ -37,7 +37,9 @@ Any allowlisted member can tap **Approve vN** on the current eligible card. harn
 
 ## Verify approval in a test forum
 
-1. Use a dedicated topic with an existing prepared GitHub and Bitbucket task. In the task description, ask for clarification before drafting and request a UTF-8 file long enough to span several pages. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
+For the Compose commands, live proxy probe and controlled delivery restart on the test server, see the [test server guide](staging.md).
+
+1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. Register a new task for this check if the existing draft already skipped clarification. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
 2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
 3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
 4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
@@ -51,15 +53,23 @@ import hashlib
 import sqlite3
 import sys
 from io import BytesIO
+from types import SimpleNamespace
 from zipfile import ZipFile
 
+from harn.review import reader
+from harn.revisions import snapshot_files
+
 task_id = int(sys.argv[1])
+path = sys.argv[2]
 with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
+    state, = db.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    assert state == "RECORDING_SPEC"
     approval, = db.execute(
         "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id = ?", (task_id,)
     ).fetchall()
-    snapshot, digest = db.execute(
-        "SELECT archive, sha256 FROM draft_revisions WHERE task_id = ? AND revision = ?", (task_id, approval[0])
+    snapshot, digest, key = db.execute(
+        "SELECT archive, sha256, approval_key FROM draft_revisions WHERE task_id = ? AND revision = ?",
+        (task_id, approval[0]),
     ).fetchone()
     assert approval[0] == 2 and hashlib.sha256(snapshot).hexdigest() == digest == approval[1]
     threads = db.execute("SELECT DISTINCT thread_id FROM draft_runs WHERE task_id = ?", (task_id,)).fetchall()
@@ -67,8 +77,18 @@ with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
     print("Approval", approval)
     print("Codex thread", threads[0][0])
     print("Project bases", db.execute("SELECT alias, sha FROM project_bases WHERE task_id = ?", (task_id,)).fetchall())
+review = SimpleNamespace(task_id=task_id, revision=2, archive=snapshot, sha256=digest, approval_key=key)
+file_index = list(snapshot_files(snapshot, digest)).index(path)
+pages = []
+while True:
+    message, keyboard = reader(review, file_index, len(pages))
+    pages.append(message.split("\n\n", 2)[2])
+    if not any(button.text == "Next" for row in keyboard.inline_keyboard for button in row):
+        break
 with ZipFile(BytesIO(snapshot)) as archive:
-    print(archive.read(sys.argv[2]).decode("utf-8"))
+    contents = archive.read(path)
+assert "".join(pages).encode("utf-8") == contents
+print(contents.decode("utf-8"))
 PYTHON
 ```
 

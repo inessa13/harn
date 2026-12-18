@@ -33,7 +33,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     fixture_change = write_change(tmp_path / "fixture", 1)
     files = {p.relative_to(fixture_change).as_posix(): p.read_text() for p in fixture_change.rglob("*.md")}
     settings.draft_models = (settings.draft_model, "gpt-5.4")
-    files["notes/review.txt"] = "Review from Telegram 🌍\n" * 100
+    files["notes/review.txt"] = "Review from Telegram 🌍\n" * 160
     bases = {}
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
@@ -166,6 +166,12 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             bot.send_message.return_value = event(810 + turn).message
             # Reopen SQLite after delivering the summary and before delivering its card.
             await deliver_one(bot, store)
+            if turn:
+                with sqlite3.connect(db_path) as db:
+                    deliveries = db.execute(
+                        "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
+                    ).fetchall()
+                assert deliveries == [("card", None), ("summary", 810 + turn)]
             await store.engine.dispose()
             store = await open_store()
             queue = DraftQueue(store.engine, settings)
@@ -175,6 +181,11 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             if turn:
                 delivery = bot.send_message.await_args.kwargs
                 read, approve = delivery["reply_markup"].inline_keyboard[0]
+                with sqlite3.connect(db_path) as db:
+                    deliveries = db.execute(
+                        "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
+                    ).fetchall()
+                assert deliveries == [("card", 820 + turn), ("summary", 810 + turn)]
                 reader_id = 840 + turn
                 bot.send_message.return_value = event(reader_id).message
                 await handle_update(approval_event(10 + turn, read.callback_data, message_id=820 + turn, topic=10),
@@ -194,7 +205,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                                      if item.text == "Next")
                     await handle_update(approval_event(31, next_page.callback_data, message_id=reader_id, topic=10),
                                         settings, store, bot)
-                    assert "2/2" in bot.edit_message_text.await_args.kwargs["text"]
+                    assert "2/3" in bot.edit_message_text.await_args.kwargs["text"]
 
             if turn == 2:
                 with sqlite3.connect(db_path) as db:
@@ -213,7 +224,8 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 with sqlite3.connect(db_path) as db:
                     assert db.execute("SELECT task_id, revision, sha256 FROM draft_approvals").fetchall() == [(1, 2, digest)]
                     assert db.execute("SELECT DISTINCT thread_id FROM draft_runs").fetchall() == [(thread,)]
-                assert (await store.task(-42, 10)).state == "RECORDING_SPEC"
+                task = await store.task(-42, 10)
+                assert (task.id, task.state) == (1, "RECORDING_SPEC")
                 assert await store.project_bases(1) == bases
                 for alias, base in bases.items():
                     checkout = root / "repos" / alias
@@ -226,5 +238,14 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 answer = "Add rollback instructions" if turn else "Use the release branch"
                 await handle_update(event(4 + turn, answer, reply_to_message=event(reply_to).message),
                                     settings, store)
+                if turn:
+                    while await deliver_one(bot, store):
+                        pass
+                    retired = bot.edit_message_reply_markup.await_args.kwargs
+                    assert retired["message_id"] == 821
+                    assert retired["reply_markup"].inline_keyboard == [[read]]
+                    await handle_update(approval_event(32, read.callback_data, message_id=821, topic=10),
+                                        settings, store, bot)
+                    assert "notes/review.txt" in bot.send_message.await_args.kwargs["text"]
                 run = await queue.next_run(int(time()), 120)
                 assert run.resume_thread == thread
