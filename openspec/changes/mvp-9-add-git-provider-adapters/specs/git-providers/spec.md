@@ -1,0 +1,60 @@
+# Spec Delta
+
+## Purpose
+
+Give harn consistent repository, commit and pull request operations across GitHub.com and Bitbucket Cloud.
+
+## ADDED Requirements
+
+### Requirement: Resolve supported repositories independently
+
+`GitProvider` SHALL identify GitHub.com repositories by `owner/repo` and Bitbucket Cloud repositories by `workspace/repo_slug`. Each adapter SHALL resolve the selected branch and base SHA and produce permanent HTTPS commit links. The meta-repository and every code repository SHALL select their own provider. Standard Git SHALL continue to handle clone, commit and push operations.
+
+#### Scenario: Transport differs from the repository page
+- **WHEN** the same Bitbucket repository appears as an HTTPS page URL and a supported SSH remote including `ssh.bitbucket.org`
+- **THEN** both identities resolve to the same Bitbucket workspace and slug and the commit URL uses `https://bitbucket.org/<workspace>/<repo_slug>/commits/<sha>`
+
+#### Scenario: GitHub code with a Bitbucket specification
+- **WHEN** the code repository is on GitHub.com and the meta-repository is on Bitbucket Cloud
+- **THEN** the code commit URL uses `https://github.com/<owner>/<repo>/commit/<sha>` and the specification retains its Bitbucket permalink
+
+#### Scenario: Unsupported address
+- **WHEN** a URL contains embedded HTTPS credentials, an invalid repository path or an unsupported host
+- **THEN** harn rejects it before any authenticated request and omits secrets from the error
+
+### Requirement: Find an existing pull request precisely
+
+Both adapters SHALL locate a PR by repository identity, source branch and target branch, checking the source repository as well as the destination. They SHALL report its provider, number and web URL for a unique match, distinguish its state and return absence only after a complete successful search.
+
+#### Scenario: Matching names in other repositories
+- **WHEN** a fork and a different target branch have similarly named PRs and the exact match occurs on a later page
+- **THEN** lookup returns only the exact same-repository match and its number and URL
+
+#### Scenario: No unique usable result
+- **WHEN** the search finds multiple exact matches, only a closed or merged match, or cannot read all required pages
+- **THEN** the caller can distinguish the situation from confirmed absence and avoid blindly creating another PR
+
+### Requirement: Open a pull request for the recorded approval
+
+Each adapter SHALL accept the same repository, source, target, title and approved specification commit link contract. It SHALL open the PR with that link in the description and return a validated provider, PR number and human-readable URL.
+
+#### Scenario: Create then find
+- **WHEN** harn opens a PR from `ai/task-42` to the saved branch using a specification hosted by either provider
+- **THEN** the PR links to that exact approved commit and looking up the same branches returns the same number and URL
+
+#### Scenario: The write outcome is unknown
+- **WHEN** a create request may have reached the provider but the response is lost, malformed or inconclusive
+- **THEN** the adapter reports an uncertain outcome without automatically repeating the write and permits reconciliation by lookup
+
+### Requirement: Isolate credentials and report safe failures
+
+harn SHALL configure API credentials independently for each provider in the orchestrator. Requests SHALL send them only to the intended provider API. Workers, verification containers, SQLite diagnostics, logs and topic messages MUST exclude credentials and raw API payloads. Failures SHALL identify the provider, operation and safe cause.
+
+#### Scenario: API access is unavailable
+- **WHEN** credentials are absent or invalid, access is denied, requests are throttled or the provider is unreachable
+- **THEN** the affected operation reports a safe error distinct from a missing PR
+- **AND** Git-only recording and preparation remain usable with valid Git access
+
+#### Scenario: A provider returns an unexpected redirect
+- **WHEN** an authenticated request or a pagination link points outside the configured provider API
+- **THEN** harn fails the operation without forwarding the credential
