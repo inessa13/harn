@@ -10,13 +10,13 @@ Before upgrading, populate both verification fields for every selected alias, in
 [projects.api]
 url = "https://github.com/example/api"
 target_branch = "develop"
-verification_image = "python:3.12"
+verification_image = "python:3.12-slim"
 verification_command = "python -m unittest discover"
 
 [projects.ui]
 url = "https://bitbucket.org/example/ui"
-verification_image = "node:22"
-verification_command = "npm ci && npm test"
+verification_image = "node:22-bookworm-slim"
+verification_command = "npm ci || exit 75; npm test"
 ```
 
 An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. Keep credentials out of repository URLs. For GitHub, use an SSH URL or configure a credential helper inside the service for private HTTPS repositories.
@@ -73,3 +73,13 @@ The task keeps its ID. Each project with a recorded base keeps its branch and SH
    ```
 
 6. From the Compose project directory, run `docker compose up -d --force-recreate harn` with the same mounts. Repeat the database query, directory checks and `/status`. Verify the same task, both SHAs and the same shared change before marking acceptance complete.
+
+## Independent verification
+
+Build the worker and pre-pull every configured image on the Docker host, including the images saved for older tasks. For the examples above run `docker pull python:3.12-slim` and `docker pull node:22-bookworm-slim`. Use trusted images with a POSIX `/bin/sh`, the required language tools and CA certificates. Pin digests when repeatability across image updates matters. Keep secrets out of commands, images, dependencies and test output. Commands appear in Telegram.
+
+Each attempt starts with an offline worker copying reachable Git objects into a fresh volume and checking out the exact recorded SHA detached. The project image needs no Git. Its entrypoint is replaced with `/bin/sh -c` in writable `/checkout`. Only committed files are available. Include discoverable Python tests or a locked npm project with a test script in the commit. Install dependencies from scratch. The container has a private bridge with outbound access, a writable disposable filesystem, UID 0 with all capabilities dropped, no privilege escalation, one CPU, 256 processes and the `HARN_IMPLEMENTATION_MEMORY_MIB` limit (default 768 MiB). The 30-minute deadline includes checkout and survives restarts.
+
+Exit 0 passes. Use exit 75 for temporary setup or dependency failures, including network interruptions. The npm example classifies installation failures as temporary. Reserve exits 126, 127 and signal exits for runtime failures. Ordinary nonzero test exits request a code repair. harn does not classify failures by matching log messages.
+
+Docker rotates JSON logs at 1 MiB with two files. SQLite retains the last 8,192 characters of combined stdout and stderr with a truncation marker and best-effort credential redaction. Restrict database and backup access. Codex gets the diagnostic on repair. Telegram receives only the check identity, outcome and retry instructions. Containers and volumes are removed after the result commits.

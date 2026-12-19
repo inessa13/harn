@@ -9,7 +9,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import draft_runs, spec_recordings
+from . import draft_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -55,6 +55,7 @@ class Task:
     spec_url: str | None = None
     implementation: str | None = None
     implementation_notice: str | None = None
+    verification: str | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +137,7 @@ class Store:
                 """)
                 await draft_runs.migrate(conn, legacy_model)
                 await spec_recordings.migrate(conn)
+                await verification_runs.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
@@ -251,7 +253,7 @@ class Store:
                                                  ORDER BY rowid DESC LIMIT 1)) AS card_sent,
                           a.revision AS approved_revision, s.task_id IS NOT NULL AS recording_scheduled,
                           s.candidate_sha, s.commit_sha, s.commit_url,
-                          i.state AS implementation, notice.reply AS implementation_notice
+                          i.run_id AS implementation_id, i.state AS implementation, notice.reply AS implementation_notice
                    FROM tasks
                    LEFT JOIN draft_approvals a ON a.task_id = tasks.id AND a.revision = (
                        SELECT MAX(revision) FROM draft_approvals WHERE task_id = tasks.id)
@@ -270,7 +272,8 @@ class Store:
             return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
                         failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
-                        row.commit_sha, row.commit_url, row.implementation, row.implementation_notice)
+                        row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
+                        await verification_runs.details(conn, row.implementation_id) if row.implementation_id else None)
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -373,6 +376,8 @@ class Store:
                        WHERE id = ?""", (task.id,),
                 )
                 reply = f"Resuming preparation for task #{task.id}."
+            elif task.state == "VERIFYING" or (task.state == "FAILED" and stage == "VERIFYING"):
+                reply = await verification_runs.retry(conn, task.id, task.state == "FAILED")
             elif task.state == "IMPLEMENTING":
                 if await draft_runs.enqueue_implementation(conn, task.id):
                     reply = f"Implementation queued for task #{task.id}."
@@ -393,7 +398,7 @@ class Store:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording or implementation failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording, implementation or verification failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),

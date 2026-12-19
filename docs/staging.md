@@ -273,6 +273,7 @@ Use the orchestrator image for the pinned Python and OpenSpec tools. Use a disk-
 ```sh
 cd "$(dirname "$COMPOSE_FILE")"
 docker build -t harn-orchestrator:test .
+docker pull python:3.12-slim
 test_dir=$(mktemp -d /opt/harn/test-run.XXXXXXXX)
 docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock \
@@ -290,7 +291,7 @@ rmdir "$test_dir"
 
 ## Verify specification recording after an upgrade
 
-Before deployment, give the orchestrator's Git identity direct push access to the selected meta-repository branch. For provider acceptance, repeat recording on a disposable test branch on GitHub.com and on Bitbucket Cloud. Seed each branch from the repository's normal default branch and configure the test deployment to use it before approving a disposable task. Verify the commit link while signed in to that provider. Use the existing settings and database for the task #3 upgrade check.
+Before deployment, give the orchestrator's Git identity direct push access to the selected meta-repository branch. For provider acceptance, repeat recording on a disposable test branch on GitHub.com and on Bitbucket Cloud. Seed each branch from the repository's normal default branch and configure the test deployment to use it before approving a disposable task. Verify the commit link while signed in to that provider. The following steps describe the historical implementation upgrade. For tasks #3 and #4 already at VERIFYING, use [the verification upgrade](#upgrade-to-independent-verification) below.
 
 1. Before upgrading, check that task #3 is in `IMPLEMENTING` with recorded revision v2. Save its model, thread, approval digest, specification SHA and project bases. Upgrade using the same Compose project, database volume and workspace mount.
 2. Send `/retry` in task #3's original topic from an allowlisted account. Repeat the command. Check for one implementation run for that approval and confirm the existing specification SHA stays unchanged. If the task fails, inspect `/details`, correct the cause and retry in the same topic.
@@ -324,7 +325,7 @@ with closing(sqlite3.connect(Settings().database_path)) as db:
         WHERE s.task_id = ? AND s.revision = ?
     """, (task_id, revision)).fetchall()
 saved_id, topic, state, branch, remote, sha, link, digest, snapshot, notice_id = row
-assert saved_id == task_id and state in {"IMPLEMENTING", "VERIFYING"} and notice_id is not None
+assert saved_id == task_id and state in {"IMPLEMENTING", "VERIFYING", "PUBLISHING", "DONE"} and notice_id is not None
 assert hashlib.sha256(snapshot).hexdigest() == digest
 assert link == commit_url(remote, sha)
 with TemporaryDirectory() as directory:
@@ -364,3 +365,30 @@ Check the implementation binding against the original approval and compare the r
 Register a separate task in a new dedicated topic using one disposable GitHub alias and one Bitbucket alias. Request a small code change and tests in each project. Approve the draft and check that implementation starts automatically. Restart the orchestrator during the run and confirm that the worker ID, thread and reservation survive. Compare both local SHAs with their bases using the query above. Check that neither remote has a new task branch or PR.
 
 For a requirements change, use a report fixture with daily totals. Approve an hourly report in v1. When the worker reports that hourly data is unavailable, confirm `WAITING_CLARIFICATION` and reply “A daily report works” to the question. Confirm that `SPEC_DRAFTING` resumes on the same thread. Read and approve v2. Verify two different recorded commits, one task ID and a new implementation run bound to v2. Check that the final notice reports daily behavior and the agent's tests.
+
+## Upgrade to independent verification
+
+Before the build and deploy procedure, pause submissions and wait for active workers to finish. Keep the SQLite backup from that procedure together with a restricted, timestamped copy of the matching host workspace root. For example, with the staging root run `umask 077` and `tar -C /opt/harn -cf "workspaces-$(date -u +%Y%m%d-%H%M%S).tar" agent-workspaces` on a disk with sufficient space. Preserve ignored files, Git metadata, local branches and Codex sessions. Record the previous image IDs. On rollback stop dispatch, inventory outstanding verification containers and volumes, and reconcile them before restoring the paired backup.
+
+Startup creates the verification tables and indexes. Restart once more and compare the following queries before sending any commands.
+
+```sh
+db "SELECT t.id, t.thread_id, t.state, COALESCE(q.state, 'waiting for /retry'), q.implementation_id
+    FROM tasks t LEFT JOIN verification_requests q ON q.task_id=t.id AND q.state!='superseded'
+    WHERE t.state='VERIFYING' OR q.implementation_id IS NOT NULL ORDER BY t.id;"
+db "SELECT q.task_id, q.revision, q.sha256, q.spec_commit, p.alias, p.base, p.sha,
+           r.run_id, r.attempt, r.state, r.deadline, r.exit_code, r.failure_kind, r.cleaned
+    FROM verification_requests q JOIN verification_projects p USING(implementation_id)
+    LEFT JOIN verification_runs r USING(implementation_id, alias)
+    ORDER BY q.rowid, p.position, r.attempt;"
+```
+
+Expect #3 and #4 to remain waiting with no attempts. A new handoff shows a queued request and all project inputs even before the first reservation. Compare its approval, local heads and registration order with the implementation records.
+
+### Accept verification on staging
+
+1. Check the saved images and commands in `project_bases`. Pre-pull the images on the host. Compare both idle tasks with their original topics using `/status` and `/details`. Send `/retry` in #3's topic only. Repeat it and confirm one sequence. Match the “No changes required” notice to the saved rationale and two passing base SHAs. Confirm #4 still has no request. Then send `/retry` in #4's own topic. Match its two local heads to the attempts. Compare `git ls-remote --heads <remote> refs/heads/ai/task-<id>` before and after for each project using its configured read identity. Expect no new remote refs or PRs.
+2. In separate disposable topics register two projects with one change, both changes and neither changed. Verify automatic scheduling. Expect `PUBLISHING` for changed tasks and justified `DONE` for unchanged tasks only after both checks pass.
+3. Use a second-project test fixture that fails in a fresh checkout. Check `FAILED`, the alias, check and repair instruction. Inspect the retained log locally. Send `/retry`, verify the failed run ID in the new implementation input, the same thread and recorded approval, and two fresh passing checks after the fix. Check both branches remain local.
+4. Use a slow check and restart only `harn` during execution. Stop it again while another check exits and restart after exit. Compare run IDs, deadlines, exit codes and one result per run. With the service stopped, remove only a disposable launched check container after confirming its `harn.verification.run` label matches the journal. On restart expect an infrastructure failure. Retry and compare the new attempt ID with the interrupted one. The earlier passing project must retain its run ID.
+5. Inspect pending `draft_events` with kinds starting with `verification-`. Confirm delivery to the original topic, cleanup of the corresponding `harn-verify-<run_id>` container, network and volume and the helper with suffix `-checkout`. No verification attempt should require model credentials.

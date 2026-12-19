@@ -40,7 +40,10 @@ async def responses(request):
                     "name": "exec_command", "arguments": json.dumps({"cmd": "python3 -c " + shlex.quote(script)}),
                     "status": "completed"}
     if "Implement approved revision v2" in inputs:
-        call_id = "call_implement"
+        repairing = "Fix the failed independent check" in inputs
+        if repairing and "missing-fix-ui" not in inputs:
+            raise web.HTTPBadRequest(text="Missing independent check log")
+        call_id = "call_repair" if repairing else "call_implement"
         completed = next((entry for entry in body["input"] if entry.get("type") == "function_call_output"
                           and entry.get("call_id") == call_id), None)
         if completed:
@@ -61,7 +64,15 @@ async def responses(request):
                 git -C repos/api commit -am "Update API"
                 echo implementation-check-passed
             """
-            item = {"type": "function_call", "id": "fc_implement", "call_id": call_id,
+            if repairing:
+                script = """set -eu
+                    grep -Fq '[x]' openspec/changes/task-1/tasks.md
+                    grep -q updated repos/api/README
+                    echo repaired >> repos/ui/README
+                    git -C repos/ui commit -am "Repair UI"
+                    echo implementation-check-passed
+                """
+            item = {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id,
                     "name": "exec_command", "arguments": json.dumps({"cmd": script, "yield_time_ms": 30000}),
                     "status": "completed"}
     response = {"id": "resp_test", "object": "response", "status": "completed", "output": [item]}

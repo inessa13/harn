@@ -1,6 +1,6 @@
 # harn
 
-harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the recorded revision and runs tests. harn saves local commits for independent verification. The MVP specification covers GitHub.com and Bitbucket Cloud.
+harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the recorded revision and runs tests. harn independently verifies every local commit in a fresh Docker checkout. The MVP specification covers GitHub.com and Bitbucket Cloud.
 
 ## Meta-repository
 
@@ -8,7 +8,7 @@ The harn project's meta-repository is [selfmeta on Bitbucket](https://bitbucket.
 
 Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs, target branches and verification settings from `projects.toml` at the root of the selected branch. The recorder commits approved specifications to that branch. The orchestrator's Git identity needs direct write access to it.
 
-Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
+Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Pre-pull the [verification images](docs/workspace.md#independent-verification) on the worker host. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
 
 ## Project structure
 

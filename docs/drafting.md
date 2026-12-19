@@ -18,7 +18,7 @@ Successful preparation queues the first run. Tasks already prepared when upgradi
 
 Recording a specification commit queues implementation in the same SQLite transaction. An existing task in `IMPLEMENTING` without an attempt waits for `/retry` in its topic. Drafting and implementation share the same worker slot, deadline policy and forum model selection. The worker resumes the saved thread. The first attempt for each revision restores the approved archive after verifying its hash. Retries retain the working change, task checkboxes and partial repository work.
 
-Codex runs the saved check commands and makes local commits as `harn` on `ai/task-<id>`. After the worker exits, a separate offline container mounts only the selected repositories read-only. It checks the origins, branches, ancestry and working trees. The resulting `implementation_heads` rows include unchanged projects at their bases. The agent report and test results are in `draft_runs.result`. Independent verification and publication are future stages.
+Codex runs the saved check commands and makes local commits as `harn` on `ai/task-<id>`. After the worker exits, a separate offline container mounts only the selected repositories read-only. It checks the origins, branches, ancestry and working trees. The resulting `implementation_heads` rows include unchanged projects at their bases. The agent report and test results are in `draft_runs.result`. The same transaction schedules [independent verification](workspace.md#independent-verification). Publication is a future stage.
 
 The scheduler reconciles the named container on startup. Each reservation has a 30-minute deadline. A terminal run stores its JSON result or failure in SQLite before container cleanup. Questions go to the task topic. A drafting or implementation failure appears in the topic and in `/details`. Fix its cause and send `/retry` to repeat the saved input in the same workspace and session. To inspect progress, run this query against the orchestrator database.
 
@@ -92,7 +92,7 @@ Once the script confirms the worker image and both networks and applies the orch
 
 ## Verify the worker and model proxy
 
-To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, mount permissions, proxy authentication, session continuation, review, approval, implementation and recovery after restart. The implementation worker downloads is-number@7.0.0 from npm, runs a Node assertion and commits in one of two repositories. The test needs outbound HTTPS to the npm registry.
+To run the Docker contract test with a local test upstream, build both images from the project root and run pytest with Docker access. The test exercises the pinned CLI, mount permissions, proxy authentication, session continuation, review, approval, implementation and recovery after restart. The implementation worker downloads is-number@7.0.0 from npm, runs a Node assertion and commits in one of two repositories. Independent checks then fail on the unchanged UI base. The resumed Codex session must receive its diagnostic, commit a repair and pass both checks. The test needs outbound HTTPS to the npm registry.
 
 For rootless Docker, run pytest as the same host user that runs the daemon. The test runs the probe and the drafting worker with the container UID and GID that map to that user's bind-mounted fixtures. If you selected a rootless Docker CLI context, point the Python Docker SDK at the same socket before running pytest.
 
@@ -103,6 +103,7 @@ export DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}
 ```sh
 docker build -t harn-drafting:local worker
 docker build -t harn-orchestrator:test .
+docker pull python:3.12-slim
 npm exec --yes --package=@fission-ai/openspec@2.4.1 -- env HARN_TEST_DOCKER=1 uv run --locked pytest
 ```
 

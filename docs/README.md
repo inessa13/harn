@@ -4,7 +4,7 @@ The [MVP specification](mvp.md) defines the task lifecycle, orchestrator require
 
 For member commands and manual test scenarios, see the [Telegram guide](telegram.md).
 
-For Git access, catalog settings, preparation recovery and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
+For Git access, catalog settings, preparation recovery, independent verification and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
 
 For worker mounts, model access and upgrade behavior, see the [Codex runtime](drafting.md).
 

@@ -157,6 +157,12 @@ async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
         assert db.execute("SELECT archive FROM draft_revisions").fetchone() == (job.archive,)
         assert db.execute("SELECT reply FROM draft_events WHERE kind='implementation'").fetchall() == [
             (task.implementation_notice,)]
+        assert db.execute("SELECT implementation_id, task_id, revision, sha256, spec_commit, state "
+                          "FROM verification_requests").fetchall() == [
+            (run.run_id, 3, 1, job.sha256, COMMIT[0], "queued")]
+        assert db.execute("SELECT alias, base, sha, verification_image, verification_command "
+                          "FROM verification_projects ORDER BY position").fetchall() == [
+            (alias, run.bases[alias]["sha"], heads[alias], "python", "python -m unittest") for alias in GIT_URLS]
     assert heads.keys() == GIT_URLS.keys()
     for alias, head in heads.items():
         assert head == git(root / "repos" / alias, "rev-parse", "HEAD").decode().strip()
@@ -298,14 +304,15 @@ async def test_hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     assert (await store.task(-42, TOPIC)).state == "VERIFYING"
 
 
-async def test_notice_failure_rolls_back_entire_handoff(store, settings, db_path, tmp_path, open_store, bot):
+@pytest.mark.parametrize("table", ["draft_events", "verification_projects"])
+async def test_failure_rolls_back_entire_handoff(table, store, settings, db_path, tmp_path, open_store, bot):
     await recorded_task(store, settings, db_path)
     root = await projects(store, settings, tmp_path)
     runtime = runtime_for(settings, root)
     queue = DraftQueue(store.engine, settings)
     run = await launch(queue, runtime)
     with sqlite3.connect(db_path) as db:
-        db.execute("""CREATE TRIGGER fail_notice BEFORE INSERT ON draft_events WHEN NEW.kind='implementation'
+        db.execute(f"""CREATE TRIGGER fail_notice BEFORE INSERT ON {table}
                       BEGIN SELECT RAISE(ABORT,'rollback'); END""")
     result = {"no_changes": "See existing report", "tests": "Passed"}
     with pytest.raises(IntegrityError):
@@ -315,6 +322,7 @@ async def test_notice_failure_rolls_back_entire_handoff(store, settings, db_path
         assert db.execute("SELECT state, result FROM draft_runs WHERE run_id=?", (run.run_id,)).fetchone() == (
             "launched", None)
         assert not db.execute("SELECT * FROM implementation_heads").fetchall()
+        assert not db.execute("SELECT * FROM verification_requests").fetchall()
         db.execute("DROP TRIGGER fail_notice")
     await store.engine.dispose()
     store = await open_store()
@@ -323,6 +331,8 @@ async def test_notice_failure_rolls_back_entire_handoff(store, settings, db_path
     assert recovered.run_id == run.run_id
     await process_run(queue, runtime, recovered)
     await process_run(queue, runtime, recovered)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT implementation_id FROM verification_requests").fetchall() == [(run.run_id,)]
     await handle_update(event(77, "/details", thread_id=TOPIC), settings, store)
     await handle_update(event(78, "/status", thread_id=TOPIC), settings, store)
     while await deliver_one(bot, store):

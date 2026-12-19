@@ -9,8 +9,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
-| `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results and local commit SHAs when available. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
-| `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording or implementation. Start drafting, recording or implementation for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
+| `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs and independent outcomes when available. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
+| `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation or verification. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
@@ -41,7 +41,15 @@ Recording starts implementation automatically. For a task already in `IMPLEMENTI
 
 If an approved requirement must change, the topic receives the requirement, reason and options. Reply directly to that question. The first accepted answer starts a new draft. Review and approve the replacement revision before implementation can continue. Code and test fixes within the existing requirements need no new approval.
 
-At `VERIFYING`, check the implementation notice or `/details` for the agent's test report and each project's local SHA. Unchanged projects retain their base SHA. If no changes were necessary, the report explains where existing code meets the requirements. This release stops here, before independent checks, branch publication and pull requests.
+At `VERIFYING`, check the implementation notice or `/details` for the agent's test report and each project's local SHA. Unchanged projects retain their base SHA. If no changes were necessary, the report explains where existing code meets the requirements. New handoffs queue independent checks automatically. A task already waiting in `VERIFYING` at upgrade waits for an allowlisted member to send `/retry` in that task's topic.
+
+## Follow independent checks
+
+Use `/status` for the current state. In `/details`, **Agent tests** comes from Codex. **Independent verification** shows each saved SHA in registration order with its progress and available exit code. The implementation notice records the earlier handoff. Topic notices and details omit raw logs.
+
+- **FAILED during VERIFYING** identifies the project, check, reason and next action. For a test defect, `/retry` resumes `IMPLEMENTING` in the saved session with the diagnostic log. A repair keeps the approval and starts fresh checks for every project. For a timeout, dependency interruption or missing container, `/retry` resumes `VERIFYING` at that project and retains earlier passes. Repeated commands cannot queue a second active check.
+- **PUBLISHING** means every SHA passed and at least one project changed. This release leaves all branches local and creates no pull requests.
+- **DONE** with “No changes required” includes the saved rationale, every base SHA and its passing result. Delivery resumes after a restart without repeating checks.
 
 ## Verify approval in a test forum
 
@@ -51,7 +59,7 @@ For the Compose commands, live proxy probe and controlled delivery restart on th
 2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
 3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
 4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
-5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `IMPLEMENTING` or `VERIFYING` after the commit notice arrives. Open the link and compare the full SHA with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
+5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `IMPLEMENTING`, `VERIFYING`, `PUBLISHING` or `DONE` after the commit notice arrives. Open the link and compare the full SHA with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
 
 Substitute the actual task ID and the path read in Telegram in this check.
 
@@ -71,7 +79,7 @@ task_id = int(sys.argv[1])
 path = sys.argv[2]
 with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
     state, = db.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    assert state in {"IMPLEMENTING", "VERIFYING"}
+    assert state in {"IMPLEMENTING", "VERIFYING", "PUBLISHING", "DONE"}
     approval, = db.execute(
         "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id = ?", (task_id,)
     ).fetchall()

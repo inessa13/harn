@@ -11,7 +11,7 @@ COMMANDS = [
     BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     BotCommand(command="status", description="Show this topic's task ID and state"),
     BotCommand(command="details", description="Show this topic's task details"),
-    BotCommand(command="retry", description="Retry preparation, drafting, recording or implementation in this topic"),
+    BotCommand(command="retry", description="Retry preparation, drafting, recording, implementation or verification in this topic"),
     BotCommand(command="model", description="Show the forum model or choose it in General"),
     BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
@@ -25,7 +25,9 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "send /retry in the task's topic. Repeated requests queue one run for that task. "
     "Use /retry to record a specification approved before the upgrade. "
     "Use /retry to start implementation for tasks recorded before the upgrade. "
-    "After a preparation, drafting, recording or implementation failure, fix the cause and send /retry in the same topic. "
+    "Use /retry to start verification for tasks left in VERIFYING before the upgrade. "
+    "After a failure, check /details and send /retry in the same topic. "
+    "For a defect, /retry resumes implementation. For an infrastructure failure, it repeats the interrupted check. "
     "Reply to the current clarification message to continue drafting. "
     "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
@@ -125,6 +127,10 @@ def task_details(task: Task) -> str:
         }[task.implementation])
     if task.implementation_notice:
         fields.append(task.implementation_notice)
+    if task.verification:
+        fields.append(task.verification)
+    elif task.state == "VERIFYING":
+        fields.append("Use /retry in this topic to start independent verification.")
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:

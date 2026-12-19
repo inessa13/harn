@@ -21,6 +21,8 @@ from harn.drafting import RuntimeRunner, process_run, worker_mounts
 from harn.spec_recordings import RecordingQueue
 from harn.storage import ProjectBase
 from harn.telegram import deliver_one, handle_update
+from harn.verification import VerificationRuntime, reconcile
+from harn.verification_runs import VerificationQueue
 from harn.workspace import ensure_scaffold, task_directory
 from tests.fixtures import CATALOG, approval_event, event, write_change
 
@@ -47,7 +49,9 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
         sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
-        base = ProjectBase(CATALOG[alias]["url"], "main", sha, "node", "test")
+        command = ("grep -q updated README" if alias == "api" else
+                   'grep -q repaired README || { echo "missing-fix-$(cat README)" >&2; exit 1; }')
+        base = ProjectBase(CATALOG[alias]["url"], "main", sha, "python:3.12-slim", command)
         subprocess.run(["git", "remote", "add", "origin", base.url], cwd=checkout, check=True)
         bases[alias] = await store.save_base(1, alias, base)
     with sqlite3.connect(db_path) as db:
@@ -293,3 +297,37 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
         assert await queue.next_run(int(time()), 180) is None
         with pytest.raises(docker.errors.NotFound):
             client.volumes.get(scratch["Name"])
+
+        checks = VerificationQueue(store.engine)
+        verifier = VerificationRuntime(client, settings)
+
+        async def verify_all():
+            async with asyncio.timeout(60):
+                while check := await checks.next_run(int(time()), 60):
+                    if check.state == "reserved":
+                        stack.callback(verifier.cleanup, check)
+                    await reconcile(checks, verifier, check)
+                    await asyncio.sleep(0.1)
+            return await store.task(-42, 10)
+
+        failed = await verify_all()
+        assert failed.state == "FAILED" and failed.failure.project == "ui"
+        assert "missing-fix-ui" not in failed.verification
+        await handle_update(event(100, "/retry"), settings, store)
+        repair = await queue.next_run(int(time()), 120)
+        assert repair.resume_thread == thread and repair.spec_commit == run.spec_commit
+        assert "missing-fix-ui" in repair.input
+        stack.callback(remove_worker, repair)
+        await process_run(queue, runtime, repair)
+        worker = runtime.find(repair)
+        assert worker.wait(timeout=100)["StatusCode"] == 0, worker.logs()[-3000:]
+        await process_run(queue, runtime, await queue.next_run(int(time()), 120))
+        await process_run(queue, runtime, await queue.next_run(int(time()), 120))
+        final = await verify_all()
+        assert final.state == "PUBLISHING", final
+        with sqlite3.connect(db_path) as db:
+            records = db.execute("SELECT implementation_id, alias, state, sha FROM verification_runs ORDER BY rowid").fetchall()
+        assert [r[:3] for r in records] == [
+            (run.run_id, "api", "passed"), (run.run_id, "ui", "failed"),
+            (repair.run_id, "api", "passed"), (repair.run_id, "ui", "passed")]
+        assert records[0][3] == records[2][3] and records[1][3] != records[3][3]

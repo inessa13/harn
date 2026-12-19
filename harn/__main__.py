@@ -14,6 +14,8 @@ from .recording import run_recordings
 from .spec_recordings import RecordingQueue
 from .storage import Store
 from .telegram import deliver_replies, poll_updates, register_menu
+from .verification import run_verification
+from .verification_runs import VerificationQueue
 
 
 log = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ async def main() -> None:
                 group.create_task(run_preparations(settings, store))
                 group.create_task(run_recordings(settings, RecordingQueue(store.engine)))
                 group.create_task(run_drafting(settings, store))
+                group.create_task(run_verification(settings, VerificationQueue(store.engine)))
                 group.create_task(run_cleanups(bot, store))
                 group.create_task(register_menu(bot, settings.chat_id))
                 group.create_task(deliver_replies(bot, store))

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from . import verification_runs
 from .config import Settings
 from .implementation import clarification, report
 from .revisions import Snapshot, binding
@@ -380,6 +381,7 @@ class DraftQueue:
                     [(run_id, alias, sha) for alias, sha in heads.items()],
                 )
                 await conn.exec_driver_sql("UPDATE tasks SET state = 'VERIFYING' WHERE id = ?", (task_id,))
+                await verification_runs.enqueue(conn, task_id)
                 notice = f"Task #{task_id} · VERIFYING · revision v{revision}\n{report(result, heads)}"
                 await conn.exec_driver_sql(
                     "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'implementation', ?)", (run_id, notice)
