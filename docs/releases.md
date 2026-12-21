@@ -15,7 +15,7 @@ The worker image keeps the tag `HARN_WORKER_IMAGE` (default `harn-drafting:local
 
 ## Configure access
 
-Set these repository Actions secrets for harn.
+Set these Actions secrets in harn’s existing `ssd-agent-1` environment. The job uses [environment secrets without automatic deployment tracking](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/deploy-to-environment). The explicit deployment is always recorded under `staging`.
 
 | Secret | Value |
 | --- | --- |

@@ -19,6 +19,10 @@ concurrency:
 jobs:
   deploy:
     if: github.ref == 'refs/heads/master'
+    # Use the server's environment secrets without recording the workflow ref as a release.
+    environment:
+      name: ssd-agent-1
+      deployment: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -38,9 +42,11 @@ jobs:
           VERSION: ${{ inputs.version }}
         shell: bash
         run: |
+          : "${DEPLOY_HOST:?Missing DEPLOY_HOST}" "${DEPLOY_USER:?Missing DEPLOY_USER}" "${DEPLOY_PATH:?Missing DEPLOY_PATH}"
+          : "${SSH_KEY:?Missing DEPLOY_SSH_KEY}" "${HOST_KEYS:?Missing DEPLOY_KNOWN_HOSTS}"
           umask 077
-          printf '%s\n' "${SSH_KEY:?}" > "$RUNNER_TEMP/key"
-          printf '%s\n' "${HOST_KEYS:?}" > "$RUNNER_TEMP/hosts"
+          printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
+          printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
           cat > "$RUNNER_TEMP/remote" <<'REMOTE'
           #!/usr/bin/env bash
           set -euo pipefail
