@@ -24,7 +24,8 @@ from aiogram.types import (
 )
 from sqlalchemy.exc import OperationalError
 
-from . import releases
+from . import artifact_runs, releases
+from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
@@ -103,12 +104,15 @@ async def handle_command(
         await store.queue_reply(incoming, f"Forum model: {model}", markup=markup)
         return
     elif incoming.thread_id == 1:
-        reply = TOPIC_HINT if command != "clearchat" else "Open a dedicated topic to use /clearchat."
+        reply = (f"Open a dedicated topic to use /{command}." if command in {"clearchat", "delete"} else TOPIC_HINT)
     elif command == "retry":
         await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
         return
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)
+        return
+    elif command == "delete":
+        await artifact_runs.request(store.engine, incoming)
         return
     else:
         task = await store.task(incoming.chat_id, incoming.thread_id)
@@ -116,6 +120,8 @@ async def handle_command(
             reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
         elif command == "status":
             reply = f"Task #{task.id} · {task.state}"
+            if task.artifact_state:
+                reply += f"\nArtifact cleanup: {task.artifact_state}."
         else:
             reply = task_details(task)
     await store.queue_reply(incoming, reply)
@@ -170,6 +176,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
                                                message.message_thread_id, message.message_id, data[8:], settings)
                 response = "Revision approved." if accepted else "This approval is unavailable."
+            elif dedicated and data.startswith("del:"):
+                incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
+                                           query.from_user.id, "")
+                response = await artifact_runs.confirm(store.engine, incoming, message.message_id, data[4:],
+                                                       lambda task_id: runtime_blocker(settings, task_id))
             elif dedicated and client and data.startswith(("read:", "view:")):
                 try:
                     await show_revision(client, store, message, data)
@@ -305,6 +316,8 @@ class TelegramNotifier:
                                               link_preview_options=LinkPreviewOptions(is_disabled=True))
             elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
                 document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
+                if reply.markup:
+                    destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
                 sent = await bot.send_document(**destination, document=document)
             else:
                 if reply.markup:

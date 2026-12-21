@@ -9,7 +9,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import draft_runs, publication_runs, rollback_runs, spec_recordings, verification_runs
+from . import artifact_runs, draft_runs, publication_runs, rollback_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -57,6 +57,8 @@ class Task:
     implementation_notice: str | None = None
     verification: str | None = None
     publication: str | None = None
+    artifact_state: str | None = None
+    artifact_details: str | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +170,7 @@ class Store:
                 columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(processed_updates)")}
                 if "markup" not in columns:
                     await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
+                await artifact_runs.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -277,7 +280,7 @@ class Store:
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
                         row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
                         await verification_runs.details(conn, row.implementation_id) if row.implementation_id else None,
-                        await publication_runs.details(conn, row.id))
+                        await publication_runs.details(conn, row.id), *await artifact_runs.describe(conn, row.id))
 
     async def history(self, task_id: int) -> list[str]:
         async with self.engine.connect() as conn:
@@ -381,6 +384,11 @@ class Store:
             )
             task = result.first()
             if task is None:
+                return
+            if await artifact_runs.job_state(conn, task.id):
+                await conn.exec_driver_sql("UPDATE processed_updates SET reply=? WHERE update_id=?",
+                                           ("Task execution cannot be retried after artifact deletion was accepted. "
+                                            "Use /delete to inspect or retry cleanup.", message.update_id))
                 return
             stage = json.loads(task.latest_failure)["stage"] if task.latest_failure else None
             if task.state == "FAILED" and stage == "PREPARING":
@@ -572,6 +580,9 @@ class Store:
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, NULL
+                    FROM artifact_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
+                    UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, NULL
                     FROM publication_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
@@ -588,9 +599,9 @@ class Store:
                       AND (e.kind != 'retire_card' OR EXISTS (
                           SELECT 1 FROM draft_events card WHERE card.run_id = r.run_id
                           AND card.kind = 'card' AND card.message_id IS NOT NULL))
-                ) ORDER BY next_attempt_at, event = 'publication', event, id LIMIT 1
+                ) ORDER BY next_attempt_at, event IN ('artifact','publication'), event, id LIMIT 1
             """,
-                (now, now, now, now, now),
+                (now, now, now, now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
@@ -601,6 +612,8 @@ class Store:
             sql = "UPDATE preparation_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "publication":
             sql = "UPDATE publication_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "artifact":
+            sql = "UPDATE artifact_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "rollback":
             sql = "UPDATE rollback_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "command":
@@ -615,6 +628,7 @@ class Store:
 
     async def expire_messages(self) -> None:
         async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE expires<=?", (int(time()),))
             await conn.exec_driver_sql(
                 "DELETE FROM topic_messages WHERE sent_at <= ?", (int(time()) - MESSAGE_LIFETIME,)
             )
@@ -642,7 +656,11 @@ class Store:
                     "UPDATE publication_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),
                 )
-            elif reply.source not in {"preparation", "command", "rollback"}:
+            elif reply.source == "command" and reply.markup:
+                await conn.exec_driver_sql("""
+                    UPDATE artifact_prompts SET message_id=?, expires=? WHERE update_id=? AND message_id IS NULL
+                """, (message_id, sent_at + 600, reply.id))
+            elif reply.source not in {"preparation", "command", "rollback", "artifact"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),

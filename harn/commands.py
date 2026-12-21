@@ -18,6 +18,7 @@ COMMANDS = [
     Command(command="retry", description="Retry preparation, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
     Command(command="clearchat", description="Clear recent tracked messages in this topic"),
+    Command(command="delete", description="Delete this task's workspace and recorded OpenSpec change"),
     Command(command="releases", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
@@ -25,6 +26,8 @@ TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
 HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS) + (
     "\n\nUse /help, /repos and /repos+ in any topic, including General. "
+    "Use /delete in the task's topic to confirm removal of its local workspace and recorded OpenSpec change "
+    "from saved meta-repository branch tips, without deleting Git history or chat messages. "
     "Use /releases [project [page]] or /rollback project [SHA] in any topic. "
     "Only the requester can confirm a rollback. "
     "In a dedicated topic, register a task with a message like this:\n"
@@ -142,6 +145,8 @@ def task_details(task: Task) -> str:
         fields.append("Use /retry in this topic to start independent verification.")
     if task.publication:
         fields.append(task.publication)
+    if task.artifact_details:
+        fields.append(task.artifact_details)
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:

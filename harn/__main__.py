@@ -6,6 +6,7 @@ from aiogram import Bot
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
+from .artifact_deletion import run_artifact_deletions
 from .cleanup import run_cleanups
 from .config import Settings, settings_error_message
 from .drafting import run_drafting
@@ -43,6 +44,7 @@ async def main() -> None:
                 group.create_task(run_verification(settings, VerificationQueue(store.engine)))
                 group.create_task(run_publications(settings, store))
                 group.create_task(run_cleanups(bot, store))
+                group.create_task(run_artifact_deletions(settings, store))
                 group.create_task(register_menu(bot, settings.chat_id))
                 group.create_task(deliver_replies(bot, store))
                 log.info("harn started. Starting Telegram polling.")
