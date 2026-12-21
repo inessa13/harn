@@ -26,6 +26,11 @@
 ## 4. Verify the full lifecycle
 
 - [x] 4.1 Run `uv run --locked pytest -v` with Docker and `openspec validate --all --strict`. Confirm the end-to-end automated flow covers recovery, adapter boundaries, one changed project producing one PR and no changes producing none.
+
+### Live checks skipped on 2026-12-21
+
+The project owner accepted the automated test results for MVP-10 and waived checks 4.2–4.6. These items remain unchecked. The automated suite used local Git remotes and simulated provider responses. The live Telegram, GitHub and Bitbucket Cloud publication workflow was not exercised.
+
 - [ ] 4.2 In a new staging Telegram topic submit a two-alias task for an hourly report with GitHub targeting `develop` and Bitbucket using its default. Answer a clarification, approve v1 and verify the recorded snapshot. Use a source with only daily totals and confirm implementation pauses in the same topic.
 - [ ] 4.3 Reply “A daily report works” to the current question. Verify the same thread resumes drafting, stale or unauthorized approval cannot start work and implementation waits for “Approve v2” and a distinct confirmed v2 commit. Compare both approved archives with their remote trees.
 - [ ] 4.4 Cause the second check to detect a code defect. Confirm neither task branch exists remotely. Retry in the topic and verify the agent fixes the code using the log under v2, with no further approval, and both final commits pass.
