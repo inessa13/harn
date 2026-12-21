@@ -1,0 +1,40 @@
+name: Recover deployment SSH access rules
+on:
+  workflow_run:
+    workflows: [Deploy]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  cleanup:
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    environment:
+      name: ssd-agent-1
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Only run code from the default branch. Never download artifacts from the triggering run.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Assume deployment role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: harn-${{ github.run_id }}-${{ github.run_attempt }}
+          retry-max-attempts: 3
+      - name: Revoke only the interrupted attempt's SSH rule
+        env:
+          AWS_SECURITY_GROUP_ID: ${{ vars.AWS_SECURITY_GROUP_ID }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 scripts/deploy_access.py close "$RUN" "$ATTEMPT"

@@ -11,6 +11,7 @@ on:
 permissions:
   contents: read
   deployments: write
+  id-token: write
 
 concurrency:
   group: harn-staging
@@ -26,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      AWS_SECURITY_GROUP_ID: ${{ vars.AWS_SECURITY_GROUP_ID }}
       DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
       DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
       DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
@@ -34,12 +36,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Resolve application commit
-        id: resolve
+      - name: Prepare SSH client
         env:
           SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
-          VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           : "${DEPLOY_HOST:?Missing DEPLOY_HOST}" "${DEPLOY_USER:?Missing DEPLOY_USER}" "${DEPLOY_PATH:?Missing DEPLOY_PATH}"
@@ -62,11 +62,27 @@ jobs:
           # SSH passes a single command string to the login shell.
           [[ $2 != *$'\n'* && $2 != *$'\r'* ]]
           arg=$(printf '%s' "$2" | base64 -w0)
-          exec ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+          exec ssh -4 -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o BatchMode=yes \
             -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" \
             -- "$DEPLOY_USER@$DEPLOY_HOST" "bash -s -- $1 '$DEPLOY_PATH' \"\$(echo '$arg' | base64 -d)\"" < scripts/deploy.sh
           REMOTE
+      - name: Assume deployment role via OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          aws-region: ${{ vars.AWS_REGION }}
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-session-name: harn-${{ github.run_id }}-${{ github.run_attempt }}
+          retry-max-attempts: 3
+      - name: Allow SSH from this runner
+        id: access
+        run: python3 scripts/deploy_access.py open "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      - name: Resolve application commit
+        id: resolve
+        env:
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
           sha=$(bash "$RUNNER_TEMP/remote" resolve "$VERSION")
           [[ $sha =~ ^[0-9a-f]{40}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -89,6 +105,10 @@ jobs:
         env:
           SHA: ${{ steps.resolve.outputs.sha }}
         run: bash "$RUNNER_TEMP/remote" apply "$SHA"
+      - name: Revoke temporary SSH access
+        if: always() && steps.access.outcome != 'skipped'
+        timeout-minutes: 2
+        run: python3 scripts/deploy_access.py close "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
       - name: Report result
         if: always() && steps.deployment.outputs.id != ''
         env:
