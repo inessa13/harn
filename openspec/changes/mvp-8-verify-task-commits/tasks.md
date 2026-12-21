@@ -26,5 +26,5 @@
 
 - [x] 4.1 Run `uv run --locked pytest -v` with Docker integration enabled and `openspec validate --all --strict`. Confirm the verification and restart cases ran.
 - [x] 4.2 On staging, confirm #3 and #4 stay idle after upgrade. Send `/retry` in each original topic separately. Compare #3's rationale and both passing bases with its `DONE` notice and #4's two local heads with its verification records. Check that no remote branch was created by verification.
-- [ ] 4.3 Run new two-project tasks covering one change, both changes and no changes. Trigger a second-project defect, verify both branches stay local, retry and confirm Codex receives the log and both final SHAs pass under the same approval.
+- [x] 4.3 Run new two-project tasks covering one change, both changes and no changes. Trigger a second-project defect, verify both branches stay local, retry and confirm Codex receives the log and both final SHAs pass under the same approval.
 - [x] 4.4 Restart staging during a check and while another exits. Remove a disposable launched container before collection. Verify recovery records each available result once and `/retry` repeats only the lost check.

@@ -411,3 +411,17 @@ The next `/retry` in topic 234 started #4 under recorded revision v1. The orches
 | personal_site | `79e12a08354b66fa940c05fe4e0f2e06494490df` | 385 |
 
 The staging journal contained exactly four cleaned verification runs and two delivered outcome notices across #3 and #4. Both remote repositories still had no `ai/task-3` or `ai/task-4` branch.
+
+### New two-project tasks on December 21, 2026
+
+Task #5 (topic 264) covered a change to one repository. Approval of v1 recorded specification commit `385a4e95148b9147bc8fb98f0cdc62f7fc263c0a`. Only `docs/utc-date-example.md` was added in `davo-tools`. Its local head was `c6d383222648fd148e190d264ed08a2f02e5d25b`. The `personal_site` head stayed at base `3f11b0617023f0be086c416235c57d4cf8667372`. Verification started automatically. Both required checks passed once (900 and 382 tests), both attempts were cleaned and message 274 reported `PUBLISHING`. Neither remote had an `ai/task-5` branch before or after. The agent also reported Ruff and Pylint findings in unchanged `davo-tools` code and a Flake8 line-length failure in unchanged `personal_site` code. The saved verification commands did not include those extra lint checks.
+
+Task #6 (topic 275) covered the unchanged path under recorded revision v1, specification commit `0734343a8710a89892dbde26bfc9afa331c4cd52`. Both heads stayed at the same bases as #3. The independent checks automatically ran once per repository and passed (900 and 382 tests). Message 284 reported `DONE` with both base SHAs, results and the saved rationale that the existing root Makefiles already run pytest and Django tests. Neither remote had an `ai/task-6` branch before or after.
+
+Task #7 (topic 285) changed both repositories under one approval of v1, specification commit `3671e0e4f3ea8b13e217f1386e736f43ba32c7b4`. Automatic verification passed all 900 tests in `davo-tools` at `02af3bc632881d4ace1c0af4523f9b816b9022a9`. In `personal_site` at `ef36e9078e96b48203838ce437f132679ae9a5c8`, exactly one of 383 tests failed. The independent log showed `MVP8_RELEASE_MISMATCH` with actual `PENDING` and expected `READY`. The required command exited with code 2. Message 294 reported `FAILED` at `VERIFYING` and the repair route without exposing the log.
+
+One `/retry` in topic 285 resumed `IMPLEMENTING` in the same Codex session. The diagnostic supplied to Codex matched the failed run ID, alias, commit, command, exit code, reason and retained log, including the assertion. The first verification request became `superseded`.
+
+The repair commit `62971562d29e020010d3ff04ba8a2710a9586178` changed only `personal_site/docs/staging-release.txt` to `READY`. The test blob and the `davo-tools` head stayed unchanged. Both projects ran again with fresh run IDs and passed all 900 and 383 tests respectively. The agent separately reported the existing E501 in `web/expenses/tests/test_views_export.py:83`. Lint passed on the new test file.
+
+Message 298 reported `PUBLISHING` with both verified SHAs. All four verification attempts were recorded and cleaned. No verification containers, volumes or networks remained for #7. Neither remote had an `ai/task-7` branch before implementation, at failure or after repair.
