@@ -2,36 +2,17 @@
 
 import re
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from enum import StrEnum
 
 import httpx
 
 from .config import Settings
 from .git_transport import Branch, lookup_branch
 from .git_urls import Host, Repository
-from .provider_http import Failure, ProviderError, api_client, next_page, request
+from .interfaces import Failure, GitProvider, ProviderError, PullRequest, PullState, full_sha
+from .provider_http import api_client, next_page, request
 
 
-class PullState(StrEnum):
-    OPEN = "open"
-    CLOSED = "closed"
-    MERGED = "merged"
-
-
-@dataclass(frozen=True)
-class PullRequest:
-    repository: Repository
-    source: str
-    target: str
-    number: int
-    url: str
-    state: PullState
-    sha: str
-    description: str
-
-
-class GitProvider(ABC):
+class HostedRepository(ABC):
     commit_path: str
     pull_path: str
     number_key: str
@@ -145,10 +126,6 @@ class GitProvider(ABC):
         return PullRequest(repo, source, target, number, url, state, sha, description)
 
 
-def full_sha(value: str) -> bool:
-    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value))
-
-
 def valid_approval(link: str) -> bool:
     base, _, sha = link.rpartition("/")
     url = base.rpartition("/")[0]
@@ -161,7 +138,7 @@ def valid_approval(link: str) -> bool:
     return provider.commit_url(sha) == link.lower()
 
 
-class GitHub(GitProvider):
+class GitHub(HostedRepository):
     commit_path = "commit"
     pull_path = "pull"
     number_key = "number"
@@ -201,7 +178,7 @@ class GitHub(GitProvider):
         return item["html_url"], state, item["head"]["sha"], "" if body is None else body
 
 
-class Bitbucket(GitProvider):
+class Bitbucket(HostedRepository):
     commit_path = "commits"
     pull_path = "pull-requests"
     number_key = "id"

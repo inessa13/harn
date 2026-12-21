@@ -6,10 +6,10 @@ import json
 import logging
 import os
 import re
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from time import time
-from uuid import UUID
 
 import docker
 from docker.errors import ContainerError, DockerException, ImageNotFound, NotFound
@@ -18,9 +18,10 @@ from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
 from .config import Settings
-from .draft_runs import DraftError, DraftQueue, Run, parse_result
-from .implementation import ImplementationError, implementation_prompt, parse_implementation, restore_change
-from .revisions import RevisionError, capture
+from .draft_runs import DraftError, DraftQueue, Run
+from .interfaces import RunEvent
+from .turns import draft_result, process_turn, publish_review
+from .implementation import implementation_prompt
 from .storage import Store
 from .workspace import WorkspaceError, checkout_path, repository_identity
 
@@ -160,125 +161,54 @@ def checked_heads(run: Run, checks: dict) -> dict[str, str]:
     return heads
 
 
-def events(output: bytes):
-    for line in output.splitlines():
-        try:
-            event = json.loads(line)
-            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                raise ValueError
-            yield event
-        except (ValueError, RecursionError):
-            raise DraftError("Codex returned an invalid JSON event.") from None
+@dataclass
+class DockerTurn:
+    """One reconciliation pass. The SDK handle never leaves this adapter."""
 
+    runner: RuntimeRunner
+    container: object | None = None
 
-def reported_thread(output: bytes, expected: str | None) -> str | None:
-    for event in events(output):
-        if event["type"] == "thread.started":
-            try:
-                thread = str(UUID(event["thread_id"]))
-            except (ValueError, TypeError, KeyError, AttributeError):
-                raise DraftError("Codex returned an invalid thread ID.") from None
-            if expected and thread != expected:
-                raise DraftError("Codex resumed a different thread.")
-            return thread
-    return None
-
-
-def draft_result(output: bytes, *, implementing: bool = False) -> dict:
-    message = None
-    completed = False
-    for event in events(output):
-        item = event.get("item")
-        if event["type"] == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
-            message = item.get("text")
-        if event["type"] == "turn.failed":
-            raise DraftError("Codex reported a failed turn.")
-        if event["type"] == "turn.completed":
-            completed = True
-    parse = parse_implementation if implementing else parse_result
-    if not completed:
-        raise DraftError("Codex exited before completing its turn. Check the worker logs and available memory.")
-    return parse(message if isinstance(message, str) else None)
-
-
-async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None:
-    container = await asyncio.to_thread(runtime.find, run)
-    if run.state in {"completed", "failed"}:
-        if container is not None:
-            await asyncio.to_thread(container.remove, v=True)
-        await queue.cleaned(run)
-        return
-
-    if container is None:
-        if run.state == "launched":
-            raise DraftError("The launched Codex container is missing.")
-        if time() >= run.deadline:
-            raise DraftError("The Codex worker timed out before launch.")
-        if run.implementing and not run.initialized:
-            archive = await queue.approved_archive(run)
-            await asyncio.to_thread(restore_change, runtime.settings.workspace_root, run, archive)
-            await queue.initialized(run)
-        container = await asyncio.to_thread(runtime.create, run)
-
-    if run.state == "reserved":
-        await queue.launched(run)
-    expired = time() >= run.deadline
-    status = container.status
-    if status == "created" and not expired:
-        await asyncio.to_thread(container.start)
-        return
-
-    # Docker retains stdout after exit. A restart can replay the same stream.
-    if status == "running" and run.thread_id and not expired:
-        return
-    output = await asyncio.to_thread(container.logs, stderr=False)
-    thread_error = None
-    try:
-        thread_id = reported_thread(output, run.thread_id or run.resume_thread)
-        if thread_id:
-            await queue.thread(run, thread_id)
-    except DraftError as exc:
-        thread_error = exc
-        thread_id = None
-    if status in {"exited", "dead"}:
+    def observe(self, run: Run) -> RunEvent:
+        self.container = container = self.runner.find(run)
+        if container is None:
+            return RunEvent("missing")
+        status = container.status
+        if status == "created" or (status == "running" and run.thread_id):
+            return RunEvent(status)
+        output = container.logs(stderr=False)
+        if status not in {"exited", "dead"}:
+            return RunEvent("running", output)
         state = container.attrs["State"]
+        failure = None
         if datetime.fromisoformat(state["FinishedAt"]).timestamp() > run.deadline:
-            raise DraftError("The Codex worker timed out.")
-        if state.get("OOMKilled"):
-            raise DraftError("Docker reported an out-of-memory kill in the Codex worker. "
-                             "Check worker and host memory before retrying.")
-        if state["ExitCode"] != 0 or status == "dead":
-            raise DraftError(f"Codex exited with code {state['ExitCode']}.")
-        if thread_error:
-            raise thread_error
-        if not thread_id:
-            raise DraftError("Codex did not report a thread ID.")
-        result = draft_result(output, implementing=run.implementing)
-        if run.implementing:
-            heads = None
-            if "requirement" not in result:
-                heads = await asyncio.to_thread(runtime.inspect_heads, run)
-                changed = any(sha != run.bases[alias]["sha"] for alias, sha in heads.items())
-                if changed != ("changes" in result):
-                    raise DraftError("The implementation report disagrees with the local commits. "
-                                     "Explain existing coverage if all projects are unchanged.")
-            await queue.finish(run, result=result, heads=heads)
-        elif "summary" in result:
-            await publish_review(runtime.settings, queue, run.run_id, run.task_id, result)
-        else:
-            await queue.finish(run, result=result)
-    elif expired:
-        if status != "created":
-            await asyncio.to_thread(container.stop, timeout=5)
-        raise DraftError("The Codex worker timed out.")
+            failure = "The Codex worker timed out."
+        elif state.get("OOMKilled"):
+            failure = ("Docker reported an out-of-memory kill in the Codex worker. "
+                       "Check worker and host memory before retrying.")
+        elif state["ExitCode"] != 0 or status == "dead":
+            failure = f"Codex exited with code {state['ExitCode']}."
+        return RunEvent("finished", output, failure)
+
+    def create(self, run):
+        self.container = self.runner.create(run)
+
+    def start(self, run):
+        self.container.start()
+
+    def stop(self, run):
+        self.container.stop(timeout=5)
+
+    def cleanup(self, run):
+        container = self.runner.find(run)
+        if container is not None:
+            container.remove(v=True)
+
+    def inspect_heads(self, run):
+        return self.runner.inspect_heads(run)
 
 
 async def process_run(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None:
-    try:
-        await reconcile(queue, runtime, run)
-    except (DraftError, ImplementationError) as exc:
-        await queue.finish(run, error=str(exc))
-        log.warning("Task #%s failed during %s: %s", run.task_id, run.stage, exc)
+    await process_turn(queue, DockerTurn(runtime), run, runtime.settings)
 
 
 async def run_drafting(settings: Settings, store: Store) -> None:
@@ -293,18 +223,6 @@ async def run_drafting(settings: Settings, store: Store) -> None:
             except BlockingIOError:
                 await asyncio.sleep(1)
         await schedule(settings, DraftQueue(store.engine, settings))
-
-
-async def publish_review(settings: Settings, queue: DraftQueue, run_id: str, task_id: int,
-                         result: dict, *, legacy: bool = False) -> None:
-    try:
-        snapshot = await asyncio.to_thread(capture, settings.workspace_root, task_id)
-    except RevisionError as exc:
-        await queue.save_result(run_id, task_id, result, str(exc), None, legacy=legacy)
-        log.warning("Task #%s draft failed validation: %s", task_id, exc)
-    else:
-        await queue.save_result(run_id, task_id, result, None, snapshot, legacy=legacy)
-        log.info("Task #%s draft queued for review", task_id)
 
 
 async def adopt_review(settings: Settings, queue: DraftQueue) -> None:

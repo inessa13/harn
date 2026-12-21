@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-def prepare(source: Path, target: Path, sha: str) -> None:
+def prepare(source: Path, target: Path, sha: str, *, export: Path | None = None) -> None:
     objects = source / ".git/objects"
     if (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
             or objects.resolve(strict=True) != objects or any(target.iterdir())
@@ -20,6 +20,12 @@ def prepare(source: Path, target: Path, sha: str) -> None:
         return subprocess.check_output(["git", *args], cwd=target, env=env, stdin=subprocess.DEVNULL)
 
     git("init", "--template=", "--object-format=" + ("sha256" if len(sha) == 64 else "sha1"))
+    if export is not None:
+        with export.open("wb") as output:
+            subprocess.run(["git", "pack-objects", "--revs", "--stdout"], cwd=target,
+                           env={**env, "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)},
+                           input=(sha + "\n").encode(), stdout=output, timeout=300, check=True)
+        return
     # Run both programs in the new repository. Only the pack producer can see
     # the source objects. No inherited refs, hooks, config or persistent alternates.
     with subprocess.Popen(["git", "pack-objects", "--revs", "--stdout"], cwd=target,
@@ -40,4 +46,9 @@ def prepare(source: Path, target: Path, sha: str) -> None:
 
 
 if __name__ == "__main__":
-    prepare(Path("/source"), Path("/checkout"), sys.argv[1])
+    if sys.argv[2:] == ["export"]:
+        target = Path("/tmp/objects")
+        target.mkdir()
+        prepare(Path("/source"), target, sys.argv[1], export=Path("/output"))
+    else:
+        prepare(Path("/source"), Path("/checkout"), sys.argv[1])

@@ -238,7 +238,7 @@ async def test_damaged_archive_never_launches(store, settings, db_path, tmp_path
     assert "hash" in (await store.task(-42, TOPIC)).failure.reason
 
 
-async def test_hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
+async def hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     bare, _ = remote("git@github.com:team/meta.git", "")
     orphan = write_change(tmp_path / "source", 3)
     files = {p.relative_to(orphan).as_posix(): p.read_bytes() for p in orphan.rglob("*.md")}
@@ -299,7 +299,12 @@ async def test_hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     assert (resumed.task_id, resumed.revision, resumed.spec_commit, resumed.resume_thread) == (3, 2, second[4], thread)
     assert partial.read_text() == "unfinished"
     assert (change / "design.md").read_text() == "Produce a daily report."
-    commit(partial.parent, "report", b"daily")
+    return root, queue, runtime, resumed
+
+
+async def test_hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
+    root, queue, runtime, resumed = await hourly_to_daily(store, settings, db_path, tmp_path, remote, bot)
+    commit(root / "repos/api", "report", b"daily")
     await complete(queue, runtime, resumed, {"changes": "Daily report", "tests": "Passed"})
     assert (await store.task(-42, TOPIC)).state == "VERIFYING"
 

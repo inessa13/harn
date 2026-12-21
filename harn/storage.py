@@ -9,7 +9,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import draft_runs, spec_recordings, verification_runs
+from . import draft_runs, publication_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -56,6 +56,7 @@ class Task:
     implementation: str | None = None
     implementation_notice: str | None = None
     verification: str | None = None
+    publication: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,7 @@ class Store:
                 await draft_runs.migrate(conn, legacy_model)
                 await spec_recordings.migrate(conn)
                 await verification_runs.migrate(conn)
+                await publication_runs.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
@@ -273,7 +275,17 @@ class Store:
                         failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
                         row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
-                        await verification_runs.details(conn, row.implementation_id) if row.implementation_id else None)
+                        await verification_runs.details(conn, row.implementation_id) if row.implementation_id else None,
+                        await publication_runs.details(conn, row.id))
+
+    async def history(self, task_id: int) -> list[str]:
+        async with self.engine.connect() as conn:
+            rows = await conn.exec_driver_sql("""
+                SELECT reply FROM preparation_events WHERE task_id=?
+                UNION ALL SELECT e.reply FROM draft_events e JOIN draft_runs r USING(run_id) WHERE r.task_id=?
+                UNION ALL SELECT reply FROM publication_events WHERE task_id=?
+            """, (task_id, task_id, task_id))
+            return [row.reply for row in rows]
 
     async def record_failure(
         self, task_id: int, stage: str, reason: str, project: str | None = None
@@ -376,6 +388,8 @@ class Store:
                        WHERE id = ?""", (task.id,),
                 )
                 reply = f"Resuming preparation for task #{task.id}."
+            elif task.state == "FAILED" and stage == "PUBLISHING":
+                reply = await publication_runs.retry(conn, task.id)
             elif task.state == "VERIFYING" or (task.state == "FAILED" and stage == "VERIFYING"):
                 reply = await verification_runs.retry(conn, task.id, task.state == "FAILED")
             elif task.state == "IMPLEMENTING":
@@ -398,7 +412,7 @@ class Store:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording, implementation or verification failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording, implementation, verification or publication failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),
@@ -557,6 +571,9 @@ class Store:
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, NULL
+                    FROM publication_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
+                    UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at, NULL
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
@@ -566,9 +583,9 @@ class Store:
                       AND (e.kind != 'retire_card' OR EXISTS (
                           SELECT 1 FROM draft_events card WHERE card.run_id = r.run_id
                           AND card.kind = 'card' AND card.message_id IS NOT NULL))
-                ) ORDER BY next_attempt_at, event, id LIMIT 1
+                ) ORDER BY next_attempt_at, event = 'publication', event, id LIMIT 1
             """,
-                (now, now, now),
+                (now, now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
@@ -577,6 +594,8 @@ class Store:
     async def _schedule_reply(conn: AsyncConnection, reply: PendingReply, timestamp: int | None) -> None:
         if reply.source == "preparation":
             sql = "UPDATE preparation_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "publication":
+            sql = "UPDATE publication_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "command":
             sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
         else:
@@ -611,7 +630,12 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
-            if reply.source not in {"preparation", "command"}:
+            if reply.source == "publication":
+                await conn.exec_driver_sql(
+                    "UPDATE publication_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
+                    (message_id, reply.id),
+                )
+            elif reply.source not in {"preparation", "command"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),

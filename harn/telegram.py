@@ -13,6 +13,7 @@ from aiogram.exceptions import (
     TelegramServerError,
 )
 from aiogram.types import (
+    BotCommand,
     BotCommandScopeChat,
     BufferedInputFile,
     InlineKeyboardButton,
@@ -29,6 +30,8 @@ from .commands import (
     repository_details, repository_page, task_details,
 )
 from .config import Settings
+from .delivery import dispatch
+from .interfaces import Delivery
 from .intake import IncomingMessage, InvalidRequest, TaskRequest
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
@@ -38,9 +41,10 @@ log = logging.getLogger(__name__)
 
 
 async def register_menu(bot: Bot, chat_id: int) -> None:
+    menu = [BotCommand(command=name, description=description) for name, description in COMMANDS]
     while True:
         try:
-            await bot.set_my_commands(commands=COMMANDS, scope=BotCommandScopeChat(chat_id=chat_id))
+            await bot.set_my_commands(commands=menu, scope=BotCommandScopeChat(chat_id=chat_id))
             return
         except TelegramAPIError as exc:
             delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
@@ -258,52 +262,55 @@ async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
             await asyncio.sleep(3)
 
 
-async def deliver_one(bot: Bot, store: Store) -> bool:
-    reply = await store.next_reply(int(time()))
-    if reply is None:
-        return False
+class TelegramNotifier:
+    def __init__(self, bot: Bot, store: Store):
+        self.bot = bot
+        self.store = store
 
-    try:
-        destination = {"chat_id": reply.chat_id}
-        if reply.thread_id != 1:
-            destination["message_thread_id"] = reply.thread_id
-        if reply.source in {"retire", "retire_card"}:
-            revision = await store.revision_delivery(reply.id)
-            keyboard = None
-            if reply.source == "retire_card":
-                keyboard = InlineKeyboardMarkup(inline_keyboard=[[read_button(revision)]])
-            try:
-                await bot.edit_message_reply_markup(chat_id=reply.chat_id, message_id=revision.message_id,
-                                                    reply_markup=keyboard)
-            except TelegramBadRequest as exc:
-                if not any(reason in exc.message.lower() for reason in ("message is not modified", "message to edit not found")):
-                    raise
-            await store.set_next_attempt(reply, None)
-            return True
-        if reply.source == "card":
-            revision = await store.revision_delivery(reply.id)
-            text, keyboard = card(revision)
-            sent = await bot.send_message(**destination, text=text, reply_markup=keyboard,
-                                          link_preview_options=LinkPreviewOptions(is_disabled=True))
-        elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
-            document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
-            sent = await bot.send_document(**destination, document=document)
-        else:
-            if reply.markup:
-                destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
-            sent = await bot.send_message(**destination, text=reply.text)
-    except TelegramAPIError as exc:
-        delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
-        log.warning(
-            "Retrying delivery for reply %s in %s seconds (%s)",
-            reply.id,
-            delay,
-            type(exc).__name__,
-        )
-        await store.set_next_attempt(reply, int(time()) + delay)
-    else:
-        await store.finish_delivery(reply, sent.message_id, int(sent.date.timestamp()))
-    return True
+    async def deliver(self, reply) -> Delivery:
+        bot, store = self.bot, self.store
+        try:
+            destination = {"chat_id": reply.chat_id}
+            if reply.thread_id != 1:
+                destination["message_thread_id"] = reply.thread_id
+            if reply.source in {"retire", "retire_card"}:
+                revision = await store.revision_delivery(reply.id)
+                keyboard = None
+                if reply.source == "retire_card":
+                    keyboard = InlineKeyboardMarkup(inline_keyboard=[[read_button(revision)]])
+                try:
+                    await bot.edit_message_reply_markup(chat_id=reply.chat_id, message_id=revision.message_id,
+                                                        reply_markup=keyboard)
+                except TelegramBadRequest as exc:
+                    if not any(reason in exc.message.lower() for reason in ("message is not modified", "message to edit not found")):
+                        raise
+                return Delivery()
+            if reply.source == "card":
+                revision = await store.revision_delivery(reply.id)
+                text, keyboard = card(revision)
+                sent = await bot.send_message(**destination, text=text, reply_markup=keyboard,
+                                              link_preview_options=LinkPreviewOptions(is_disabled=True))
+            elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
+                document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
+                sent = await bot.send_document(**destination, document=document)
+            else:
+                if reply.markup:
+                    destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
+                sent = await bot.send_message(**destination, text=reply.text)
+        except TelegramAPIError as exc:
+            delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
+            log.warning(
+                "Retrying delivery for reply %s in %s seconds (%s)",
+                reply.id,
+                delay,
+                type(exc).__name__,
+            )
+            return Delivery(retry_after=delay)
+        return Delivery(sent.message_id, int(sent.date.timestamp()))
+
+
+async def deliver_one(bot: Bot, store: Store) -> bool:
+    return await dispatch(store, TelegramNotifier(bot, store), int(time()))
 
 
 async def deliver_replies(bot: Bot, store: Store) -> None:

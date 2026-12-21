@@ -18,7 +18,7 @@ def inspect_checkout(path: Path, branch: str, base: str) -> dict:
         ).decode().rstrip("\n")
 
     metadata = path / ".git"
-    if not metadata.is_dir() or metadata.is_symlink() or (metadata / "commondir").exists():
+    if path.is_symlink() or not metadata.is_dir() or metadata.is_symlink() or (metadata / "commondir").exists():
         return {"error": "Expected an independent checkout."}
     try:
         if git("rev-parse", "--show-toplevel") != str(path.resolve()):
@@ -34,6 +34,10 @@ def inspect_checkout(path: Path, branch: str, base: str) -> dict:
             git("merge-base", "--is-ancestor", base, head)
         except subprocess.CalledProcessError:
             return {"error": "HEAD does not descend from the saved base."}
+        # A worker can mask changes with assume-unchanged or skip-worktree flags.
+        if any(entry and (entry[0].islower() or entry[0] == "S")
+               for entry in git("ls-files", "-v").splitlines()):
+            return {"error": "Index flags hide working tree changes."}
         if git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"):
             return {"error": "Uncommitted changes remain."}
         return {"origin": origin, "sha": head}
@@ -42,6 +46,9 @@ def inspect_checkout(path: Path, branch: str, base: str) -> dict:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[3] == "publication":
+        print(json.dumps(inspect_checkout(Path("/source"), sys.argv[1], sys.argv[2])))
+        sys.exit()
     branch, bases = sys.argv[1:]
     print(json.dumps({alias: inspect_checkout(Path("repos") / alias, branch, sha)
                       for alias, sha in json.loads(bases).items()}))

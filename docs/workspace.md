@@ -94,3 +94,15 @@ For commands that install OS packages using APT, allow only trusted projects in 
 Exit 0 passes. Use exit 75 for temporary setup or dependency failures, including network interruptions. The npm example classifies installation failures as temporary. Reserve exits 126, 127 and signal exits for runtime failures. Ordinary nonzero test exits request a code repair. harn does not classify failures by matching log messages.
 
 Docker rotates JSON logs at 1 MiB with two files. SQLite retains the last 8,192 characters of combined stdout and stderr with a truncation marker and best-effort credential redaction. Restrict database and backup access. Codex gets the diagnostic on repair. Telegram receives only the check identity, outcome and retry instructions. Containers and volumes are removed after the result commits.
+
+## Publish verified branches
+
+Reserve `ai/task-<id>` exclusively for harn in each project. Use separate repositories for deployments that could reuse the same IDs. Grant the orchestrator Git read access and permission to create those branches, plus [API access](staging.md#git-provider-access) to read and open PRs. Keep deployment credentials and the Docker socket out of all worker checkouts. The orchestrator checks all projects offline, exports only the verified commit and its reachable objects and pushes from a fresh bare repository. No code branch is written for an unchanged project.
+
+Inspect an exact branch from a trusted directory with the service Git identity. Set `REMOTE` to the registered Git transport URL and `TASK_ID` to the numeric task ID.
+
+```sh
+git ls-remote --refs -- "$REMOTE" "refs/heads/ai/task-$TASK_ID"
+```
+
+A successful empty result means the ref is absent. A failed lookup means its state is unknown. Compare the entire returned SHA with `/details`. A match skips the write. Any other tip, even an ancestor, stops publication. Ordinary Git push cannot exclude an external writer racing the last check, so enforce exclusive branch ownership. Do not force-push, delete the branch or recreate a confirmed PR to resolve a conflict. Inspect both SHAs and the PR with the repository owner. Once the remote and saved evidence agree, send `/retry` in the original topic. A missing or replaced confirmed PR requires investigation.

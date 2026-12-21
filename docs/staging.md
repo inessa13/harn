@@ -473,3 +473,48 @@ PY
 ```
 
 Record the two repository identities, task and revision, confirmed SHA and permalink, snapshot comparison, source SHA, both branches, PR number and web URL for each run. Confirm exactly one open PR per tuple and identical results after restart. Check the link in the PR description. Exclude credentials, HTTP payloads and environment dumps from the record. Follow the repository owner's cleanup procedure for disposable PRs and branches.
+
+## Upgrade to automatic publication
+
+**Stop before deploying if any waiting task lacks permission to publish.** Starting this release automatically processes every verified task in `PUBLISHING`, including existing tasks. In particular, keep the original MVP-8 acceptance database and workspaces offline during disposable tests. Some of those approvals explicitly require local-only branches. Use a separate deployment with an empty database, separate bot and forum, credentials restricted to disposable repositories and a fresh workspace root.
+
+Stop the orchestrator and back up SQLite with its WAL and the complete workspace tree together. On the old database, inventory the affected tasks and independently check their approvals, destinations and write permissions. Use the read-only `db` helper.
+
+```sh
+db "SELECT t.id,t.thread_id,t.state,q.implementation_id,q.state,s.commit_url
+    FROM tasks t LEFT JOIN verification_requests q ON q.task_id=t.id AND q.state!='superseded'
+    LEFT JOIN spec_recordings s ON s.task_id=t.id AND s.revision=q.revision
+    WHERE t.state IN ('VERIFYING','PUBLISHING','DONE') ORDER BY t.id"
+db "SELECT t.id,b.alias,b.url,b.branch,p.base,p.sha
+    FROM tasks t JOIN verification_requests q ON t.id=q.task_id AND q.state='passed'
+    JOIN verification_projects p USING(implementation_id)
+    JOIN project_bases b ON t.id=b.task_id AND p.alias=b.alias
+    WHERE t.state='PUBLISHING' ORDER BY t.id,p.position"
+```
+
+Confirm [Git access and branch ownership](workspace.md#publish-verified-branches) and [API access](#git-provider-access) for each changed project. On startup only eligible handoffs may publish. Legacy idle `VERIFYING` tasks still require a topic retry. Existing `DONE` tasks stay complete. Inspect the journal after upgrade.
+
+```sh
+db "SELECT b.task_id,b.state,b.attempt,p.alias,p.provider,p.target,p.sha,p.remote_tip,
+           p.phase,p.create_attempt,p.pr_number,p.pr_url,p.error
+    FROM publication_batches b LEFT JOIN publications p USING(task_id)
+    ORDER BY b.task_id,p.rowid"
+```
+
+For rollback stop the orchestrator, preserve the latest database including publication tables, pending notices and workspaces, then start the previous release without a publisher. Retain all remote branches and PRs. Before upgrading again compare each outstanding intent to the exact remote tip and PR identity. Restoring only a pre-push snapshot loses the journal of accepted writes. On forward recovery let the publisher reconcile active operations and use the original topic's `/retry` only for failed ones.
+
+### Mixed-provider publication acceptance
+
+Use the isolated deployment described above. Keep all test branches and PRs disposable. Set GitHub `api` to `develop` and omit `target_branch` for Bitbucket `ui`. Keep a daily-only source fixture and an independent UI test that checks a required label after a clean checkout. Record the initial branch names and base SHAs. Start with the Bitbucket PR token unavailable so the second lookup will fail predictably.
+
+1. Open a new dedicated topic. Submit both lines together.
+
+   ```text
+   repos: api, ui
+   Add an hourly report to the API and UI. Ask which timezone to use before drafting. During implementation check the source data granularity. If it lacks hourly observations, pause and ask for a revised requirement. For this disposable test, make the first UI implementation omit the required label and repair it only after the independent check reports it. Commit locally and leave publication to harn.
+   ```
+
+2. Reply to the current question with `UTC`. Review and approve v1. Compare the confirmed snapshot with the approved archive using the [snapshot procedure](#disposable-recording-and-pr-checks). Confirm implementation asks about daily totals in the same topic. Reply directly with `A daily report works`. Check that the same Codex thread drafts v2. Verify a stale approval and an unauthorized account cannot approve it. Check that implementation waits until **Approve v2** and a distinct confirmed commit. Compare both approved archives to their respective trees and save the v2 permalink.
+3. Confirm the second independent check fails on the intended defect. Check both remote refs with the [exact tip command](workspace.md#publish-verified-branches) and expect successful empty output. Send `/retry` once. Check the same thread receives the saved log, corrects the label under v2 and both new SHAs pass without another approval.
+4. After the first PR opens, check its link in the failure notice and the Bitbucket lookup diagnostic. Stop the orchestrator, restore Bitbucket API access and restart. Verify `FAILED` and the first PR survive. Send `/retry` in the topic. Compare both journal rows with the provider web pages and exact remote tips. Expect one open PR per project, the saved targets, approved v2 link in both descriptions, and both SHAs, passes and links in the `DONE` summary. Confirm neither implementation nor check counts grew during publication retry.
+5. For a separate disposable run, stop the publisher after the provider accepts creation and before the PR is saved locally. Use a test adapter that drops that one response after forwarding the real request if timing is unreliable. Restart and check that lookup recovers the same PR number and URL without a duplicate POST. For another run, seed the second task branch with a different commit before verification finishes. Confirm the first link, both full conflict SHAs and the unchanged remote tip. Preserve the test record without credentials and follow each repository owner's cleanup procedure. Leave merging to the team.

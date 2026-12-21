@@ -1,19 +1,23 @@
 import json
-
-from aiogram.types import BotCommand
+from typing import NamedTuple
 
 from .catalog import project_url
 from .storage import DRAFTING_NOTICE, Task
 
 
+class Command(NamedTuple):
+    command: str
+    description: str
+
+
 COMMANDS = [
-    BotCommand(command="help", description="Show commands and how to register a task"),
-    BotCommand(command="repos", description="List repository aliases. Type /repos+ for all settings."),
-    BotCommand(command="status", description="Show this topic's task ID and state"),
-    BotCommand(command="details", description="Show this topic's task details"),
-    BotCommand(command="retry", description="Retry preparation, drafting, recording, implementation or verification in this topic"),
-    BotCommand(command="model", description="Show the forum model or choose it in General"),
-    BotCommand(command="clearchat", description="Clear recent tracked messages in this topic"),
+    Command(command="help", description="Show commands and how to register a task"),
+    Command(command="repos", description="List repository aliases. Type /repos+ for all settings."),
+    Command(command="status", description="Show this topic's task ID and state"),
+    Command(command="details", description="Show this topic's task details"),
+    Command(command="retry", description="Retry preparation, drafting, recording, implementation, verification or publication"),
+    Command(command="model", description="Show the forum model or choose it in General"),
+    Command(command="clearchat", description="Clear recent tracked messages in this topic"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
@@ -28,6 +32,7 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "Use /retry to start verification for tasks left in VERIFYING before the upgrade. "
     "After a failure, check /details and send /retry in the same topic. "
     "For a defect, /retry resumes implementation. For an infrastructure failure, it repeats the interrupted check. "
+    "After a publication failure, /retry resumes publication only and keeps confirmed PRs. "
     "Reply to the current clarification message to continue drafting. "
     "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Any allowlisted member can use /clearchat in a dedicated topic. "
@@ -131,6 +136,8 @@ def task_details(task: Task) -> str:
         fields.append(task.verification)
     elif task.state == "VERIFYING":
         fields.append("Use /retry in this topic to start independent verification.")
+    if task.publication:
+        fields.append(task.publication)
     if task.state == "FAILED" and task.failure:
         fields.extend(["\nLatest execution failure", f"Stage: {task.failure.stage}"])
         if task.failure.project is not None:

@@ -9,8 +9,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
-| `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs and independent outcomes when available. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
-| `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation or verification. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
+| `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
+| `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
 
@@ -48,8 +48,16 @@ At `VERIFYING`, check the implementation notice or `/details` for the agent's te
 Use `/status` for the current state. In `/details`, **Agent tests** comes from Codex. **Independent verification** shows each saved SHA in registration order with its progress and available exit code. The implementation notice records the earlier handoff. Topic notices and details omit raw logs.
 
 - **FAILED during VERIFYING** identifies the project, check, reason and next action. For a test defect, `/retry` resumes `IMPLEMENTING` in the saved session with the diagnostic log. A repair keeps the approval and starts fresh checks for every project. For a timeout, dependency interruption or missing container, `/retry` resumes `VERIFYING` at that project and retains earlier passes. Repeated commands cannot queue a second active check.
-- **PUBLISHING** means every SHA passed and at least one project changed. This release leaves all branches local and creates no pull requests.
+- **PUBLISHING** means every SHA passed and at least one project changed. harn validates all checkouts before pushing any branch, then publishes changed repositories in registration order.
 - **DONE** with “No changes required” includes the saved rationale, every base SHA and its passing result. Delivery resumes after a restart without repeating checks.
+
+## Follow publication
+
+`/status` reports the saved state even if the provider is unavailable. `/details` lists each verified SHA and check result, the recorded revision link and each project's target, phase and PR link when confirmed. For example, `api → main: confirmed` is followed by the PR link. An unchanged project appears as `ui → main: unchanged`.
+
+If one publication fails, the topic receives the available PR links, affected alias, operation and reason. For a branch conflict, compare both full SHAs before taking action. For an uncertain PR creation, check the provider for an existing PR. After correcting the issue, send `/retry` once in the original topic. The bot acknowledges with a message such as `Task #3 · PUBLISHING · Resuming publication.` It checks the existing results and continues unfinished work. No Codex run, check or fresh approval is scheduled. Repeated commands during publication or after completion report the current state.
+
+A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. Review and merge on the provider.
 
 ## Verify approval in a test forum
 

@@ -1,36 +1,13 @@
 """Authenticated, single-attempt requests to a fixed provider API."""
 
 import re
-from enum import StrEnum
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from .config import Settings
 from .git_urls import Host
-
-
-class Failure(StrEnum):
-    CREDENTIALS = "missing API credentials"
-    DENIED = "access denied or repository unavailable"
-    THROTTLED = "rate limit exceeded"
-    CONFLICT = "validation or duplicate conflict"
-    TRANSPORT = "API unavailable"
-    MALFORMED = "invalid API response"
-    AMBIGUOUS = "multiple matching pull requests"
-    UNCERTAIN = "unknown creation outcome"
-
-
-class ProviderError(Exception):
-    def __init__(self, host: Host, operation: str, kind: Failure,
-                 status: int | None = None, retry_after: int | None = None):
-        self.host = host
-        self.operation = operation
-        self.kind = kind
-        self.status = status
-        self.retry_after = retry_after
-        suffix = f" (HTTP {status})" if status else ""
-        super().__init__(f"{host} {operation}: {kind}{suffix}.")
+from .interfaces import Failure, ProviderError
 
 
 def api_client(host: Host, operation: str, settings: Settings | None,

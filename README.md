@@ -1,12 +1,14 @@
 # harn
 
-harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the recorded revision and runs tests. harn independently verifies every local commit in a fresh Docker checkout. The MVP specification covers GitHub.com and Bitbucket Cloud.
+harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the recorded revision and runs tests. harn independently verifies every local commit in a fresh Docker checkout. After all checks pass, harn pushes each changed project’s verified commit and opens or reuses a pull request on GitHub.com or Bitbucket Cloud. Each PR links to the approved specification. The team decides when to merge.
 
 ## Meta-repository
 
 The harn project's meta-repository is [selfmeta on Bitbucket](https://bitbucket.org/davo/selfmeta).
 
 Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The orchestrator reads project aliases, repository URLs, target branches and verification settings from `projects.toml` at the root of the selected branch. The recorder commits approved specifications to that branch. The orchestrator's Git identity needs direct write access to it.
+
+**Before upgrading**, [inventory waiting publications](docs/staging.md#upgrade-to-automatic-publication). Startup automatically processes existing `PUBLISHING` tasks.
 
 Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Pre-pull the [verification images](docs/workspace.md#independent-verification) on the worker host. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
 
@@ -50,9 +52,9 @@ docker compose logs -f harn
 | `HARN_DOCKER_SOCKET` | Absolute host path of the Docker socket used by Compose. Defaults to `/var/run/docker.sock`. For rootless Docker, use the daemon user's socket, typically `/run/user/<uid>/docker.sock`. [Socket configuration](docs/drafting.md#rootless-docker) |
 | `HARN_WORKSPACE_ROOT` | Persistent host directory for task workspaces. Defaults to `/opt/agent-workspaces`. Create it before startup and grant the container process read, write and directory traversal permissions. |
 
-Configure API access independently for the hosts where you need PR operations. Only the orchestrator receives these values. Keep them outside Git URLs and the catalog. Git read access for preparation and write access for recording are separate. The adapters do not publish tasks automatically. [Provider checks](docs/staging.md#git-provider-access)
+Configure API access independently for the hosts where you need PR operations. Only the orchestrator receives these values. Keep them outside Git URLs and the catalog. Configure Git separately for preparation, specification recording and [task branch writes](docs/workspace.md#publish-verified-branches). [Provider checks](docs/staging.md#git-provider-access)
 
-harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. Deployments using only public GitHub repositories over HTTPS can leave both path settings empty. [Workspace configuration](docs/workspace.md)
+harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. HTTPS-only deployments can leave both path settings empty when the service has a Git credential helper for writes. [Workspace configuration](docs/workspace.md)
 
 The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Alongside SQLite, harn keeps a Git copy for each meta-repository URL and branch selection. It fetches before each catalog read and keeps the last successfully parsed revision across service restarts. If fetching or parsing fails, harn logs a warning and uses that revision when available. Compose mounts the host workspace directory at `/var/lib/harn-workspaces`. Keep both storage locations when recreating the service. Run one instance per database and workspace root. The restart policy is `unless-stopped`.
 
