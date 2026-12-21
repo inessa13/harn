@@ -387,8 +387,27 @@ Expect #3 and #4 to remain waiting with no attempts. A new handoff shows a queue
 
 ### Accept verification on staging
 
-1. Check the saved images and commands in `project_bases`. Pre-pull the images on the host. Compare both idle tasks with their original topics using `/status` and `/details`. Send `/retry` in #3's topic only. Repeat it and confirm one sequence. Match the “No changes required” notice to the saved rationale and two passing base SHAs. Confirm #4 still has no request. Then send `/retry` in #4's own topic. Match its two local heads to the attempts. Compare `git ls-remote --heads <remote> refs/heads/ai/task-<id>` before and after for each project using its configured read identity. Expect no new remote refs or PRs.
+1. Check the saved images and commands in `project_bases`. Pre-pull the images on the host. Compare both idle tasks with their original topics using `/status` and `/details`. Send `/retry` in #3's topic only. Confirm one sequence. To test duplicate handling, optionally repeat the command while a check is running. Match the “No changes required” notice to the saved rationale and two passing base SHAs. Confirm #4 still has no request. Then send `/retry` in #4's own topic. Match its two local heads to the attempts. Compare `git ls-remote --heads <remote> refs/heads/ai/task-<id>` before and after for each project using its configured read identity. Expect no new remote refs or PRs.
 2. In separate disposable topics register two projects with one change, both changes and neither changed. Verify automatic scheduling. Expect `PUBLISHING` for changed tasks and justified `DONE` for unchanged tasks only after both checks pass.
 3. Use a second-project test fixture that fails in a fresh checkout. Check `FAILED`, the alias, check and repair instruction. Inspect the retained log locally. Send `/retry`, verify the failed run ID in the new implementation input, the same thread and recorded approval, and two fresh passing checks after the fix. Check both branches remain local.
 4. Use a slow check and restart only `harn` during execution. Stop it again while another check exits and restart after exit. Compare run IDs, deadlines, exit codes and one result per run. With the service stopped, remove only a disposable launched check container after confirming its `harn.verification.run` label matches the journal. On restart expect an infrastructure failure. Retry and compare the new attempt ID with the interrupted one. The earlier passing project must retain its run ID.
 5. Inspect pending `draft_events` with kinds starting with `verification-`. Confirm delivery to the original topic, cleanup of the corresponding `harn-verify-<run_id>` container, network and volume and the helper with suffix `-checkout`. No verification attempt should require model credentials.
+
+### MVP-8 acceptance record
+
+The staged build uses `/opt/harn/mvp-8-e03d77b/compose.yaml` and image `harn-acceptance:mvp8`. Its application modules match `9a4468f`, which adds opt-in package installation on top of `e03d77b`. Before switching back to the checkout's Compose file, set `HARN_VERIFICATION_PACKAGE_PROJECTS=["davo-tools"]` in the deployment environment. The saved command installs system packages with APT. The release directory sets this value only for the staged build.
+
+The paired backup in `/opt/harn/pre-mvp8-20261219-203528-2RHB` predates verification. It contains SQLite, the task workspaces and the pre-upgrade image IDs. Both service starts preserved tasks #3 and #4 in `VERIFYING` with zero requests.
+
+On December 21, 2026 a single `/retry` in topic 184 started #3 under recorded revision v3. Both checks passed on their saved bases in one attempt each. `davo-tools` ran 900 tests at `158c653e852d43d98da9fdc8825eec5e77be6f91` and `personal_site` ran 382 at `3f11b0617023f0be086c416235c57d4cf8667372`. The delivered `DONE` notice (message 256) matched the saved rationale and both passing results. Task #4 still had no verification request. Neither remote returned a task branch for #3 or #4.
+
+A separate scheduler on the staging host used a disposable database, two local repositories and a simulated Telegram update. It retained the first check across a scheduler restart, recorded the removed second check as an infrastructure failure and resumed only that check on `/retry`. The replacement exited with the scheduler stopped. Recovery persisted both passes exactly once and cleaned all three attempts.
+
+The next `/retry` in topic 234 started #4 under recorded revision v1. The orchestrator restarted during the first check. Its container ID, run ID and deadline stayed unchanged. The second container exited with code 0 while the orchestrator was stopped. Its journal entry still showed `launched` and `cleaned=0` before restart. The bot collected that result once and delivered message 263 in `PUBLISHING`. Both local `ai/task-4` heads matched the saved and verified commits.
+
+| Project | Verified SHA for #4 | Tests passed |
+| --- | --- | ---: |
+| davo-tools | `3f5113194d22b165a412c73c1405edc9ee734138` | 903 |
+| personal_site | `79e12a08354b66fa940c05fe4e0f2e06494490df` | 385 |
+
+The staging journal contained exactly four cleaned verification runs and two delivered outcome notices across #3 and #4. Both remote repositories still had no `ai/task-3` or `ai/task-4` branch.
