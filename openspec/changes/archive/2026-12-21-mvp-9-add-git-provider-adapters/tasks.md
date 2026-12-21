@@ -23,5 +23,10 @@
 ## 4. Verify provider compatibility
 
 - [x] 4.1 Run `uv run --locked pytest -v` and `openspec validate --all --strict`. Confirm both adapter contract suites and existing catalog, preparation and recording tests pass.
+
+### Live checks skipped by decision on 2026-12-21
+
+The project owner accepted the automated tests as sufficient for MVP-9. Checks 4.2 and 4.3 remain unchecked because neither procedure was run against live providers.
+
 - [ ] 4.2 On disposable branches on each host, record an approved snapshot using that host as the meta-repository. Compare paths and bytes to the saved archive, verify the permanent link and confirm recovery retains one commit.
 - [ ] 4.3 Push a disposable source branch using standard Git on each provider. Open one test PR through each adapter, restart the client and repeat lookup. Confirm the same number, URL, branches and approved specification link and exactly one PR per tuple.
