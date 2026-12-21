@@ -8,6 +8,8 @@ For Git access, catalog settings, preparation recovery, independent verification
 
 For worker mounts, model access and upgrade behavior, see the [Codex runtime](drafting.md).
 
+All [merges into `master`](releases.md#merge-into-master) must use `git merge --no-ff`.
+
 See [staging deployments and rollbacks](releases.md) for GitHub Actions, Telegram release history, recovery and onboarding another repository.
 
 The [test server guide](staging.md) lists the SSH connection, active Compose configuration, database, workspaces and Telegram acceptance steps.

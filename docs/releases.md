@@ -1,5 +1,21 @@
 # Staging deployments and rollbacks
 
+## Merge into master
+
+**Every merge into `master` must use `git merge --no-ff`**, even when a fast-forward is possible. This keeps a separate merge commit for each integration. On GitHub, select **Create a merge commit**. Squash merges, rebase merges and direct pushes of development commits to `master` bypass this rule.
+
+To merge the published `develop` branch from a clean checkout, first check that local `master` matches `origin/master` after fetching.
+
+```sh
+git fetch origin
+git switch master
+git status -sb
+git merge --no-ff origin/develop
+git push origin master
+```
+
+Deploy the resulting merge commit through Actions when ready.
+
 ## Deploy harn
 
 1. Check [waiting publications](staging.md#upgrade-to-automatic-publication) on the server. Startup can push branches and open pull requests for earlier verified tasks. The operator checks this before deploying, including before a Telegram rollback.
@@ -20,12 +36,30 @@ Set these Actions secrets in harn’s existing `ssd-agent-1` environment. The jo
 | Secret | Value |
 | --- | --- |
 | `DEPLOY_HOST` | Server hostname or address |
-| `DEPLOY_USER` | SSH user with Docker and checkout access |
+| `DEPLOY_USER` | SSH user with Docker access and write access to the checkout and its `.git` directory (currently `deployer`) |
 | `DEPLOY_PATH` | `/opt/harn/harn` |
 | `DEPLOY_SSH_KEY` | Private client key authorized on the server |
 | `DEPLOY_KNOWN_HOSTS` | Verified server host key prefixed with the exact host from `DEPLOY_HOST` |
 
-Through an already trusted connection run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Combine the host with the key type and public key, for example `your-server-host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...`. SSH uses `StrictHostKeyChecking=yes`. The server must accept SSH on TCP port 22 from the Actions runner. A connection timeout happens before authentication. Check the current server address, routing and firewall rules for the runner. A successful connection from a workstation only confirms access from that workstation. The workflow uses the built-in `GITHUB_TOKEN` with Contents read and Deployments write. Application secrets stay on the server.
+Through an already trusted connection run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Combine the host with the key type and public key, for example `your-server-host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...`. SSH uses `StrictHostKeyChecking=yes`. The workflow uses the built-in `GITHUB_TOKEN` with Contents read and Deployments write. Application secrets stay on the server.
+
+### Temporary SSH access on EC2
+
+Create a dedicated security group in the instance VPC. Leave its inbound and outbound rules empty and **keep the instance's existing groups attached**. Attach the new group only to the staging instance. Set these environment variables under **Settings → Environments → ssd-agent-1**.
+
+| Variable | Value |
+| --- | --- |
+| `AWS_REGION` | Region of the instance and security group |
+| `AWS_SECURITY_GROUP_ID` | ID of the dedicated group |
+| `AWS_ROLE_ARN` | ARN of the IAM role for GitHub Actions |
+
+Use [GitHub OIDC for AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws). Both workflows request `id-token: write` and exchange the token for temporary AWS credentials. In IAM, trust `token.actions.githubusercontent.com` with audience `sts.amazonaws.com` and the exact subject for this repository and environment. Limit the environment's deployment branches to `master`. Grant `ec2:AuthorizeSecurityGroupIngress` and `ec2:RevokeSecurityGroupIngress` on the dedicated security group ARN and `ec2:DescribeSecurityGroupRules` on `*`. Keep permanent rules in separate groups. The role can modify any inbound rule in the dedicated group.
+
+The runner uses its public IPv4 address from `checkip.amazonaws.com` to request TCP 22 for a single `/32`. It records `harn-deploy:<repository ID>:<run ID>:<attempt>` in the rule description, then revokes the rule by ID after SSH finishes and checks for removal. On failure or cancellation, **Recover deployment SSH access rules** checks the same attempt independently. Each serialized deployment also clears matching leftovers before opening access. Reserve this description format for the workflow.
+
+If AWS authentication fails, check the role trust policy and environment variables. If SSH times out, verify the public host, VPC routing and security group attachment. If cleanup fails, inspect the dedicated group's inbound rules in EC2 and remove the temporary rule matching the affected attempt. AWS does not expire these rules automatically.
+
+### Bot credentials
 
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 
