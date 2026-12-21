@@ -25,7 +25,7 @@ Set these Actions secrets in harn’s existing `ssd-agent-1` environment. The jo
 | `DEPLOY_SSH_KEY` | Private client key authorized on the server |
 | `DEPLOY_KNOWN_HOSTS` | Verified server host key prefixed with the exact host from `DEPLOY_HOST` |
 
-Through an already trusted connection run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Combine the host with the key type and public key, for example `your-server-host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...`. SSH uses `StrictHostKeyChecking=yes`. The workflow uses the built-in `GITHUB_TOKEN` with Contents read and Deployments write. Application secrets stay on the server.
+Through an already trusted connection run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Combine the host with the key type and public key, for example `your-server-host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...`. SSH uses `StrictHostKeyChecking=yes`. The server must accept SSH on TCP port 22 from the Actions runner. A connection timeout happens before authentication. Check the current server address, routing and firewall rules for the runner. A successful connection from a workstation only confirms access from that workstation. The workflow uses the built-in `GITHUB_TOKEN` with Contents read and Deployments write. Application secrets stay on the server.
 
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 

@@ -47,6 +47,14 @@ jobs:
           umask 077
           printf '%s\n' "$SSH_KEY" > "$RUNNER_TEMP/key"
           printf '%s\n' "$HOST_KEYS" > "$RUNNER_TEMP/hosts"
+          if ! ssh-keygen -F "$DEPLOY_HOST" -f "$RUNNER_TEMP/hosts" >/dev/null; then
+            echo "::error::DEPLOY_KNOWN_HOSTS has no entry for DEPLOY_HOST."
+            exit 1
+          fi
+          if ! ssh-keygen -y -P '' -f "$RUNNER_TEMP/key" >/dev/null; then
+            echo "::error::DEPLOY_SSH_KEY must be a readable non-interactive SSH private key."
+            exit 1
+          fi
           cat > "$RUNNER_TEMP/remote" <<'REMOTE'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -55,6 +63,7 @@ jobs:
           [[ $2 != *$'\n'* && $2 != *$'\r'* ]]
           arg=$(printf '%s' "$2" | base64 -w0)
           exec ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" \
             -- "$DEPLOY_USER@$DEPLOY_HOST" "bash -s -- $1 '$DEPLOY_PATH' \"\$(echo '$arg' | base64 -d)\"" < scripts/deploy.sh
           REMOTE
