@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 CHECK_SECONDS = 1800
 LABEL = "harn.verification.run"
 LIMIT = 8192
+# APT switches to _apt for downloads and dpkg manages file ownership and modes.
+PACKAGE_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
 
 
 def diagnostic(output: bytes, token: str) -> str:
@@ -85,10 +87,12 @@ class VerificationRuntime:
             network = name
             image = check.image
             entry, command = "/bin/sh", ["-c", check.command]
+        install_packages = not helper and check.alias in self.settings.verification_package_projects
         return client.containers.create(
             image, command, entrypoint=entry, working_dir="/checkout", name=name, labels=labels,
             mounts=mounts, network_mode=network, use_config_proxy=False, detach=True, auto_remove=False,
-            user="0:0", cap_drop=["ALL"], security_opt=["no-new-privileges"], read_only=helper,
+            user="0:0", cap_drop=["ALL"], cap_add=PACKAGE_CAPABILITIES if install_packages else [],
+            security_opt=["no-new-privileges"], read_only=helper,
             mem_limit=self.settings.implementation_memory_mib * 1024**2, pids_limit=256,
             nano_cpus=1_000_000_000, log_config=LogConfig(type="json-file", config={"max-size": "1m", "max-file": "2"}),
         )

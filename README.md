@@ -42,7 +42,8 @@ docker compose logs -f harn
 | `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |
 | `OPENAI_API_KEY` | Project API key used by the internal model proxy. |
 | `HARN_DRAFT_MODEL` | Responses API model accessible to the project, default `gpt-5.5`. |
-| `HARN_IMPLEMENTATION_MEMORY_MIB` | Memory limit for each implementation worker in MiB, default 768. |
+| `HARN_IMPLEMENTATION_MEMORY_MIB` | Memory limit for each implementation and verification container in MiB, default 768. |
+| `HARN_VERIFICATION_PACKAGE_PROJECTS` | JSON array of trusted aliases that [install OS packages](docs/workspace.md#independent-verification) during verification. Defaults to `[]`. |
 | `HARN_DOCKER_SOCKET` | Absolute host path of the Docker socket used by Compose. Defaults to `/var/run/docker.sock`. For rootless Docker, use the daemon user's socket, typically `/run/user/<uid>/docker.sock`. [Socket configuration](docs/drafting.md#rootless-docker) |
 | `HARN_WORKSPACE_ROOT` | Persistent host directory for task workspaces. Defaults to `/opt/agent-workspaces`. Create it before startup and grant the container process read, write and directory traversal permissions. |
 

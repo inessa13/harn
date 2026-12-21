@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     worker_network: str = "harn_drafting"
     implementation_network: str = "harn_implementation"
     implementation_memory_mib: Annotated[int, Field(ge=6)] = 768
+    verification_package_projects: frozenset[str] = frozenset()
     worker_image: str = "harn-drafting:local"
     draft_model: ModelId = DEFAULT_DRAFT_MODEL
     draft_models: Annotated[tuple[ModelId, ...] | None, NoDecode, BeforeValidator(decode_models)] = None
@@ -84,6 +85,7 @@ _SETTING_HINTS = {
     "meta_repo_branch": "Set a Git branch name or leave it blank for the remote HEAD.",
     "workspace_root": "Set a writable directory for task workspaces in .env.",
     "implementation_memory_mib": "Set a worker memory limit in MiB, at least 6.",
+    "verification_package_projects": "Set HARN_VERIFICATION_PACKAGE_PROJECTS to a JSON array of trusted project aliases.",
     "draft_model": "Set a model ID enabled for the deployment project.",
     "draft_models": "Set a JSON array of unique model IDs containing HARN_DRAFT_MODEL, or leave it blank.",
     "database_path": "Set the path to the SQLite database file in .env.",

@@ -22,6 +22,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.skipif(
 async def test_independent_checks(settings, store, tmp_path, open_store, db_path):
     await recorded_task(store, settings, db_path)
     root = await projects(store, settings, tmp_path)
+    settings.verification_package_projects = frozenset({'api'})
     script = """
         set -eu
         test "$PWD" = /checkout
@@ -71,13 +72,17 @@ class Check(unittest.TestCase):
                 assert check.state == "launched", (await store.task(-42, 55))
                 container = client.containers.get(name)
                 assert container.status == "created"
-                assert not container.attrs["HostConfig"]["AutoRemove"]
+                host = container.attrs["HostConfig"]
+                assert not host["AutoRemove"] and host["CapDrop"] == ["ALL"]
+                expected_caps = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"} if alias == "api" else set()
+                assert {cap.removeprefix("CAP_") for cap in host["CapAdd"] or []} == expected_caps
                 assert list(container.attrs["NetworkSettings"]["Networks"]) == [name]
                 mount, = container.attrs["Mounts"]
                 assert mount["Type"] == "volume" and mount["RW"] and mount["Destination"] == "/checkout"
                 volumes.add(mount["Name"])
                 helper = client.containers.get(name + "-checkout")
                 assert helper.attrs["HostConfig"]["NetworkMode"] == "none"
+                assert not helper.attrs["HostConfig"]["CapAdd"]
                 assert any(m["Destination"] == "/source" and not m["RW"] for m in helper.attrs["Mounts"])
                 # Lose the scheduler before start, while running and after exit.
                 for phase in ("created", "running", "exited"):
