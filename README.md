@@ -38,6 +38,9 @@ docker compose logs -f harn
 | `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can register tasks and issue commands. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |
 | `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@ssh.bitbucket.org:davo/selfmeta.git` or `ssh://git@ssh.bitbucket.org/davo/selfmeta.git`. |
 | `HARN_META_REPO_BRANCH` | Meta-repository branch, for example `develop` for selfmeta. Leave it empty or unset to follow the remote HEAD. |
+| `HARN_GITHUB_TOKEN` | Optional GitHub token with Pull requests read and write permissions on the selected repositories. |
+| `HARN_BITBUCKET_EMAIL` | Optional Atlassian account email for Bitbucket Cloud API authentication. |
+| `HARN_BITBUCKET_API_TOKEN` | Bitbucket API token paired with the email. Grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket` for lookup and creation. |
 | `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
 | `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |
 | `OPENAI_API_KEY` | Project API key used by the internal model proxy. |
@@ -46,6 +49,8 @@ docker compose logs -f harn
 | `HARN_VERIFICATION_PACKAGE_PROJECTS` | JSON array of trusted aliases that [install OS packages](docs/workspace.md#independent-verification) during verification. Defaults to `[]`. |
 | `HARN_DOCKER_SOCKET` | Absolute host path of the Docker socket used by Compose. Defaults to `/var/run/docker.sock`. For rootless Docker, use the daemon user's socket, typically `/run/user/<uid>/docker.sock`. [Socket configuration](docs/drafting.md#rootless-docker) |
 | `HARN_WORKSPACE_ROOT` | Persistent host directory for task workspaces. Defaults to `/opt/agent-workspaces`. Create it before startup and grant the container process read, write and directory traversal permissions. |
+
+Configure API access independently for the hosts where you need PR operations. Only the orchestrator receives these values. Keep them outside Git URLs and the catalog. Git read access for preparation and write access for recording are separate. The adapters do not publish tasks automatically. [Provider checks](docs/staging.md#git-provider-access)
 
 harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. Deployments using only public GitHub repositories over HTTPS can leave both path settings empty. [Workspace configuration](docs/workspace.md)
 

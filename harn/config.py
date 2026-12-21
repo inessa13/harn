@@ -16,6 +16,8 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict, SettingsError
 
+from .git_urls import credential_free_url
+
 
 RepositoryUrl = Annotated[
     AnyUrl, UrlConstraints(allowed_schemes=["https", "ssh"], host_required=True)
@@ -49,10 +51,13 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    github_token: SecretStr = SecretStr("")
+    bitbucket_email: SecretStr = SecretStr("")
+    bitbucket_api_token: SecretStr = SecretStr("")
     bot_token: Annotated[SecretStr, Field(min_length=1)]
     chat_id: NegativeInt
     allowed_user_ids: Annotated[frozenset[PositiveInt], Field(min_length=1)]
-    meta_repo_url: RepositoryUrl | ScpRepository
+    meta_repo_url: Annotated[RepositoryUrl | ScpRepository, BeforeValidator(lambda url: credential_free_url(str(url)))]
     meta_repo_branch: str = ""
     workspace_root: Path = Path("/opt/agent-workspaces")
     host_workspace_root: Path | None = None
@@ -79,6 +84,9 @@ class Settings(BaseSettings):
 
 _SETTING_HINTS = {
     "allowed_user_ids": "Set at least one Telegram user ID in .env, for example [123456789].",
+    "github_token": "Set the GitHub PR token or leave it empty.",
+    "bitbucket_email": "Set the Atlassian account email or leave it empty.",
+    "bitbucket_api_token": "Set the Bitbucket PR token or leave it empty.",
     "bot_token": "Set the Telegram bot token from @BotFather in .env.",
     "chat_id": "Set the forum group's negative numeric chat ID in .env.",
     "meta_repo_url": "Set the meta-repository's HTTPS or SSH URL in .env.",

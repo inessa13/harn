@@ -1,13 +1,13 @@
 import fcntl
 import hashlib
 import logging
-import os
 import subprocess
 import tomllib
 from pathlib import Path
 
 from .config import Settings
-from .git_urls import git_remote_url
+from .git_transport import git_environment
+from .git_urls import Repository, credential_free_url
 
 
 log = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ def _git(repo: Path, command: str, *args: str) -> bytes:
     try:
         result = subprocess.run(
             ["git", "--git-dir", str(repo), command, *args],
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            env=git_environment(),
             check=True, timeout=60, capture_output=True,
         )
     except subprocess.CalledProcessError as exc:
@@ -58,7 +58,7 @@ def load_catalog(settings: Settings) -> dict[str, dict]:
                     _git(repo, "init", "--bare")
                 if branch:
                     _git(repo, "check-ref-format", ref)
-                _git(repo, "fetch", "--depth=1", "--no-tags", "--", git_remote_url(url), ref)
+                _git(repo, "fetch", "--depth=1", "--no-tags", "--", Repository.parse(url).remote, ref)
                 sha = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode("ascii").strip()
                 projects = _read_projects(repo, sha)
                 _git(repo, "update-ref", LAST_GOOD, sha)
@@ -73,4 +73,9 @@ def load_catalog(settings: Settings) -> dict[str, dict]:
 
 def project_url(entry: dict) -> str | None:
     url = entry.get("url")
-    return url.strip() if isinstance(url, str) and url.strip() else None
+    if isinstance(url, str) and url.strip():
+        try:
+            return credential_free_url(url.strip())
+        except ValueError:
+            return None
+    return None

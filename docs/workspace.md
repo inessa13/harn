@@ -19,6 +19,15 @@ verification_image = "node:22-bookworm-slim"
 verification_command = "npm ci || exit 75; npm test"
 ```
 
+harn selects the provider separately for each project and for the meta-repository. HTTPS page URLs, `ssh://git@host/owner/repo.git` and `git@host:owner/repo.git` identify the same repository. Identity comparison ignores case, a trailing slash and an optional `.git` suffix. Only the two path components are allowed. Embedded HTTPS credentials, custom ports, query strings and unsupported hosts are rejected.
+
+| Registered address | Identity | Permanent link for a full commit SHA |
+| --- | --- | --- |
+| `https://github.com/example/api` | GitHub `example/api` | `https://github.com/example/api/commit/<sha>` |
+| `git@ssh.bitbucket.org:example/ui.git` | Bitbucket Cloud `example/ui` | `https://bitbucket.org/example/ui/commits/<sha>` |
+
+A retry compares identities and reuses the saved branch and SHA even if the remote default has changed. Recording uses the meta-repository's link after confirming the remote tree. Preparation and recording use Git without PR API credentials.
+
 An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. Keep credentials out of repository URLs. For GitHub, use an SSH URL or configure a credential helper inside the service for private HTTPS repositories.
 
 For Bitbucket Cloud, harn opens HTTPS repository URLs over SSH for both catalog reads and task preparation. For example, it opens `https://bitbucket.org/davo/personal_site` as `git@ssh.bitbucket.org:davo/personal_site.git`. The key at `HARN_SSH_KEY_PATH` needs read access to each repository. The file at `HARN_SSH_KNOWN_HOSTS_PATH` must contain a verified host key for `ssh.bitbucket.org` (port 22). When upgrading, check the entry for that exact hostname against the published fingerprints. [Bitbucket Cloud SSH host keys](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)

@@ -1,117 +1,25 @@
 """Create and verify the persistent files handed to specification drafting."""
 
 import os
-import re
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 
-from .git_urls import git_remote_url
+from .git_providers import provider_for
+from .git_transport import Branch, WorkspaceError, git
+from .git_urls import Repository
 from .storage import ProjectBase
 
 
-class WorkspaceError(Exception):
-    pass
-
-
-def repository_identity(url: str) -> tuple[str, str]:
-    # Accept the provider's page URL or its credential-free SSH clone address.
-    match = re.fullmatch(
-        r"(https://|ssh://git@|git@)(github\.com|bitbucket\.org|ssh\.bitbucket\.org)([/:])"
-        r"([\w.-]+/[\w.-]+)/?", url, flags=re.ASCII | re.IGNORECASE,
-    )
-    if match:
-        prefix, host, separator, path = match.groups()
-        host = host.lower()
-        if host == "ssh.bitbucket.org" and prefix.lower() != "https://":
-            host = "bitbucket.org"
-        owner, repo = path.removesuffix(".git").split("/")
-        if host in {"github.com", "bitbucket.org"} and separator == (":" if prefix == "git@" else "/") and all(
-            part not in {"", ".", ".."} for part in (owner, repo)
-        ):
-            return host, f"{owner}/{repo}".lower()
-    raise WorkspaceError("Use a credential-free GitHub.com or Bitbucket Cloud repository URL.")
-
-
-def _run_git(*args: str, cwd: Path | None = None) -> str:
-    result = subprocess.run(
-        ["git", "--no-optional-locks", *args], cwd=cwd,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}, capture_output=True,
-        timeout=300, check=True,
-    )
-    return result.stdout.decode(errors="replace").rstrip("\n")
-
-
-def git(*args: str, cwd: Path | None = None, failure: str) -> str:
+def repository_identity(url: str) -> Repository:
     try:
-        return _run_git(*args, cwd=cwd)
-    except subprocess.TimeoutExpired as exc:
-        raise WorkspaceError(f"{failure} Git timed out.") from exc
-    except subprocess.CalledProcessError as exc:
-        # A transport error may contain credentials from a configured Git helper.
-        raise WorkspaceError(failure) from exc
+        return Repository.parse(url)
+    except ValueError as exc:
+        raise WorkspaceError(str(exc)) from None
 
 
-def _lookup_failure(error: subprocess.CalledProcessError, transport: str, host: str) -> str:
-    # Classify locally. Only fixed summaries and the exit code may leave this function.
-    stderr = (error.stderr or b"").lower()
-    if transport == "SSH":
-        if b"host key verification failed" in stderr or b"remote host identification has changed" in stderr:
-            return "SSH host key verification failed. Check the service's trusted host keys."
-        if b"permission denied (publickey" in stderr:
-            return "SSH authentication failed. Check the SSH identity used by the service."
-    if transport == "HTTPS" and any(message in stderr for message in (
-        b"authentication failed", b"could not read username", b"could not read password",
-        b"invalid username or token", b"returned error: 401",
-    )):
-        return "HTTPS authentication failed. Check the service's Git credentials."
-    if b"timed out" in stderr:
-        return "The remote lookup timed out."
-    if host == "bitbucket.org" and any(message in stderr for message in (
-        b"repository not found", b"repository access denied", b"repository does not exist",
-        b"repository either does not exist", b"you may not have access to this repository",
-    )):
-        return "Check the project path and read access for the service's SSH identity."
-    return f"Git exited with code {error.returncode}. The cause of the lookup failure could not be determined."
-
-
-def resolve_branch(url: str, target: str) -> tuple[str, str]:
-    requested = "HEAD"
-    if target:
-        if not target.isprintable():
-            raise WorkspaceError("The target branch contains a control character.")
-        ref = f"refs/heads/{target}"
-        git("check-ref-format", ref, failure=f"Invalid target branch '{target}'.")
-        requested = ref
-    remote = git_remote_url(url)
-    host, _ = repository_identity(remote)
-    transport = "HTTPS" if remote.lower().startswith("https://") else "SSH"
-    lookup = f"git ls-remote ({transport}) {remote} {requested}"
-    try:
-        output = _run_git("ls-remote", "--symref", "--", remote, requested)
-    except subprocess.CalledProcessError as exc:
-        raise WorkspaceError(f"{lookup}. {_lookup_failure(exc, transport, host)}") from None
-    except subprocess.TimeoutExpired:
-        raise WorkspaceError(f"{lookup}. The remote lookup timed out.") from None
-    except OSError:
-        raise WorkspaceError(f"{lookup}. Could not start Git.") from None
-    refs = []
-    for line in output.splitlines():
-        value, _, name = line.partition("\t")
-        if name == requested:
-            refs.append(value)
-    if not target:
-        target = next((v.removeprefix("ref: refs/heads/") for v in refs
-                       if v.startswith("ref: refs/heads/")), "")
-        if not target:
-            raise WorkspaceError(f"{lookup}. The remote did not advertise a default branch.")
-    for value in refs:
-        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
-            return target, value
-    if not refs:
-        raise WorkspaceError(f"{lookup}. Branch '{target}' does not exist on the registered repository.")
-    raise WorkspaceError(f"{lookup}. The remote did not advertise a commit for the requested ref.")
+def resolve_branch(url: str, target: str) -> Branch:
+    return provider_for(repository_identity(url)).resolve_branch(target)
 
 
 def directory(path: Path) -> Path:
@@ -192,7 +100,7 @@ def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> 
             shutil.rmtree(clone)
     if not clone.exists():
         reason = f"Could not clone the repository for saved commit {base.sha}. Check repository read access."
-        url = git_remote_url(base.url)
+        url = repository_identity(base.url).remote
         git("clone", "--no-checkout", "--origin", "origin", "--", url, str(clone), failure=reason)
         try:
             git("cat-file", "-e", f"{base.sha}^{{commit}}", cwd=clone, failure="Object absent.")

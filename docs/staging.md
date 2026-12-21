@@ -425,3 +425,51 @@ One `/retry` in topic 285 resumed `IMPLEMENTING` in the same Codex session. The 
 The repair commit `62971562d29e020010d3ff04ba8a2710a9586178` changed only `personal_site/docs/staging-release.txt` to `READY`. The test blob and the `davo-tools` head stayed unchanged. Both projects ran again with fresh run IDs and passed all 900 and 383 tests respectively. The agent separately reported the existing E501 in `web/expenses/tests/test_views_export.py:83`. Lint passed on the new test file.
 
 Message 298 reported `PUBLISHING` with both verified SHAs. All four verification attempts were recorded and cleaned. No verification containers, volumes or networks remained for #7. Neither remote had an `ai/task-7` branch before implementation, at failure or after repair.
+
+## Git provider access
+
+Keep credentials in the orchestrator's private environment. Leave all three API variables blank to test preparation and recording with Git alone. For a mixed deployment, configure each API independently.
+
+- GitHub.com uses `HARN_GITHUB_TOKEN` as a bearer token. Grant Pull requests read for lookup and write for creation on the disposable repository. See [GitHub pull requests](https://docs.github.com/en/rest/pulls/pulls).
+- Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` together via HTTP Basic. Use the Atlassian account email and grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket`. See [Bitbucket API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/) and [pull requests](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/).
+- Use a separate Git identity with read access to the catalog and projects and direct write access to the disposable recording and source branches. Verify read access with `git ls-remote` and write access with a disposable push. Keep the SSH key and verified host keys separate from API credentials.
+- Run `docker compose config --quiet` before starting. Avoid printing resolved configuration or authenticated HTTP traffic. Verify the worker, verification containers, proxy and Git subprocesses receive no provider API credentials. With only one provider configured, check that the other provider reports missing credentials for PR operations and can still prepare repositories.
+
+### Disposable recording and PR checks
+
+Run the following procedure once with GitHub.com (`owner/repo`) and once with Bitbucket Cloud (`workspace/repo_slug`). Use repositories approved for disposable writes and unique branch names. Use an isolated database, Telegram forum and workspace. Keep production branches and existing staging tasks out of this exercise.
+
+1. Create a temporary recording branch in a disposable meta-repository. Set `HARN_META_REPO_URL` and `HARN_META_REPO_BRANCH` to that repository and branch. Record the starting SHA. Use a separate disposable project for the code branch. Repeat with the other host for the meta-repository.
+2. Approve a new draft in the test topic. Save the exact approved ZIP from `draft_revisions.archive` and compare its SHA-256 with the approved digest. Interrupt the recorder after the push is accepted and before local confirmation, then restart it. Match `spec_recordings.commit_sha` to the remote commit. Check that `git rev-list --count <start>..<confirmed>` returns one. Compare the complete path set from `git ls-tree -rz --name-only <confirmed> -- openspec/changes/task-<id>` with the ZIP names under that prefix. Compare each blob from `git show <confirmed>:<path>` byte for byte with the corresponding ZIP entry, including empty files and line endings.
+3. Check the permanent link in SQLite and the topic. Expect `https://github.com/<owner>/<repo>/commit/<confirmed>` or `https://bitbucket.org/<workspace>/<repo_slug>/commits/<confirmed>`. Confirm that the link still points to the approved tree after advancing the temporary branch.
+4. In a disposable clone of the code repository, branch from the selected target, make a small local commit and run `git push origin HEAD:refs/heads/$SOURCE`. Confirm the remote source SHA with `git ls-remote`. Set `PROJECT_URL`, `SOURCE`, `TARGET` and `APPROVAL_URL` in the test shell. Use the exact recorded link, including a cross-provider link in one run. Keep the service settings in a private .env file.
+5. Run the lookup below with `CREATE_PR` unset. Only after a confirmed empty lookup, run it once with `CREATE_PR=1`. Unset it and rerun in a fresh process. On an uncertain result or conflict, perform lookup only and inspect the provider before any further write.
+
+```sh
+uv run --locked python - <<'PY'
+import asyncio
+import os
+
+from harn.config import Settings
+from harn.git_providers import provider_for
+from harn.git_urls import Repository
+
+async def check():
+    repo = Repository.parse(os.environ["PROJECT_URL"])
+    provider = provider_for(repo, Settings())
+    source, target = os.environ["SOURCE"], os.environ["TARGET"]
+    link = os.environ["APPROVAL_URL"]
+    pr = await provider.find_pull_request(source, target)
+    if pr is None and os.getenv("CREATE_PR") == "1":
+        pr = await provider.create_pull_request(source, target, "Disposable harn provider check", link)
+    if pr is None:
+        print("No matching PR")
+        return
+    print(repo.host, repo.path, pr.number, pr.url, pr.state, pr.source, pr.target, pr.sha)
+    assert link in pr.description
+
+asyncio.run(check())
+PY
+```
+
+Record the two repository identities, task and revision, confirmed SHA and permalink, snapshot comparison, source SHA, both branches, PR number and web URL for each run. Confirm exactly one open PR per tuple and identical results after restart. Check the link in the PR description. Exclude credentials, HTTP payloads and environment dumps from the record. Follow the repository owner's cleanup procedure for disposable PRs and branches.

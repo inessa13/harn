@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 from sqlalchemy.exc import IntegrityError
 
-from harn import preparation, workspace
+from harn import git_transport, preparation, workspace
 from harn.catalog import load_catalog
 from harn.preparation import prepare_one, project_settings
 from harn.storage import ExecutionFailure
@@ -356,7 +356,7 @@ esac
     (subprocess.TimeoutExpired("git", 300, stderr=b"fixture-only-credential"), "The remote lookup timed out."),
 ])
 def test_https_lookup_diagnostic(error, cause):
-    with patch.object(workspace, "_run_git", side_effect=error), pytest.raises(WorkspaceError) as caught:
+    with patch.object(git_transport, "_run_git", side_effect=error), pytest.raises(WorkspaceError) as caught:
         workspace.resolve_branch(GIT_URLS["api"], "")
     assert str(caught.value) == f"git ls-remote (HTTPS) {GIT_URLS['api']} HEAD. {cause}"
 
@@ -667,3 +667,30 @@ async def test_final_handoff_rechecks_first_checkout(settings, store, projects):
     task = await store.task(-42, 10)
     assert task.state == "FAILED" and task.failure.project == "api" and "local changes" in task.failure.reason
     assert (settings.workspace_root / "1/repos/api/initial").read_text() == "operator edit"
+
+
+@pytest.mark.asyncio
+async def test_provider_retry_keeps_default_base_after_branch_change(settings, store, projects, tmp_path):
+    git(tmp_path / "api", "checkout", "trunk")
+    await handle_update(event(1, "repos: api, ui\nPrepare both"), settings, store)
+    with patch.object(preparation, "ensure_scaffold", side_effect=WorkspaceError("Interrupted")):
+        await prepare_one(settings, store)
+    saved = await store.project_bases(1)
+    assert saved["api"].sha == git(tmp_path / "api", "rev-parse", "develop")
+    assert saved["ui"].branch == "trunk"
+    git(tmp_path / "ui", "checkout", "-qb", "new-default")
+    assert commit(tmp_path / "ui", "new") != saved["ui"].sha
+    projects["ui"]["url"] = "git@ssh.bitbucket.org:example/ui.git"
+    await handle_update(event(2, "/retry"), settings, store)
+    with patch.object(preparation, "resolve_branch", side_effect=AssertionError("Base changed")):
+        assert await prepare_one(settings, store)
+    assert (await store.task(-42, 10)).state == "SPEC_DRAFTING"
+    assert await store.project_bases(1) == saved
+
+
+@pytest.mark.parametrize("url", ["https://secret@bitbucket.org/example/ui", "git@unknown.org:example/api"])
+def test_invalid_provider_fails_before_git(url):
+    with patch.object(git_transport, "_run_git") as run, pytest.raises(WorkspaceError) as error:
+        workspace.resolve_branch(url, "develop")
+    run.assert_not_called()
+    assert "secret" not in str(error.value)

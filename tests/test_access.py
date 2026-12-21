@@ -46,3 +46,19 @@ def test_rejects_unsupported_repository_transports(url):
         Settings(
             _env_file=None, chat_id=-42, allowed_user_ids=[7], bot_token="test", meta_repo_url=url
         )
+
+
+@pytest.mark.parametrize("url", [
+    "https://private-marker@github.com/team/meta",
+    "https://github.com/team/meta?token=private-marker",
+    "ssh://git:private-marker@bitbucket.org/team/meta",
+])
+def test_url_credentials_never_enter_settings_or_task_replies(url):
+    from harn.catalog import project_url
+    from harn.commands import repository_details
+
+    with pytest.raises(ValidationError) as error:
+        Settings(_env_file=None, chat_id=-42, allowed_user_ids=[7], bot_token="test", meta_repo_url=url)
+    assert "private-marker" not in str(error.value)
+    assert project_url({"url": url}) is None
+    assert "private-marker" not in repository_details({"project": {"url": url}})

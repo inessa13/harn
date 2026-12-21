@@ -157,8 +157,14 @@ async def test_exact_separate_commits(settings, store, db_path, remote, url, con
 
 
 @pytest.mark.parametrize("restart", [False, True])
-async def test_push_accepted_with_lost_response(settings, store, open_store, db_path, remote, monkeypatch, bot, restart):
-    bare, _ = remote("ssh://git@github.com/team/meta.git", "")
+@pytest.mark.parametrize("url,prefix", [
+    ("ssh://git@github.com/team/meta.git", "https://github.com/team/meta/commit/"),
+    ("git@ssh.bitbucket.org:team/meta.git", "https://bitbucket.org/team/meta/commits/"),
+])
+async def test_push_accepted_with_lost_response(
+    settings, store, open_store, db_path, remote, monkeypatch, bot, restart, url, prefix,
+):
+    bare, _ = remote(url, "")
     await approve(store, db_path, settings)
     assert await deliver_one(bot, store)  # Approval acknowledgment.
     assert await deliver_one(bot, store)  # Retire the approval button.
@@ -181,7 +187,8 @@ async def test_push_accepted_with_lost_response(settings, store, open_store, db_
         store = await open_store()
     assert await record_one(settings, RecordingQueue(store.engine))
     [sha] = attempts
-    assert recordings(db_path)[0][4] == sha
+    assert recordings(db_path)[0][4:] == (sha, prefix + sha)
+    assert_tree(bare, sha, FILES)
     assert git(bare, "rev-parse", "default").decode().strip() == sha
     assert git(bare, "rev-list", "--count", "default") == b"3\n"
     bot.send_message.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text="test"), "offline")

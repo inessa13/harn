@@ -1,5 +1,53 @@
+"""Credential-free repository addresses and Git transport selection."""
+
 import re
+from dataclasses import dataclass, field
+from enum import StrEnum
 from urllib.parse import urlsplit
+
+
+class Host(StrEnum):
+    GITHUB = "github.com"
+    BITBUCKET = "bitbucket.org"
+
+
+@dataclass(frozen=True)
+class Repository:
+    host: Host
+    path: str
+    url: str = field(compare=False)
+
+    @classmethod
+    def parse(cls, url: str) -> "Repository":
+        match = re.fullmatch(
+            r"(https://|ssh://git@|git@)(github\.com|bitbucket\.org|ssh\.bitbucket\.org)([/:])"
+            r"([\w.-]+/[\w.-]+)/?", url, flags=re.ASCII | re.IGNORECASE,
+        )
+        if match:
+            prefix, host, separator, path = match.groups()
+            host = host.lower()
+            if host == "ssh.bitbucket.org" and prefix.lower() != "https://":
+                host = "bitbucket.org"
+            path = path.removesuffix(".git")
+            if (host in Host and separator == (":" if prefix.lower() == "git@" else "/")
+                    and all(part not in {"", ".", ".."} for part in path.split("/"))):
+                return cls(Host(host), path.lower(), url)
+        raise ValueError("Use a credential-free GitHub.com or Bitbucket Cloud repository URL.")
+
+    @property
+    def remote(self) -> str:
+        return git_remote_url(self.url)
+
+
+def credential_free_url(url: str) -> str:
+    """Check raw configuration before URL normalization or persistence."""
+    if "://" in url:
+        parts = urlsplit(url)
+        if (parts.password is not None or parts.query or parts.fragment or "\\" in url
+                or (parts.username is not None and (parts.scheme != "ssh" or parts.username != "git"))
+                or {".", ".."} & set(parts.path.split("/"))):
+            raise ValueError("Use a credential-free Git repository URL.")
+    return url
 
 
 def git_remote_url(url: str) -> str:
@@ -12,19 +60,3 @@ def git_remote_url(url: str) -> str:
         user, at, host_port = remote.netloc.rpartition("@")
         return remote._replace(netloc=f"{user}{at}ssh.{host_port}").geturl()
     return re.sub(r"^([\w.-]+@)bitbucket\.org:", r"\1ssh.bitbucket.org:", url, flags=re.IGNORECASE)
-
-
-def commit_url(url: str, sha: str) -> str:
-    scp = re.fullmatch(r"[^@]+@([a-zA-Z0-9.-]+):(.+)", url) if "://" not in url else None
-    remote = urlsplit(url)
-    host, path = scp.groups() if scp else (remote.hostname or "", remote.path)
-    host = host.lower()
-    if host == "ssh.bitbucket.org":
-        host = "bitbucket.org"
-    path = path.strip("/").removesuffix(".git")
-    if host not in {"github.com", "bitbucket.org"} or not re.fullmatch(r"[\w.-]+/[\w.-]+", path, re.ASCII):
-        raise ValueError("Use a GitHub.com or Bitbucket Cloud meta-repository URL.")
-    if any(part in {".", ".."} for part in path.split("/")):
-        raise ValueError("Use a GitHub.com or Bitbucket Cloud meta-repository URL.")
-    endpoint = "commit" if host == "github.com" else "commits"
-    return f"https://{host}/{path}/{endpoint}/{sha}"

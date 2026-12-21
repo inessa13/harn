@@ -12,7 +12,9 @@ from tempfile import TemporaryDirectory
 from sqlalchemy.exc import OperationalError
 
 from .config import Settings
-from .git_urls import commit_url, git_remote_url
+from .git_providers import provider_for
+from .git_transport import git_environment
+from .git_urls import Repository
 from .revisions import RevisionError, approved_files
 from .spec_recordings import Recording, RecordingQueue
 
@@ -28,7 +30,8 @@ class RecordingError(Exception):
 class RecordingRepository:
     def __init__(self, root: Path, job: Recording, files: dict[str, bytes]):
         self.root = root
-        self.remote = git_remote_url(job.repo_url)
+        self.provider = provider_for(Repository.parse(job.repo_url))
+        self.remote = self.provider.repository.remote
         self.path = f"openspec/changes/task-{job.task_id}"
         self.files = files
         self.blobs: dict[bytes, bytes] = {}
@@ -43,7 +46,7 @@ class RecordingRepository:
             "-c", f"core.hooksPath={self.root / 'hooks'}",
             "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
             command, *args,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_INDEX_FILE": str(self.root / "index"), **(env or {})},
+            env=git_environment(GIT_INDEX_FILE=str(self.root / "index"), **(env or {})),
             stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         )
@@ -202,12 +205,12 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
         if job is None:
             return False
         try:
-            url_prefix = commit_url(job.repo_url, "")
             files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
             with TemporaryDirectory(prefix="harn-recording-") as root:
                 repo = RecordingRepository(Path(root), job, files)
                 await repo.initialize()
                 sha = await reconcile(queue, job, repo)
+                link = repo.provider.commit_url(sha)
         except (RecordingError, RevisionError, ValueError) as exc:
             await queue.finish(job, error=str(exc))
             log.warning("Task #%s specification recording failed: %s", job.task_id, exc)
@@ -216,7 +219,7 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
             await queue.finish(job, error=error)
             log.warning("Task #%s specification recording failed: %s", job.task_id, error)
         else:
-            await queue.finish(job, commit=(sha, url_prefix + sha))
+            await queue.finish(job, commit=(sha, link))
         return True
 
 

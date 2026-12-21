@@ -39,7 +39,7 @@ def settings(db_path):
         bot_token="test",
         chat_id=-42,
         allowed_user_ids=[7],
-        meta_repo_url="https://example.org/meta",
+        meta_repo_url="https://github.com/example/meta",
         database_path=db_path,
     )
 

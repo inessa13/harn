@@ -54,6 +54,7 @@ async def responses(request):
                     "content": [{"type": "output_text", "text": json.dumps(report)}]}
         else:
             script = r"""set -eu
+                test -z "${HARN_GITHUB_TOKEN+x}${HARN_BITBUCKET_EMAIL+x}${HARN_BITBUCKET_API_TOKEN+x}"
                 test -z "${OPENAI_API_KEY+x}${HARN_BOT_TOKEN+x}${GIT_SSH_COMMAND+x}"
                 test ! -e /run/secrets/meta_key && test ! -e /var/run/docker.sock
                 grep -q 'rollback instructions' openspec/changes/task-1/design.md
