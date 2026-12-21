@@ -71,36 +71,7 @@ Task #3 uses Telegram topic 184. Its approved v2 is [recorded in selfmeta](https
 
 ## Build and deploy an update
 
-Deploy from the clean server checkout on `develop`. Check the commit against the pushed SHA and select the checkout's Compose file explicitly, even if a previous acceptance build used another directory. Back up SQLite before recreating the services. Build the separate worker target when its Dockerfile changes.
-
-```sh
-cd /opt/harn/harn
-git status --short --branch
-git pull --ff-only origin develop
-git rev-parse HEAD
-export COMPOSE_FILE=/opt/harn/harn/compose.yaml
-docker compose config --quiet
-docker compose exec -T harn python - <<'PYTHON'
-import os
-import sqlite3
-from contextlib import closing
-from datetime import datetime, timezone
-from pathlib import Path
-
-os.umask(0o077)
-source = Path("/var/lib/harn/orchestrator.db")
-stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-backup = source.with_name(f"pre-deploy-{stamp}.db")
-with closing(sqlite3.connect(f"file:{source}?mode=ro", uri=True)) as db, closing(sqlite3.connect(backup)) as copy:
-    db.backup(copy)
-    assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-print(backup)
-PYTHON
-docker compose up -d --build
-docker image inspect harn-drafting:local --format '{{.Id}}'
-docker compose ps
-db "PRAGMA integrity_check;"
-```
+Follow the [deployment guide](releases.md). Use **Actions → Deploy → Run workflow** from `master` and select the application revision with `version`. The server checkout ends in detached HEAD. Check [pending publications](#upgrade-to-automatic-publication) before every deployment or rollback. Use the inspection commands above to verify the running Compose project and database afterwards.
 
 ## Check worker resource usage
 

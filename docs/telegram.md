@@ -8,11 +8,15 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/help` | Any topic, including General | List commands and show the registration format |
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
+| `/releases` | Any topic, including General | Show each project's latest successful staging release. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
+| `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
+
+Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
 When preparation reaches `SPEC_DRAFTING`, harn queues a notice for the original topic. Newly prepared tasks enter the drafting queue automatically. A task already in `SPEC_DRAFTING` at upgrade waits for `/retry` in its own topic. Repeated commands schedule one initial run. Use `/details` to inspect progress.
 
