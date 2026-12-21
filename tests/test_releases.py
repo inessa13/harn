@@ -1,0 +1,130 @@
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock
+
+import pytest
+
+from harn.deployments import Deployments, Release, Run
+from harn.git_urls import Host
+from harn.interfaces import Failure, ProviderError
+from harn.rollback_runs import check_rollbacks, recover_rollbacks
+from harn.telegram import deliver_one, handle_update
+from tests.fixtures import approval_event, event
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+
+
+def release(i, sha, state="success"):
+    return Release(str(i), sha, state, datetime(2026, 12, 20, tzinfo=UTC), f"Commit {i}")
+
+
+@pytest.fixture
+def api(monkeypatch, catalog):
+    monkeypatch.setattr("harn.releases.load_catalog", catalog)
+    history = AsyncMock(return_value=[release(4, C, "failure"), release(3, A), release(2, A), release(1, B)])
+    dispatch = AsyncMock(return_value=Run("123", "https://github.com/example/api/actions/runs/123"))
+    result = AsyncMock(return_value="success")
+    monkeypatch.setattr(Deployments, "history", history)
+    monkeypatch.setattr(Deployments, "dispatch", dispatch)
+    monkeypatch.setattr(Deployments, "result", result)
+    return Deployments
+
+
+async def reply(bot, store):
+    assert await deliver_one(bot, store)
+    sent = bot.send_message.await_args.kwargs
+    return sent["text"], sent["reply_markup"].inline_keyboard if "reply_markup" in sent else []
+
+
+async def request(settings, store, bot, command="/rollback api"):
+    await handle_update(event(1, command), settings, store, bot)
+    text, buttons = await reply(bot, store)
+    assert "Current: aaaaaaa" in text and "Target:  bbbbbbb" in text
+    return [b.callback_data for b in buttons[0]]
+
+
+async def test_overview_pages_and_select(settings, store, bot, api):
+    api.history.side_effect = [[], ProviderError(Host.BITBUCKET, "deployments", Failure.DENIED, 403)]
+    await handle_update(event(1, "/releases", thread_id=None, is_topic=False), settings, store, bot)
+    text, _ = await reply(bot, store)
+    assert "api · Deployment is not configured" in text and "ui · bitbucket.org" in text and "access denied" in text
+    api.history.side_effect = None
+    api.history.return_value += [release(i, C) for i in range(5, 12)]
+    await handle_update(event(2, "/releases api"), settings, store, bot)
+    text, rows = await reply(bot, store)
+    assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 10
+    assert rows[-1][0].text == "Next"
+    assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
+    await handle_update(approval_event(3, rows[-1][0].callback_data, topic=10), settings, store, bot)
+    text, page = await reply(bot, store)
+    assert "Page 2" in text and page[-1][0].text == "Previous"
+    await handle_update(approval_event(4, rows[0][0].callback_data, topic=10), settings, store, bot)
+    assert "Confirm rollback" in (await reply(bot, store))[0]
+    api.dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("args", [{"chat_id": -100}, {"user_id": 9}, {"is_forum": False}, {"is_bot": True}])
+async def test_access(settings, store, bot, api, args):
+    for i, text in enumerate(["/releases", "/rollback api"], 1):
+        await handle_update(event(i, text, **args), settings, store, bot)
+    api.history.assert_not_awaited()
+
+
+async def test_confirm_once_and_resume_after_restart(settings, store, open_store, bot, api):
+    yes, no = await request(settings, store, bot)
+    settings.allowed_user_ids = frozenset({7, 8})
+    for i, fields in enumerate([{"actor": 8}, {"actor": 9}, {"chat": -99}, {"topic": 11}], 2):
+        await handle_update(approval_event(i, yes, **{"topic": 10, **fields}), settings, store, bot)
+    api.dispatch.assert_not_awaited()
+    await store.engine.dispose()
+    store = await open_store()
+    for i in (6, 7):
+        await handle_update(approval_event(i, yes, topic=10), settings, store, bot)
+    api.dispatch.assert_awaited_once_with(B)
+    await store.engine.dispose()
+    store = await open_store()
+    await recover_rollbacks(store)
+    text, links = await reply(bot, store)
+    assert "Rollback started" in text and links[0][0].url.endswith("/123")
+    api.result.side_effect = [None, "success"]
+    for _ in range(3):
+        await check_rollbacks(settings, store)
+    api.result.assert_awaited_with("123")
+    assert "Rollback succeeded" in (await reply(bot, store))[0]
+    assert not await deliver_one(bot, store)
+
+
+@pytest.mark.parametrize("action", ["cancel", "new release", "removed target", "new repo", "lost response", "crash"])
+async def test_no_replay(action, settings, store, bot, api, catalog):
+    yes, no = await request(settings, store, bot, "/rollback api bbbbbbb")
+    if action == "cancel":
+        await handle_update(approval_event(2, no, topic=10), settings, store, bot)
+        assert bot.answer_callback_query.await_args.kwargs["text"] == "Rollback cancelled."
+    elif action == "new release":
+        api.history.return_value.insert(0, release(5, A))
+    elif action == "removed target":
+        api.history.return_value.pop()
+    elif action == "new repo":
+        catalog.return_value = {"api": {"url": "https://github.com/other/repo"}}
+    elif action == "lost response":
+        api.dispatch.side_effect = ProviderError(Host.GITHUB, "dispatch", Failure.UNCERTAIN)
+    else:
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE rollbacks SET state='dispatching'")
+        await recover_rollbacks(store)
+    for i in (3, 4):
+        await handle_update(approval_event(i, yes, topic=10), settings, store, bot)
+    await recover_rollbacks(store)
+    await check_rollbacks(settings, store)
+    assert api.dispatch.await_count == int(action == "lost response")
+    if action in ("lost response", "crash"):
+        assert "outcome unknown" in (await reply(bot, store))[0]
+    assert not await deliver_one(bot, store)
+
+
+async def test_failed_current_or_ambiguous_sha(settings, store, bot, api):
+    api.history.return_value.append(release(0, "bbbbbbb" + "d" * 33))
+    for i, arg in enumerate(["ccccccc", "aaaaaaa", "bbbbbbb", "master"], 1):
+        await handle_update(event(i, "/rollback api " + arg), settings, store, bot)
+        assert not (await reply(bot, store))[1]
+    api.dispatch.assert_not_awaited()

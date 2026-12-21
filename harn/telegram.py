@@ -24,6 +24,7 @@ from aiogram.types import (
 )
 from sqlalchemy.exc import OperationalError
 
+from . import releases
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
@@ -31,7 +32,7 @@ from .commands import (
 )
 from .config import Settings
 from .delivery import dispatch
-from .interfaces import Delivery
+from .interfaces import Delivery, ProviderError
 from .intake import IncomingMessage, InvalidRequest, TaskRequest
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
@@ -68,6 +69,14 @@ async def handle_command(
             return
     if command != "repos+" and command not in {item.command for item in COMMANDS}:
         reply = "Unknown command. Use /help for available commands."
+    elif command in ("releases", "rollback"):
+        catalog = await asyncio.to_thread(load_catalog, settings)
+        try:
+            text, markup = await releases.browse(settings, store, incoming, catalog, command, arguments)
+        except ProviderError as exc:
+            text, markup = str(exc), None
+        await store.queue_reply(incoming, text, markup=markup)
+        return
     elif command == "repos":
         page = arguments[0] if arguments else "1"
         if len(arguments) > 1 or not (page.isascii() and page.isdecimal() and page.strip("0")):
@@ -148,7 +157,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
         if (isinstance(message, Message) and message.chat.is_forum and message.chat.id == settings.chat_id
                 and not query.from_user.is_bot and query.from_user.id in settings.allowed_user_ids):
             dedicated = message.is_topic_message and (message.message_thread_id or 0) > 1
-            if data.startswith("model:") and message.message_thread_id in (None, 1):
+            if data.startswith("rel:"):
+                incoming = IncomingMessage(update.update_id, message.chat.id,
+                                           message.message_thread_id if dedicated else 1, query.from_user.id, "")
+                response = await releases.callback(settings, store, incoming, data)
+            elif data.startswith("model:") and message.message_thread_id in (None, 1):
                 chosen = next((model for model in settings.available_models if model_callback(model) == data), None)
                 if chosen is not None:
                     changed = await store.select_model(update.update_id, message.chat.id, chosen)

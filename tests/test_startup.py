@@ -21,6 +21,7 @@ def startup_env(monkeypatch, db_path):
     monkeypatch.setenv("HARN_META_REPO_URL", "https://example.org/meta")
     monkeypatch.setenv("HARN_DATABASE_PATH", str(db_path))
     monkeypatch.setattr(startup, "run_cleanups", AsyncMock())
+    monkeypatch.setattr(startup, "run_rollbacks", AsyncMock())
     monkeypatch.setattr(startup, "register_menu", AsyncMock())
     monkeypatch.setattr(startup, "run_preparations", AsyncMock())
     monkeypatch.setattr(startup, "run_recordings", AsyncMock())
@@ -37,6 +38,7 @@ async def test_successful_startup_logs_once(startup_env, caplog):
         await startup.main()
 
     startup.run_cleanups.assert_awaited_once()
+    startup.run_rollbacks.assert_awaited_once()
     startup.register_menu.assert_awaited_once()
     startup.poll_updates.assert_awaited_once()
     startup.run_preparations.assert_awaited_once()

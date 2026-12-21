@@ -18,11 +18,15 @@ COMMANDS = [
     Command(command="retry", description="Retry preparation, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
     Command(command="clearchat", description="Clear recent tracked messages in this topic"),
+    Command(command="releases", description="List staging releases or show a project's history"),
+    Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
 HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS) + (
     "\n\nUse /help, /repos and /repos+ in any topic, including General. "
+    "Use /releases [project [page]] or /rollback project [SHA] in any topic. "
+    "Only the requester can confirm a rollback. "
     "In a dedicated topic, register a task with a message like this:\n"
     f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
     "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "

@@ -1,0 +1,120 @@
+"""Durable confirmation, single-attempt dispatch and read-only recovery."""
+
+import asyncio
+import logging
+from secrets import token_hex
+
+from sqlalchemy.exc import OperationalError
+
+from .deployments import Deployments, Run
+from .git_urls import Repository
+from .interfaces import Failure, ProviderError
+
+log = logging.getLogger(__name__)
+UNKNOWN = "Dispatch outcome unknown. Check CI before requesting another rollback. No automatic retry."
+
+
+async def migrate(conn):
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS rollbacks (
+            token TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL, alias TEXT NOT NULL, url TEXT NOT NULL,
+            current_id TEXT NOT NULL, current_sha TEXT NOT NULL, latest_id TEXT NOT NULL,
+            latest_state TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL, run_id TEXT, run_url TEXT,
+            warning TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS rollback_events (
+            id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES rollbacks(token),
+            reply TEXT NOT NULL, markup TEXT, next_attempt_at INTEGER DEFAULT 0
+        )
+    """)
+
+
+async def propose(store, message, alias, repo, active, latest, target):
+    token = token_hex(16)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("""
+            INSERT INTO rollbacks(token,chat_id,thread_id,user_id,alias,url,current_id,current_sha,
+                                  latest_id,latest_state,target,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending')
+        """, (token, message.chat_id, message.thread_id, message.user_id, alias, repo.url,
+              active.id, active.sha, latest.id, latest.state, target))
+    return token
+
+
+async def pending(store, message, token):
+    async with store.engine.connect() as conn:
+        return (await conn.exec_driver_sql("""
+            SELECT * FROM rollbacks WHERE token=? AND chat_id=? AND thread_id=? AND user_id=? AND state='pending'
+        """, (token, message.chat_id, message.thread_id, message.user_id))).first()
+
+
+async def claim(store, token, state):
+    async with store.engine.begin() as conn:
+        result = await conn.exec_driver_sql("""
+            UPDATE rollbacks SET state=? WHERE token=? AND state='pending'
+            AND (? != 'dispatching' OR NOT EXISTS (
+                SELECT 1 FROM rollbacks r WHERE r.url=rollbacks.url AND r.state IN ('dispatching','running')
+            ))
+        """, (state, token, state))
+        return result.rowcount == 1
+
+
+async def notice(conn, row, text, markup=None):
+    await conn.exec_driver_sql("""
+        INSERT INTO rollback_events(token,reply,markup) VALUES (?,?,?)
+    """, (row.token, f"{text}\n\nProject: {row.alias}\nEnvironment: staging\nTarget: {row.target[:7]}", markup))
+
+
+async def dispatched(store, row, state, text, run: Run | None = None, markup=None):
+    async with store.engine.begin() as conn:
+        result = await conn.exec_driver_sql("""
+            UPDATE rollbacks SET state=?,run_id=?,run_url=? WHERE token=? AND state='dispatching'
+        """, (state, run.id if run else None, run.url if run else None, row.token))
+        if result.rowcount:
+            await notice(conn, row, text, markup)
+
+
+async def recover_rollbacks(store):
+    # Called once before polling. The provider may have accepted an interrupted POST.
+    async with store.engine.begin() as conn:
+        rows = await conn.exec_driver_sql("""
+            UPDATE rollbacks SET state='unknown' WHERE state='dispatching' RETURNING *
+        """)
+        for row in rows:
+            await notice(conn, row, UNKNOWN)
+
+
+async def check_rollbacks(settings, store):
+    async with store.engine.connect() as conn:
+        rows = (await conn.exec_driver_sql(
+            "SELECT * FROM rollbacks WHERE state='running' AND chat_id=?", (settings.chat_id,)
+        )).all()
+    for row in rows:
+        api = Deployments(Repository.parse(row.url), settings)
+        try:
+            state = await api.result(row.run_id)
+        except ProviderError as exc:
+            if exc.kind in (Failure.CREDENTIALS, Failure.DENIED) and row.warning != str(exc):
+                async with store.engine.begin() as conn:
+                    await conn.exec_driver_sql("UPDATE rollbacks SET warning=? WHERE token=?", (str(exc), row.token))
+                    await notice(conn, row, f"Cannot check rollback yet. {exc}")
+            continue
+        if state:
+            async with store.engine.begin() as conn:
+                result = await conn.exec_driver_sql(
+                    "UPDATE rollbacks SET state=? WHERE token=? AND state='running'", (state, row.token)
+                )
+                if result.rowcount:
+                    outcome = "✅ Rollback succeeded" if state == "success" else "❌ Rollback failed"
+                    await notice(conn, row, f"{outcome}\n{row.run_url}")
+
+
+async def run_rollbacks(settings, store):
+    while True:
+        try:
+            await check_rollbacks(settings, store)
+        except OperationalError:
+            log.warning("SQLite temporarily unavailable for rollback tracking")
+        await asyncio.sleep(15)

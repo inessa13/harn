@@ -1,0 +1,88 @@
+name: Deploy
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Application branch, tag or commit SHA
+        type: string
+        required: true
+        default: master
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: harn-staging
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve application commit
+        id: resolve
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          HOST_KEYS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          umask 077
+          printf '%s\n' "${SSH_KEY:?}" > "$RUNNER_TEMP/key"
+          printf '%s\n' "${HOST_KEYS:?}" > "$RUNNER_TEMP/hosts"
+          cat > "$RUNNER_TEMP/remote" <<'REMOTE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          [[ $DEPLOY_PATH =~ ^/[a-zA-Z0-9_./-]+$ ]]
+          # SSH passes a single command string to the login shell.
+          [[ $2 != *$'\n'* && $2 != *$'\r'* ]]
+          arg=$(printf '%s' "$2" | base64 -w0)
+          exec ssh -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/hosts" \
+            -- "$DEPLOY_USER@$DEPLOY_HOST" "bash -s -- $1 '$DEPLOY_PATH' \"\$(echo '$arg' | base64 -d)\"" < scripts/deploy.sh
+          REMOTE
+          sha=$(bash "$RUNNER_TEMP/remote" resolve "$VERSION")
+          [[ $sha =~ ^[0-9a-f]{40}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - name: Register deployment
+        id: deployment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          title=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.commit.message | split("\n")[0] | .[0:120]')
+          id=$(gh api "repos/$GITHUB_REPOSITORY/deployments" -f ref="$SHA" -f environment=staging \
+            -f description="$title" -F auto_merge=false -F 'required_contexts[]' -F production_environment=false --jq .id)
+          [[ $id =~ ^[0-9]+$ ]]
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$id/statuses" \
+            -f state=in_progress -f log_url="$RUN_URL" --silent
+      - name: Deploy resolved commit
+        id: apply
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: bash "$RUNNER_TEMP/remote" apply "$SHA"
+      - name: Report result
+        if: always() && steps.deployment.outputs.id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ steps.deployment.outputs.id }}
+          STATE: ${{ steps.apply.outcome == 'success' && 'success' || 'failure' }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/deployments/$ID/statuses" \
+            -f state="$STATE" -f log_url="$RUN_URL" -F auto_inactive=false --silent
+      - name: Remove SSH files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/key" "$RUNNER_TEMP/hosts" "$RUNNER_TEMP/remote"

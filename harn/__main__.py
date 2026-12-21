@@ -12,6 +12,7 @@ from .drafting import run_drafting
 from .preparation import run_preparations
 from .publisher import run_publications
 from .recording import run_recordings
+from .rollback_runs import recover_rollbacks, run_rollbacks
 from .spec_recordings import RecordingQueue
 from .storage import Store
 from .telegram import deliver_replies, poll_updates, register_menu
@@ -32,8 +33,10 @@ async def main() -> None:
     async with Bot(settings.bot_token.get_secret_value()) as bot:
         store = await Store.open(settings.database_path, legacy_model=settings.draft_model)
         try:
+            await recover_rollbacks(store)
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
+                group.create_task(run_rollbacks(settings, store))
                 group.create_task(run_preparations(settings, store))
                 group.create_task(run_recordings(settings, RecordingQueue(store.engine)))
                 group.create_task(run_drafting(settings, store))

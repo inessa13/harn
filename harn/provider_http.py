@@ -34,9 +34,10 @@ def api_client(host: Host, operation: str, settings: Settings | None,
 
 
 async def request(client: httpx.AsyncClient, host: Host, operation: str,
-                  path: str, *, params=None, payload=None) -> httpx.Response:
+                  path: str, *, params=None, payload=None, expected_status: int | None = None) -> httpx.Response:
     """Never retry a write. A successful POST can outlive its response."""
-    if not re.fullmatch(r"/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*", path) or set(path.split("/")) & {".", ".."}:
+    pattern = r"/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*(?:/\{[0-9a-f-]{36}\})?"
+    if not re.fullmatch(pattern, path) or set(path.split("/")) & {".", ".."}:
         raise ProviderError(host, operation, Failure.MALFORMED)
     write = payload is not None
     uncertain = Failure.UNCERTAIN if write else Failure.TRANSPORT
@@ -45,7 +46,7 @@ async def request(client: httpx.AsyncClient, host: Host, operation: str,
     except (httpx.HTTPError, httpx.InvalidURL, OSError):
         raise ProviderError(host, operation, uncertain) from None
     status = response.status_code
-    if status == (201 if write else 200):
+    if status == (expected_status or (201 if write else 200)):
         return response
     delay = response.headers.get("retry-after", "")
     seconds = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
