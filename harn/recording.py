@@ -28,11 +28,11 @@ class RecordingError(Exception):
 
 
 class RecordingRepository:
-    def __init__(self, root: Path, job: Recording, files: dict[str, bytes]):
+    def __init__(self, root: Path, task_id: int, repo_url: str, files: dict[str, bytes]):
         self.root = root
-        self.provider = provider_for(Repository.parse(job.repo_url))
+        self.provider = provider_for(Repository.parse(repo_url))
         self.remote = self.provider.repository.remote
-        self.path = f"openspec/changes/task-{job.task_id}"
+        self.path = f"openspec/changes/task-{task_id}"
         self.files = files
         self.blobs: dict[bytes, bytes] = {}
 
@@ -120,11 +120,15 @@ class RecordingRepository:
         if set(tree.rstrip(b"\0").split(b"\0")) != expected:
             raise RecordingError("The commit tree does not match the approved archive.")
 
-    async def build_commit(self, job: Recording, parent: str) -> str:
+    async def task_tree(self, sha: str) -> bytes:
         for directory in ("openspec", "openspec/changes"):
-            entries = await self.git("ls-tree", "-z", parent, "--", directory)
+            entries = await self.git("ls-tree", "-z", sha, "--", directory)
             if entries and not entries.startswith(b"040000 tree "):
                 raise RecordingError(f"The meta-repository path {directory} must be a directory.")
+        return await self.git("ls-tree", "-z", sha, "--", self.path)
+
+    async def path_commit(self, parent: str, timestamp: str, message: str) -> str:
+        await self.task_tree(parent)
         await self.git("read-tree", parent)
         paths = await self.git("ls-files", "-z", "--", self.path)
         removals = b"".join(b"0 " + b"0" * 40 + b"\t" + path + b"\0" for path in paths.split(b"\0") if path)
@@ -134,12 +138,15 @@ class RecordingRepository:
         author = {
             "GIT_AUTHOR_NAME": "harn", "GIT_AUTHOR_EMAIL": "harn@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "harn", "GIT_COMMITTER_EMAIL": "harn@users.noreply.github.com",
-            "GIT_AUTHOR_DATE": f"{job.approved_at} +0000", "GIT_COMMITTER_DATE": f"{job.approved_at} +0000",
+            "GIT_AUTHOR_DATE": f"{timestamp} +0000", "GIT_COMMITTER_DATE": f"{timestamp} +0000",
         }
+        return (await self.git("commit-tree", "--no-gpg-sign", tree, "-p", parent,
+                               "-m", message, env=author)).decode().strip()
+
+    async def build_commit(self, job: Recording, parent: str) -> str:
         message = (f"Record approved specification for task #{job.task_id} v{job.revision}\n\n"
                    f"Approved snapshot SHA-256: {job.sha256}")
-        sha = (await self.git("commit-tree", "--no-gpg-sign", tree, "-p", parent,
-                              "-m", message, env=author)).decode().strip()
+        sha = await self.path_commit(parent, job.approved_at, message)
         await self.verify_tree(sha)
         return sha
 
@@ -207,7 +214,7 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
         try:
             files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
             with TemporaryDirectory(prefix="harn-recording-") as root:
-                repo = RecordingRepository(Path(root), job, files)
+                repo = RecordingRepository(Path(root), job.task_id, job.repo_url, files)
                 await repo.initialize()
                 sha = await reconcile(queue, job, repo)
                 link = repo.provider.commit_url(sha)

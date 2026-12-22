@@ -15,6 +15,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
+| `/delete` | Task's dedicated topic | Confirm removal of the task workspace and its recorded OpenSpec change from saved meta-repository branch tips. Takes no arguments. |
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
@@ -30,6 +31,12 @@ Verify the API response
 ```
 
 For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
+
+## Delete task artifacts
+
+Send `/delete` in the topic of a `DONE` or idle `FAILED` task. Review the task ID and the saved meta-repository branches in the prompt. Only the requester can confirm, in the original topic within 10 minutes. Confirmation permanently disables task `/retry` and discards any unpublished local work when the workspace is removed. Unlike `/clearchat`, `/delete` does not delete messages or require Telegram message-deletion permission.
+
+`/status` and `/details` show artifact cleanup separately from the execution state. `/details` lists the outcome of each saved branch and the local workspace, with deletion commit links when available. The original task, review snapshots, recorded commit links, Git history, project branches, and pull requests are retained. If cleanup fails, follow the reported guidance and send and confirm `/delete` again to retry only incomplete steps. See [workspace cleanup](workspace.md#delete-a-task-workspace-and-recorded-change) for branch permissions and recovery.
 
 ## Review a specification
 

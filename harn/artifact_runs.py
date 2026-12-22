@@ -1,0 +1,210 @@
+import json
+from dataclasses import dataclass
+from time import time
+from uuid import uuid4
+
+from .git_urls import Repository
+
+
+UNAVAILABLE = "This deletion confirmation is unavailable. Use /delete for a new prompt."
+BUSY = "Artifact deletion requires a DONE or idle FAILED task."
+
+
+@dataclass(frozen=True)
+class Target:
+    repo_url: str
+    branch: str
+    recordings: list[str]
+
+    @property
+    def label(self):
+        return f"{self.repo_url} · {self.branch}"
+
+
+async def migrate(conn):
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS artifact_prompts (
+            token TEXT PRIMARY KEY, update_id INTEGER NOT NULL UNIQUE REFERENCES processed_updates(update_id),
+            task_id INTEGER NOT NULL REFERENCES tasks(id), user_id INTEGER NOT NULL, targets TEXT NOT NULL,
+            message_id INTEGER, expires INTEGER
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS artifact_jobs (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL,
+            accepted_at INTEGER NOT NULL, failure TEXT
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS artifact_targets (
+            task_id INTEGER NOT NULL REFERENCES artifact_jobs(task_id), position INTEGER NOT NULL,
+            repo_url TEXT NOT NULL, branch TEXT NOT NULL, recordings TEXT NOT NULL,
+            parent_sha TEXT, candidate_sha TEXT, outcome TEXT,
+            PRIMARY KEY(task_id, position)
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS artifact_events (
+            id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
+            reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0
+        )
+    """)
+
+
+async def recording_targets(conn, task_id):
+    rows = await conn.exec_driver_sql("""
+        SELECT repo_url, branch, commit_sha, candidate_sha FROM spec_recordings
+        WHERE task_id=? AND (commit_sha IS NOT NULL OR candidate_sha IS NOT NULL)
+        ORDER BY revision DESC
+    """, (task_id,))
+    by_target = {}
+    for row in rows:
+        try:
+            identity = Repository.parse(row.repo_url)
+        except ValueError:
+            raise ValueError("A saved meta-repository address is invalid.") from None
+        if not row.branch:
+            raise ValueError("A saved specification recording has no resolved branch.")
+        target = by_target.setdefault((identity, row.branch), Target(row.repo_url, row.branch, []))
+        for sha in (row.commit_sha, row.candidate_sha):
+            if sha and sha not in target.recordings:
+                target.recordings.append(sha)
+    return list(by_target.values())
+
+
+async def eligible(conn, task_id):
+    return (await conn.exec_driver_sql("""
+        SELECT state IN ('DONE', 'FAILED')
+            AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE task_id=tasks.id
+                            AND state IN ('queued','reserved','launched'))
+            AND NOT EXISTS (SELECT 1 FROM verification_requests q WHERE q.task_id=tasks.id AND
+                (q.state='queued' OR EXISTS (SELECT 1 FROM verification_runs r
+                    WHERE r.implementation_id=q.implementation_id AND r.state IN ('reserved','launched'))))
+            AND NOT EXISTS (SELECT 1 FROM publication_batches WHERE task_id=tasks.id AND state IN ('queued','active'))
+        FROM tasks WHERE id=?
+    """, (task_id,))).scalar_one_or_none()
+
+
+async def job_state(conn, task_id):
+    return (await conn.exec_driver_sql("SELECT state FROM artifact_jobs WHERE task_id=?", (task_id,))).scalar_one_or_none()
+
+
+async def request(engine, incoming):
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        task_id = (await conn.exec_driver_sql("SELECT id FROM tasks WHERE chat_id=? AND thread_id=?",
+                                             (incoming.chat_id, incoming.thread_id))).scalar_one_or_none()
+        markup = token = packed = None
+        if task_id is None:
+            reply = "No task is registered in this topic."
+        elif (state := await job_state(conn, task_id)) in {"queued", "running", "done"}:
+            reply = f"Task #{task_id} artifact cleanup: {state if state != 'done' else 'complete'}."
+        elif not await eligible(conn, task_id):
+            reply = BUSY
+        else:
+            try:
+                targets = await recording_targets(conn, task_id)
+            except ValueError as exc:
+                reply = str(exc)
+            else:
+                packed = json.dumps([target.__dict__ for target in targets])
+                labels = "\n".join(target.label for target in targets) or "None recorded."
+                token = uuid4().hex
+                markup = json.dumps({"inline_keyboard": [[{"text": "Delete task artifacts", "callback_data": f"del:{token}"}]]})
+                reply = (f"Delete artifacts for task #{task_id}?\n"
+                         "This removes its local workspace and recorded OpenSpec change from the saved branch tips.\n"
+                         f"Meta-repository branches:\n{labels}\n\n"
+                         "Local-only work will be lost and the task can no longer be retried. "
+                         "Git and task history, Telegram messages, project branches and pull requests are retained. "
+                         "Confirm within 10 minutes.")
+        inserted = await conn.exec_driver_sql("""
+            INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,markup)
+            VALUES (?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING
+        """, (incoming.update_id, task_id, incoming.chat_id, incoming.thread_id, reply, markup))
+        if inserted.rowcount and token:
+            await conn.exec_driver_sql("""
+                INSERT INTO artifact_prompts(token,update_id,task_id,user_id,targets) VALUES (?,?,?,?,?)
+            """, (token, incoming.update_id, task_id, incoming.user_id, packed))
+
+
+async def prompt(conn, incoming, message_id, token):
+    return (await conn.exec_driver_sql("""
+        SELECT p.task_id, p.targets FROM artifact_prompts p JOIN tasks t ON t.id=p.task_id
+        WHERE p.token=? AND p.user_id=? AND p.message_id=? AND p.expires>?
+        AND t.chat_id=? AND t.thread_id=?
+    """, (token, incoming.user_id, message_id, int(time()), incoming.chat_id, incoming.thread_id))).first()
+
+
+async def confirm(engine, incoming, message_id, token, check_runtime):
+    async with engine.connect() as conn:
+        pending = await prompt(conn, incoming, message_id, token)
+        if pending is None:
+            return UNAVAILABLE
+        if not await eligible(conn, pending.task_id):
+            return BUSY
+    if reason := await check_runtime(pending.task_id):
+        return reason
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if await prompt(conn, incoming, message_id, token) != pending:
+            return UNAVAILABLE
+        if not await eligible(conn, pending.task_id):
+            return BUSY
+        state = await job_state(conn, pending.task_id)
+        if state not in (None, "failed"):
+            return UNAVAILABLE
+        try:
+            targets = await recording_targets(conn, pending.task_id)
+        except ValueError as exc:
+            return str(exc)
+        if json.dumps([target.__dict__ for target in targets]) != pending.targets:
+            await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE token=?", (token,))
+            return "Saved recording targets changed. Use /delete for a new prompt."
+        if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?",
+                                       (incoming.update_id,))).first():
+            return UNAVAILABLE
+        await conn.exec_driver_sql("""
+            INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply) VALUES (?,?,?,?,?)
+        """, (incoming.update_id, pending.task_id, incoming.chat_id, incoming.thread_id,
+              f"Task #{pending.task_id} artifact cleanup queued."))
+        if state == "failed":
+            await conn.exec_driver_sql("UPDATE artifact_jobs SET state='queued',failure=NULL WHERE task_id=?",
+                                       (pending.task_id,))
+        else:
+            await conn.exec_driver_sql("INSERT INTO artifact_jobs VALUES (?,'queued',?,NULL)",
+                                       (pending.task_id, int(time())))
+            if targets:
+                await conn.exec_driver_sql("""
+                    INSERT INTO artifact_targets(task_id,position,repo_url,branch,recordings) VALUES (?,?,?,?,?)
+                """, [(pending.task_id, position, target.repo_url, target.branch, json.dumps(target.recordings))
+                      for position, target in enumerate(targets)])
+        await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (pending.task_id,))
+    return "Artifact cleanup queued."
+
+
+async def describe(conn, task_id):
+    job = (await conn.exec_driver_sql("SELECT state,failure FROM artifact_jobs WHERE task_id=?", (task_id,))).first()
+    if job is None:
+        return None, None
+    state = "complete" if job.state == "done" else job.state
+    targets = (await conn.exec_driver_sql("""
+        SELECT repo_url,branch,outcome FROM artifact_targets WHERE task_id=? ORDER BY position
+    """, (task_id,))).all()
+    local = ("deleted or already absent" if job.state == "done" else
+             "not complete" if job.failure and job.failure.startswith("Workspace:") else "pending")
+    lines = [f"Artifact cleanup: {state}", f"Workspace: {local}."]
+    lines.extend(f"Meta-repository {row.repo_url} · {row.branch}: {row.outcome or 'pending'}" for row in targets)
+    if not targets:
+        lines.append("Meta-repository: skipped (no saved recordings).")
+    if job.failure:
+        lines.extend([job.failure, "Send and confirm /delete to retry incomplete cleanup."])
+    return state, "\n".join(lines)
+
+
+async def finish(engine, task_id, failure):
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE artifact_jobs SET state=?,failure=? WHERE task_id=?",
+                                   ("failed" if failure else "done", failure, task_id))
+        _, details = await describe(conn, task_id)
+        await conn.exec_driver_sql("INSERT INTO artifact_events(task_id,reply) VALUES (?,?)",
+                                   (task_id, f"Task #{task_id}\n{details}"))

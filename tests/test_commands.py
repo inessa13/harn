@@ -61,7 +61,7 @@ async def test_other_bot_unknown_and_arguments(settings, store, bot, catalog):
     for number, (command, expected) in enumerate([
         ("/retry 1", "Usage: /retry"), ("/typo@HarnBot", "Unknown command."),
         ("/help 1", "Usage: /help"), ("/details a", "Usage: /details"),
-        ("/clearchat 10", "Usage: /clearchat"), ("/status\ntwo", "Usage: /status"),
+        ("/clearchat 10", "Usage: /clearchat"), ("/delete 10", "Usage: /delete"), ("/status\ntwo", "Usage: /status"),
         ("/repos+ 1", "Usage: /repos+"), ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
         ("/repos 1 2", REPOS_USAGE), ("/repos invalid", REPOS_USAGE),
     ], 2):
@@ -81,7 +81,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert first == second
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
-    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "clearchat", "releases", "rollback"]
+    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "clearchat", "delete", "releases", "rollback"]
     assert "/repos+" in next(item.description for item in menu if item.command == "repos")
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)

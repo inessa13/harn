@@ -2,6 +2,12 @@
 
 At startup harn resumes interrupted preparation, then picks up the oldest registered task. Each task gets a directory named for its numeric ID under `HARN_WORKSPACE_ROOT`. SQLite records each base branch, SHA, verification image and verification command before Git starts cloning that project.
 
+## Delete a task workspace and recorded change
+
+Use [`/delete`](telegram.md#delete-task-artifacts) from the original task topic. Harn removes only `openspec/changes/task-<id>/` from each saved meta-repository recording branch, using an ordinary commit. It does not follow changes to the configured repository or default branch, force-push, or erase Git history. If the task never had a recording target, Harn skips Git cleanup.
+
+The service needs Git read and write access to the saved branches and permission to push under their branch protection rules. If a branch is inaccessible or the task tree has been edited outside Harn, resolve the reported access or content conflict before retrying. Harn will not overwrite manual changes. A remote failure leaves the workspace intact. Workspace removal starts only once all remote targets are clean, and it cannot follow symlinks or cross mounted directories. Preserve any unpublished work you need before confirming.
+
 ## Configure the catalog and Git access
 
 Before upgrading, populate both verification fields for every selected alias, including projects in existing `NEW` tasks. Commit the settings to the branch selected by `HARN_META_REPO_BRANCH` (the remote HEAD when unset or empty). Use an image and command that can verify the corresponding project. Preparation reads one catalog snapshot per attempt and records the settings for the verification stage.
