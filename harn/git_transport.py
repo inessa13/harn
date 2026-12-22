@@ -2,11 +2,13 @@
 
 import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
-from .git_urls import Repository
+from .git_urls import Host, Repository
 
 
 class WorkspaceError(Exception):
@@ -23,10 +25,10 @@ def git_environment(**extra: str) -> dict[str, str]:
     return {**env, "GIT_TERMINAL_PROMPT": "0", **extra}
 
 
-def _run_git(*args: str, cwd: Path | None = None) -> str:
+def _run_git(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
         ["git", "--no-optional-locks", *args], cwd=cwd,
-        env=git_environment(LC_ALL="C"), capture_output=True,
+        env=env if env is not None else git_environment(LC_ALL="C"), capture_output=True,
         timeout=300, check=True,
     )
     return result.stdout.decode(errors="replace").rstrip("\n")
@@ -40,6 +42,48 @@ def git(*args: str, cwd: Path | None = None, failure: str) -> str:
     except subprocess.CalledProcessError as exc:
         # A transport error may contain credentials from a configured Git helper.
         raise WorkspaceError(failure) from exc
+
+
+def _push_failure(stderr: bytes) -> str:
+    error = stderr.lower()
+    if b"invalid github git token file" in error:
+        return "Check the GitHub Git token file. It is missing, unreadable or invalid."
+    if any(part in error for part in (b"[rejected]", b"[remote rejected]", b"protected branch", b"gh013")):
+        return "Git push rejected. Check branch rules and remote history."
+    if any(part in error for part in (b"returned error: 403", b"write access", b"denied to ", b"repository not found")):
+        return "Check repository access and Git write permissions."
+    if any(part in error for part in (b"authentication failed", b"invalid username or token",
+                                      b"could not read username", b"could not read password",
+                                      b"returned error: 401", b"permission denied (publickey")):
+        return "Git authentication failed. Check the service's Git credentials."
+    return "Git push failed. Check Git write access and connectivity."
+
+
+def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path | None,
+                  *, dry_run: bool = False) -> None:
+    """Push from the trusted publication repository, never from a worker checkout."""
+    remote = repo.remote
+    options = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "push.followTags=false"]
+    env = git_environment(LC_ALL="C")
+    if token_path is not None and repo.host == Host.GITHUB and remote.lower().startswith("https://"):
+        path = repo.path + ".git"
+        remote = "https://github.com/" + path
+        helper = Path(__file__).with_name("github_credential.py")
+        command = shlex.join([sys.executable, "-I", str(helper), str(token_path), path])
+        options.extend(["-c", "credential.helper=", "-c", "credential.helper=!" + command,
+                        "-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false"])
+        # Exclude inherited URL rewrites, helpers, askpass, tracing and Git config overrides.
+        env = {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
+    options.extend(["push", "--recurse-submodules=no"])
+    if dry_run:
+        options.append("--dry-run")
+    try:
+        _run_git(*options, "--", remote, refspec, cwd=bare, env=env)
+    except subprocess.CalledProcessError as exc:
+        raise WorkspaceError(_push_failure(exc.stderr or b"")) from None
+    except subprocess.TimeoutExpired:
+        raise WorkspaceError("Git push timed out.") from None
 
 
 def _lookup_failure(error: subprocess.CalledProcessError, transport: str, host: str) -> str:

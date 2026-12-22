@@ -406,6 +406,67 @@ Keep credentials in the orchestrator's private environment. Leave all three API 
 - Use a separate Git identity with read access to the catalog and projects and direct write access to the disposable recording and source branches. Verify read access with `git ls-remote` and write access with a disposable push. Keep the SSH key and verified host keys separate from API credentials.
 - Run `docker compose config --quiet` before starting. Avoid printing resolved configuration or authenticated HTTP traffic. Verify the worker, verification containers, proxy and Git subprocesses receive no provider API credentials. With only one provider configured, check that the other provider reports missing credentials for PR operations and can still prepare repositories.
 
+### GitHub HTTPS publication
+
+Use two independent [fine-grained personal access tokens](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) with expiration dates. Keep the current API credential in `HARN_GITHUB_TOKEN`. For the Git token, select only `inessa13/harn` and `inessa13/davo-tools`. Grant only these repository permissions in addition to mandatory metadata access.
+
+| Permission | API token | Git token |
+| --- | --- | --- |
+| Contents | Read | Read and write |
+| Pull requests | Read and write | None |
+| Actions | Read and write | None |
+| Deployments | Read | None |
+
+Save the Git token as one line outside the checkout and workspace. In an interactive Bash shell on the server, use hidden input to keep it out of command history and arguments.
+
+```sh
+(
+  set -eu
+  set +x
+  umask 077
+  mkdir -p /opt/harn/secrets
+  file=$(mktemp /opt/harn/secrets/github_git_token.XXXXXX)
+  trap 'rm -f "$file"' EXIT
+  read -rsp 'GitHub Git token> ' pat
+  printf '\n'
+  test -n "$pat"
+  printf '%s\n' "$pat" > "$file"
+  chmod 600 "$file"
+  mv "$file" /opt/harn/secrets/github_git_token
+)
+```
+
+Set `HARN_GITHUB_GIT_TOKEN_PATH=/opt/harn/secrets/github_git_token` in the server's private `.env`. Apply [master protection](releases.md#merge-into-master) and use the [deployment workflow](releases.md#deploy-harn). Confirm the SQLite backup. No database migration or catalog edit is needed. Compose mounts the file read-only at `/run/secrets/github_git_token` in `harn`. After replacing the file on rotation, recreate the orchestrator to refresh the bind mount.
+
+For a verified GitHub HTTPS push, the helper answers only for the exact repository on `github.com` in the temporary bare repository. Redirects and inherited Git helpers are disabled for that push. A blank path keeps the existing Git credential setup. A broken configured file cannot fall back to API credentials or another helper. The API client never reads the Git file. The Git token lacks [Actions workflow dispatch permission](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). The orchestrator can access both secrets and the Docker socket, so deploy only trusted revisions.
+
+From the server checkout, test authentication against the public repositories with a dry run. This does not create a branch or exercise all server-side branch rules.
+
+```sh
+docker compose exec -T harn python - <<'PY'
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from harn.config import Settings
+from harn.git_transport import git, push_verified
+from harn.git_urls import Repository
+
+token_file = Settings().github_git_token_path
+if token_file is None or not token_file.is_file():
+    raise SystemExit("Check the mounted Git token file.")
+for name in ("harn", "davo-tools"):
+    repo = Repository.parse(f"https://github.com/inessa13/{name}")
+    with TemporaryDirectory() as directory:
+        bare = Path(directory)
+        git("clone", "--bare", "--template=", "--depth=1", "--branch=develop",
+            "--", repo.remote, ".", cwd=bare, failure="Cannot read develop.")
+        push_verified(bare, repo, "HEAD:refs/heads/harn-access-check", token_file, dry_run=True)
+        print(name, "dry run passed")
+PY
+```
+
+For a failed publication, check the saved source, target and SHA in the [publication journal](#upgrade-to-automatic-publication). For authentication errors, check file readability, format and expiration. For write denials, verify the repository selection and Contents permission. For rejected updates, inspect branch rules and the remote SHA. Never force the push. After fixing access, send `/retry` from an allowlisted personal Telegram account in the affected topic only. Confirm the verified branch tip, one open PR into the saved target and the task's `DONE` state.
+
 ### Disposable recording and PR checks
 
 Run the following procedure once with GitHub.com (`owner/repo`) and once with Bitbucket Cloud (`workspace/repo_slug`). Use repositories approved for disposable writes and unique branch names. Use an isolated database, Telegram forum and workspace. Keep production branches and existing staging tasks out of this exercise.

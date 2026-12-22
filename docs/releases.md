@@ -2,19 +2,9 @@
 
 ## Merge into master
 
-**Every merge into `master` must use `git merge --no-ff`**, even when a fast-forward is possible. This keeps a separate merge commit for each integration. On GitHub, select **Create a merge commit**. Squash merges, rebase merges and direct pushes of development commits to `master` bypass this rule.
+Protect `master` in `inessa13/harn` with an active branch ruleset. Target only `refs/heads/master`, leave the bypass list empty (including administrators), require a pull request with zero required approvals, restrict deletions and block force pushes. Enable merge commits in repository settings and select only **Merge** as the allowed merge method in the rule. Leave `develop` unprotected. [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 
-To merge the published `develop` branch from a clean checkout, first check that local `master` matches `origin/master` after fetching.
-
-```sh
-git fetch origin
-git switch master
-git status -sb
-git merge --no-ff origin/develop
-git push origin master
-```
-
-Deploy the resulting merge commit through Actions when ready.
+Open a PR from the published release branch (normally `develop`) into `master`. Check the diff and tests, then choose **Create a merge commit** on GitHub or run `gh pr merge <number> --merge`. This preserves the separate merge commit required by `git merge --no-ff`. Direct pushes to `master` are prohibited. Deploy the resulting merge commit through Actions when ready.
 
 ## Deploy harn
 
@@ -63,7 +53,7 @@ If AWS authentication fails, check the role trust policy and environment variabl
 
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 
-- GitHub uses `HARN_GITHUB_TOKEN` with Deployments read and Actions write on each managed repository.
+- GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write on each managed repository. Keep the Git publication token separate.
 - Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. The bot uses the repository's default branch for the pipeline context.
 
 ## Connect another project

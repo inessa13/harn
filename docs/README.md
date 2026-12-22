@@ -8,7 +8,9 @@ For Git access, catalog settings, preparation recovery, independent verification
 
 For worker mounts, model access and upgrade behavior, see the [Codex runtime](drafting.md).
 
-All [merges into `master`](releases.md#merge-into-master) must use `git merge --no-ff`.
+[Merges into `master`](releases.md#merge-into-master) require a pull request and a merge commit (`--no-ff`).
+
+See [GitHub HTTPS publication](staging.md#github-https-publication) for token setup and a dry run.
 
 See [staging deployments and rollbacks](releases.md) for GitHub Actions, Telegram release history, recovery and onboarding another repository.
 

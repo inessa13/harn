@@ -12,6 +12,7 @@ from pydantic import (
     StringConstraints,
     UrlConstraints,
     ValidationError,
+    field_validator,
     model_validator,
 )
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict, SettingsError
@@ -52,6 +53,7 @@ class Settings(BaseSettings):
     )
 
     github_token: SecretStr = SecretStr("")
+    github_git_token_path: Path | None = None
     bitbucket_email: SecretStr = SecretStr("")
     bitbucket_api_token: SecretStr = SecretStr("")
     bot_token: Annotated[SecretStr, Field(min_length=1)]
@@ -70,6 +72,15 @@ class Settings(BaseSettings):
     draft_models: Annotated[tuple[ModelId, ...] | None, NoDecode, BeforeValidator(decode_models)] = None
     database_path: Path = Path("data/orchestrator.db")
 
+    @field_validator("github_git_token_path", mode="before")
+    @classmethod
+    def validate_git_token_path(cls, value):
+        if value is None or value == "":
+            return None
+        if not Path(value).is_absolute():
+            raise ValueError("Expected an absolute Git token file path.")
+        return value
+
     @model_validator(mode="after")
     def validate_model_list(self):
         if self.draft_models is not None:
@@ -84,7 +95,8 @@ class Settings(BaseSettings):
 
 _SETTING_HINTS = {
     "allowed_user_ids": "Set at least one Telegram user ID in .env, for example [123456789].",
-    "github_token": "Set the GitHub PR token or leave it empty.",
+    "github_token": "Set the GitHub API token or leave it empty.",
+    "github_git_token_path": "Set the absolute path to the GitHub Git token file or leave it empty.",
     "bitbucket_email": "Set the Atlassian account email or leave it empty.",
     "bitbucket_api_token": "Set the Bitbucket PR token or leave it empty.",
     "bot_token": "Set the Telegram bot token from @BotFather in .env.",
