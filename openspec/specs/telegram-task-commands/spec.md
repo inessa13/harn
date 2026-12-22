@@ -382,10 +382,6 @@ Only a personal account on the existing allowlist in the configured forum and or
 - **THEN** the preview identifies PR 15, `ai/task-42 → master` and the verified commit and explains that the resulting merge commit will be deployed to staging
 - **AND** cancelling the preview invalidates it and leaves both provider and release state unchanged
 
-#### Scenario: Deployment only
-- **WHEN** a member reviews a proven manual merge or a deployment retry
-- **THEN** the preview shows the precise deployment candidate and states that no merge will occur
-
 #### Scenario: Invalid or unauthorized callback
 - **WHEN** another member, a removed user, a different topic or a tampered, cancelled, stale or replayed callback attempts to authorize an action
 - **THEN** harn performs no push, merge or dispatch and an unauthorized caller cannot cancel the request
@@ -393,6 +389,22 @@ Only a personal account on the existing allowlist in the configured forum and or
 #### Scenario: Release needs a branch update
 - **WHEN** the verified branch lacks the current master tip
 - **THEN** the preview explains that confirmation includes rebase, tests and updating the same PR, followed by automatic release on a clean replay or fresh confirmation after conflicts
+
+### Requirement: Abbreviate revisions in release previews
+
+Every `Confirm release` preview SHALL show only the first seven characters of each SHA and omit behind/ahead counts. harn SHALL retain full SHAs in the saved snapshot and use full SHAs for confirmation checks and provider requests.
+
+#### Scenario: Release preview includes an older PR destination
+- **WHEN** a release requires a rebase and the PR reports a verified older destination
+- **THEN** the preview abbreviates the verified head, current master, older destination and current staging SHA
+
+#### Scenario: Deployment only
+- **WHEN** a member reviews a proven manual merge or a deployment retry
+- **THEN** the preview shows the first seven characters of the deployment candidate's SHA and states that no merge will occur
+
+#### Scenario: Master changes without changing its displayed prefix
+- **WHEN** master moves to a different commit with the same first seven SHA characters before release confirmation
+- **THEN** harn rejects the confirmation and performs no push, merge or deployment
 
 ### Requirement: Deliver release events to the original topic
 

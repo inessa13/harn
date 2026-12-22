@@ -231,8 +231,14 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
             "No merge or deployment will occur."
         )
     else:
-        assert preview.startswith("Confirm release") and "behind" not in preview
-        assert host.master in preview and host.destination in preview and host.p.sha in preview
+        assert preview == (
+            f"Confirm release\n\nTask: #11\nService: api\nEnvironment: staging\nPull request: #8 {host.p.pr_url}\n"
+            f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\nCurrent master: {host.master[:7]}\n"
+            f"PR reports an older destination: {host.destination[:7]}\nCurrent staging: {host.master[:7]}\n\n"
+            "Rebase onto master, run saved tests and update this PR on success. "
+            "A clean replay continues automatically to merge and staging deployment. "
+            "Any conflict requires fresh release confirmation after resolution."
+        )
     assert bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text.endswith("ui")
     store = await open_store()
     await release_controls.recover(store)

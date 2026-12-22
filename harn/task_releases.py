@@ -170,11 +170,11 @@ def describe(data, live=None):
                 f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
                 f"Verified commit: {data['head'][:7]}\nCurrent master: {data['master'][:7]}\n{lag}{distance}\n\n"
                 f"{plan} No merge or deployment will occur.")
-    lag = f"PR reports an older destination: {live.destination}\n" if older else ""
+    lag = f"PR reports an older destination: {live.destination[:7]}\n" if older else ""
     text = (f"Confirm release\n\nTask: #{data['task']}\nService: {data['alias']}\nEnvironment: staging\n"
             f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-            f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n"
-            f"{lag}Current staging: {data['staging']['sha']}\n\n")
+            f"Verified commit: {data['head'][:7]}\nCurrent master: {data['master'][:7]}\n"
+            f"{lag}Current staging: {data['staging']['sha'][:7]}\n\n")
     if data["action"] == "merge":
         text += "Merge the pull request and deploy the resulting merge commit to staging."
     elif data["action"] == "update":
@@ -182,10 +182,10 @@ def describe(data, live=None):
                  "A clean replay continues automatically to merge and staging deployment. "
                  "Any conflict requires fresh release confirmation after resolution.")
     elif data["action"] == "retry":
-        text += f"Retry deployment of {data['candidate']}. No merge will occur."
+        text += f"Retry deployment of {data['candidate'][:7]}. No merge will occur."
     else:
         later = ", including later changes" if data["candidate"] != data["merge"] else ""
-        text += f"Already merged. Deploy current master at {data['candidate']}{later}. No merge will occur."
+        text += f"Already merged. Deploy current master at {data['candidate'][:7]}{later}. No merge will occur."
     if data["warning"]:
         text += "\n⚠️ Deployment could remove changes from the current staging revision."
     return text
