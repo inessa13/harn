@@ -2,18 +2,21 @@
 
 import asyncio
 import re
+from base64 import b64decode
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+import yaml
 
 from .config import Settings
 from .git_transport import WorkspaceError, lookup_branch
 from .git_urls import Host, Repository
-from .interfaces import Failure, ProviderError, full_sha
+from .interfaces import Blocked, Failure, ProviderError, full_sha
 from .provider_http import api_client, next_page, request
 
 
@@ -24,6 +27,8 @@ class Release:
     state: str
     date: datetime
     title: str
+    run_url: str | None = None
+    pipeline: str | None = None
 
     def __post_init__(self):
         if not self.id or not full_sha(self.sha) or not isinstance(self.title, str):
@@ -109,7 +114,7 @@ class Deployments:
                 status = next((s for s in statuses if s["state"] != "inactive"), {})
                 state = status.get("state", "pending")
                 date = timestamp(status.get("created_at") or item["created_at"])
-                result.append(Release(deployment, sha, state, date, item.get("description") or ""))
+                result.append(Release(deployment, sha, state, date, item.get("description") or "", status.get("log_url")))
                 if state == "success":
                     active_sha = active_sha or sha
                     if not prefix and limit is None and sha != active_sha:
@@ -142,8 +147,9 @@ class Deployments:
                 status = "success" if state["status"]["name"] == "SUCCESSFUL" else "failure"
             date = (state.get("completion_date") or state.get("start_date") or state.get("completed_on")
                     or state.get("started_on") or item.get("created_on") or release["created_on"])
+            pipeline = release.get("pipeline") or item.get("pipeline") or {}
             result.append(Release(item["uuid"], commit["hash"], status, timestamp(date),
-                                  commit.get("message") or release.get("name") or ""))
+                                  commit.get("message") or release.get("name") or "", pipeline=pipeline.get("uuid")))
         return sorted(result, key=lambda r: r.date, reverse=True)
 
     async def default_branch(self, client) -> str:
@@ -162,11 +168,103 @@ class Deployments:
                 raise exc from None
         raise ProviderError(self.repo.host, "default branch", Failure.MALFORMED)
 
-    async def dispatch(self, sha: str) -> Run:
+    async def preflight(self, revision: str):
+        """Snapshot the dispatch contract, live activity and staging boundary."""
+        if not full_sha(revision):
+            raise ValueError
+        history = await self.history(limit=1)
+        active = current(history)
+        if not active:
+            raise Blocked("No successful staging deployment. Configure reporting and deploy manually first.")
+        latest = history[0]
+        if latest.state not in ("success", "failure", "error"):
+            raise Blocked("Another staging deployment is pending.")
+        async with self.client("deployment configuration") as client:
+            async def read(resource, **params):
+                return await request(client, self.repo.host, "deployment configuration",
+                                     f"{self.root}/{resource}", params=params)
+
+            branch = await self.default_branch(client)
+            try:
+                if self.github:
+                    workflow = "actions/workflows/deploy.yml"
+                    meta = (await read(workflow)).json()
+                    if meta["state"] != "active" or meta["path"] != ".github/workflows/deploy.yml":
+                        raise Blocked("Enable the Deploy workflow.")
+                    if self.repo.path.endswith("/harn") and branch != "master":
+                        raise Blocked("harn requires master as the workflow ref.")
+                    file = (await read("contents/.github/workflows/deploy.yml", ref=branch)).json()
+                    source = b64decode(file["content"])
+                    config = yaml.safe_load(source)
+                    # PyYAML interprets the unquoted Actions key 'on' as boolean True.
+                    triggers = config.get("on", config.get(True))
+                    version = triggers["workflow_dispatch"]["inputs"]["version"]
+                    run_link = f"https://github.com/{self.repo.path}/actions/runs/"
+                    if (version.get("type", "string") != "string" or "push" in triggers
+                            or not config["jobs"] or not re.fullmatch(re.escape(run_link) + r"[1-9][0-9]*",
+                                                                    active.run_url or "", re.I)):
+                        raise Blocked("Deploy needs manual version input and staging reporting with run links.")
+                    runs = (await read(workflow + "/runs", per_page=100)).json()["workflow_runs"]
+                    if any(r["status"] != "completed" for r in runs):
+                        raise Blocked("Another Deploy run is pending.")
+                else:
+                    source = (await read(f"src/{revision}/bitbucket-pipelines.yml")).content
+                    steps = yaml.safe_load(source)["pipelines"]["custom"]["deploy"]
+                    if not any(s.get("step", {}).get("deployment") == "staging" for s in steps):
+                        raise Blocked("Configure a staging step in the custom deploy pipeline.")
+                    if not active.pipeline:
+                        raise Blocked("Staging reporting needs a pipeline identifier.")
+                    UUID(active.pipeline)
+                    runs = (await read("pipelines", sort="-created_on", pagelen=100)).json()["values"]
+                    if any(r["state"]["name"] != "COMPLETED"
+                           and r["target"].get("selector", {}).get("pattern") == "deploy" for r in runs):
+                        raise Blocked("Another deploy pipeline is pending.")
+            except ProviderError as exc:
+                if exc.status == 404:
+                    raise Blocked("Deploy configuration is missing or inaccessible.") from None
+                raise
+            except (yaml.YAMLError, KeyError, AttributeError, TypeError, ValueError, RecursionError):
+                raise Blocked("Incompatible deployment configuration. Check the staging contract.") from None
+            return dict(branch=branch, config=sha256(source).hexdigest(), current=active.id,
+                        sha=active.sha, latest=latest.id, state=latest.state, latest_sha=latest.sha)
+
+    async def evidence(self, run: Run, sha: str):
+        """A terminal CI status alone cannot prove a staging deployment."""
+        result = await self.result(run.id, expected=run, sha=sha)
+        if not result:
+            return None, None
+        async with self.client("deployment evidence") as client:
+            if self.github:
+                matches = []
+                async for item in self.pages(client, "deployments"):
+                    if item["environment"] != "staging":
+                        continue
+                    deployment = number(item["id"])
+                    statuses = (await request(client, self.repo.host, "statuses",
+                                f"{self.root}/deployments/{deployment}/statuses")).json()
+                    status = next((s for s in statuses if s["state"] != "inactive"), {})
+                    if status.get("log_url") == run.url:
+                        matches.append((deployment, item["sha"], status["state"]))
+                        break
+            else:
+                matches = [(r.id, r.sha, r.state) for r in await self.bitbucket_history(client)
+                           if r.pipeline and UUID(r.pipeline) == UUID(run.id)]
+            if not matches:
+                return ("FAILED" if result == "failure" else None), None
+            deployment, actual, state = matches[0]
+            if len(matches) != 1 or actual != sha:
+                return "UNKNOWN", deployment
+            if state in ("success", "failure", "error"):
+                if (result == "success") != (state == "success"):
+                    return "UNKNOWN", deployment
+                return ("RELEASED" if state == "success" else "FAILED"), deployment
+            return None, deployment
+
+    async def dispatch(self, sha: str, *, branch=None) -> Run:
         if not full_sha(sha):
             raise ValueError("Expected a full commit SHA.")
         async with self.client("dispatch") as client:
-            branch = await self.default_branch(client)
+            branch = branch or await self.default_branch(client)
             if self.github:
                 response = await request(client, self.repo.host, "dispatch",
                                          f"{self.root}/actions/workflows/deploy.yml/dispatches",
@@ -184,20 +282,38 @@ class Deployments:
             build = number(data["build_number"])
             return Run(str(UUID(data["uuid"])), f"https://bitbucket.org/{self.repo.path}/pipelines/results/{build}")
 
-    async def result(self, run_id: str) -> str | None:
+    async def result(self, run_id: str, *, expected=None, sha=None) -> str | None:
         async with self.client("run status") as client:
             if self.github:
                 path = f"{self.root}/actions/runs/{number(int(run_id))}"
             else:
                 path = f"{self.root}/pipelines/{{{UUID(run_id)}}}"
             data = (await request(client, self.repo.host, "run status", path)).json()
+            if expected:
+                if self.github:
+                    valid = (number(data["id"]) == run_id and data["html_url"] == expected.url
+                             and data["repository"]["full_name"].lower() == self.repo.path
+                             and data["event"] == "workflow_dispatch" and data["path"] == ".github/workflows/deploy.yml")
+                else:
+                    target = data["target"]
+                    valid = (str(UUID(data["uuid"])) == run_id and target["commit"]["hash"] == sha
+                             and data["repository"]["full_name"].lower() == self.repo.path
+                             and target["selector"]["pattern"] == "deploy"
+                             and expected.url.endswith("/" + number(data["build_number"])))
+                if not valid:
+                    raise ProviderError(self.repo.host, "run identity", Failure.MALFORMED)
             if self.github:
                 if data["status"] != "completed":
                     return None
+                if expected and data["conclusion"] not in ("success", "failure", "cancelled", "timed_out", "skipped",
+                                                           "action_required", "startup_failure"):
+                    raise ProviderError(self.repo.host, "run conclusion", Failure.MALFORMED)
                 return "success" if data["conclusion"] == "success" else "failure"
             state = data["state"]
             if state["name"] != "COMPLETED":
                 return None
+            if expected and state["result"]["name"] not in ("SUCCESSFUL", "FAILED", "STOPPED", "ERROR", "EXPIRED"):
+                raise ProviderError(self.repo.host, "pipeline result", Failure.MALFORMED)
             return "success" if state["result"]["name"] == "SUCCESSFUL" else "failure"
 
 

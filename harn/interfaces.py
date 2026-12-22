@@ -33,6 +33,14 @@ class PullRequest:
     description: str
 
 
+@dataclass(frozen=True)
+class Inspection:
+    pr: PullRequest
+    master: str
+    merge: str | None
+    ready: bool
+
+
 class Failure(StrEnum):
     CREDENTIALS = "missing API credentials"
     DENIED = "access denied or repository unavailable"
@@ -42,6 +50,10 @@ class Failure(StrEnum):
     MALFORMED = "invalid API response"
     AMBIGUOUS = "multiple matching pull requests"
     UNCERTAIN = "unknown creation outcome"
+
+
+class Blocked(Exception):
+    """A safe release eligibility diagnostic."""
 
 
 class ProviderError(Exception):
@@ -63,6 +75,10 @@ def full_sha(value: str) -> bool:
 class GitProvider(Protocol):
     repository: Repository
 
+    async def inspect_pull(self, number: int) -> Inspection: ...
+    async def parents(self, sha: str) -> list[str]: ...
+    async def ancestor(self, base: str, tip: str) -> bool: ...
+    async def merge(self, expected: Inspection) -> str | None: ...
     def resolve_branch(self, target: str = "") -> Branch: ...
     def commit_url(self, sha: str) -> str: ...
     async def find_pull_request(self, source: str, target: str) -> PullRequest | None: ...

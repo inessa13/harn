@@ -24,7 +24,7 @@ from aiogram.types import (
 )
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, releases
+from . import artifact_runs, release_runs, releases
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
@@ -124,6 +124,20 @@ async def handle_command(
                 reply += f"\nArtifact cleanup: {task.artifact_state}."
         else:
             reply = task_details(task)
+        if task and task.state == "DONE":
+            async with store.engine.connect() as conn:
+                services = await release_runs.published(conn, task.id)
+            if services:
+                reply += "\n" + release_runs.progress(services)
+                if command == "details":
+                    for p in services:
+                        reply += f"\n{p.alias} · {p.state} · {p.candidate or p.sha} · PR #{p.pr_number}"
+                        if p.run_url:
+                            reply += f"\n{p.run_url}"
+                        if p.reason:
+                            reply += f"\n{p.reason}"
+                    await store.queue_reply(incoming, reply, markup=release_runs.markup(services))
+                    return
     await store.queue_reply(incoming, reply)
 
 

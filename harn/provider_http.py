@@ -34,7 +34,7 @@ def api_client(host: Host, operation: str, settings: Settings | None,
 
 
 async def request(client: httpx.AsyncClient, host: Host, operation: str,
-                  path: str, *, params=None, payload=None, expected_status: int | None = None) -> httpx.Response:
+                  path: str, *, params=None, payload=None, expected_status: int | tuple | None = None, put=False) -> httpx.Response:
     """Never retry a write. A successful POST can outlive its response."""
     pattern = r"/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*(?:/\{[0-9a-f-]{36}\})?"
     if not re.fullmatch(pattern, path) or set(path.split("/")) & {".", ".."}:
@@ -42,11 +42,12 @@ async def request(client: httpx.AsyncClient, host: Host, operation: str,
     write = payload is not None
     uncertain = Failure.UNCERTAIN if write else Failure.TRANSPORT
     try:
-        response = await client.request("POST" if write else "GET", path, params=params, json=payload)
+        response = await client.request("PUT" if put else "POST" if write else "GET", path, params=params, json=payload)
     except (httpx.HTTPError, httpx.InvalidURL, OSError):
         raise ProviderError(host, operation, uncertain) from None
     status = response.status_code
-    if status == (expected_status or (201 if write else 200)):
+    expected = expected_status or (201 if write else 200)
+    if status in (expected if isinstance(expected, tuple) else (expected,)):
         return response
     delay = response.headers.get("retry-after", "")
     seconds = int(delay) if re.fullmatch(r"[0-9]{1,9}", delay) else None
@@ -54,7 +55,7 @@ async def request(client: httpx.AsyncClient, host: Host, operation: str,
         kind = Failure.THROTTLED
     elif status in {401, 403, 404}:
         kind = Failure.DENIED
-    elif status in {400, 409, 422}:
+    elif status in {400, 405, 409, 422}:
         kind = Failure.CONFLICT
     elif write or status >= 500 or status == 408:
         kind = uncertain

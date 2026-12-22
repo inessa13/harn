@@ -4,7 +4,7 @@
 
 Protect `master` in `inessa13/harn` with an active branch ruleset. Target only `refs/heads/master`, leave the bypass list empty (including administrators), require a pull request with zero required approvals, restrict deletions and block force pushes. Enable merge commits in repository settings and select only **Merge** as the allowed merge method in the rule. Leave `develop` unprotected. [GitHub rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 
-Open a PR from the published release branch (normally `develop`) into `master`. Check the diff and tests, then choose **Create a merge commit** on GitHub or run `gh pr merge <number> --merge`. This preserves the separate merge commit required by `git merge --no-ff`. Direct pushes to `master` are prohibited. Deploy the resulting merge commit through Actions when ready.
+Open new task PRs from `ai/task-<id>` directly into `master`. Keep recorded branches on earlier tasks intact. Enforce required provider checks with no bypass on both hosts. Wait for checks, review the diff, then choose **Create a merge commit** on GitHub or run `gh pr merge <number> --merge`. This preserves the separate merge commit required by `git merge --no-ff`. Direct pushes to `master` are prohibited. Deploy the resulting merge commit through Actions when ready.
 
 ## Deploy harn
 
@@ -53,8 +53,8 @@ If AWS authentication fails, check the role trust policy and environment variabl
 
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 
-- GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write on each managed repository. Keep the Git publication token separate.
-- Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. The bot uses the repository's default branch for the pipeline context.
+- GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write on each managed repository. Keep the Git publication token separate. Its only API use is the confirmed PUT to `/repos/{owner}/{repo}/pulls/{number}/merge` with `merge_method=merge` and the verified head SHA. No redirects or fallback are allowed.
+- Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. Keep PR read/write for the merge request with `merge_strategy=merge_commit`. Grant `read:repository:bitbucket` for source, branch and ancestry checks. The bot uses the repository's default branch for the pipeline context.
 
 ## Connect another project
 
@@ -81,3 +81,25 @@ docker compose exec -T harn ls /var/lib/harn
 ```
 
 A rollback rebuilds the selected commit and preserves current data. Check database compatibility first. When a dispatch outcome is unknown, inspect CI before submitting another request. The bot never resends an uncertain POST. It resumes polling known run IDs from SQLite on startup. If harn fails to start or the deployed revision lacks release support, use **Actions → Deploy** from `master` to restore a compatible version. Inspect the actual running services after a failed deployment, since the checkout or containers may already have changed.
+
+## Task release prerequisites
+
+Check branch protection, merge commits and required checks on each provider. Keep deployment explicit. The shared catalog selects master for new task PRs independently of the branch holding the catalog. A saved develop PR needs a manual review and retargeting before release. harn checks the live PR by number, verifies both repository identities and proves the verified head is the second parent of a merge on master. For a manual merge it offers current master, including later changes. A confirmed automatic merge deploys the exact resulting SHA even if master advances.
+
+Verify the default-branch deployment contract with a manual staging run. GitHub needs an active manual `deploy.yml` with a string `version` input and deployment status `log_url` pointing to the Actions run. Bitbucket needs a custom `deploy` pipeline with a staging step in the candidate revision and a pipeline UUID in deployment history. Verify the runner serializes deployments. Empty history, missing configuration, denied reads, incompatible reporting and competing runs block releases. Support for `davo-tools` remains unconfirmed. Verify its protections, workflow and reporting before enabling releases.
+
+## Recover a task release
+
+Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity, CI configuration or the PR require a fresh review. A successful run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
+
+Inspect the journal from the server checkout. Keep the database private.
+
+```sh
+docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
+  'SELECT id,task_id,alias,state,phase,merge_sha,candidate,run_id,run_url,deployment_id FROM release_attempts ORDER BY id;'
+```
+
+- For an uncertain merge, inspect the PR and parents. The bot rereads the recorded PR and resumes only after proving both parents and inclusion on master. Never issue a second merge to test the result.
+- For `UNKNOWN` dispatch, check provider audit records. Never identify the run by time or SHA alone. Without unique evidence, leave the slot reserved. When authoritative evidence identifies the original run, use `docker compose exec -T harn python -m harn.reconcile_release ATTEMPT_ID RUN_ID`. For Bitbucket supply the pipeline UUID and append `--build BUILD_NUMBER`. This checks the run and matching new terminal deployment before binding the run for polling. It cannot dispatch. A confirmed failure permits a freshly confirmed retry of the saved SHA.
+- For self-deployment, preserve the SQLite volume. Confirm startup resumes tracking the recorded run, then compare the deployment status, running SHA and original topic notice. A manual run does not create a task release.
+- Before downgrade stop new confirmations, reconcile active operations, back up SQLite and record run IDs. Restore a compatible revision through the manual workflow. Earlier builds cannot enforce the shared reservation or resume task releases. Inspect outstanding CI before resuming service.

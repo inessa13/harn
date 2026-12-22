@@ -128,3 +128,28 @@ async def test_failed_current_or_ambiguous_sha(settings, store, bot, api):
         await handle_update(event(i, "/rollback api " + arg), settings, store, bot)
         assert not (await reply(bot, store))[1]
     api.dispatch.assert_not_awaited()
+
+
+async def test_scope_before_api(settings, store, bot, api, catalog):
+    from harn.releases import project_key
+    from tests.fixtures import CATALOG
+
+    await handle_update(event(40, "repos: api\nTest"), settings, store, bot)
+    await reply(bot, store)
+    await handle_update(event(41, "/releases"), settings, store, bot)
+    text, _ = await reply(bot, store)
+    assert "api" in text and "ui" not in text
+    api.history.assert_awaited_once()
+    api.history.reset_mock()
+    await handle_update(event(42, "/releases ui 2"), settings, store, bot)
+    assert "registered" in (await reply(bot, store))[0]
+    key = project_key("ui", CATALOG["ui"]["url"])
+    for n, data in enumerate((f"rel:p:{key}:2", f"rel:t:{key}:{B}"), 43):
+        await handle_update(approval_event(n, data, topic=10), settings, store, bot)
+        assert "registered" in bot.answer_callback_query.await_args.kwargs["text"]
+    catalog.return_value = {"api": {"url": "https://github.com/other/app"}, "ui": CATALOG["ui"]}
+    await handle_update(event(45, "/releases"), settings, store, bot)
+    assert "unavailable" in (await reply(bot, store))[0]
+    api.history.assert_not_awaited()
+    await handle_update(event(46, "/rollback ui"), settings, store, bot)
+    assert "Confirm rollback" in (await reply(bot, store))[0]

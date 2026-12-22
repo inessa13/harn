@@ -18,7 +18,7 @@ ssh -o IdentitiesOnly=yes -i "$staging_key" "$staging_host"
 | Worker image and networks | `harn-drafting:local`, internal `harn_drafting`, outbound `harn_implementation` |
 | SQLite | Volume `harn_harn-data`, file `/var/lib/harn/orchestrator.db` inside the orchestrator |
 | Task workspaces | `/opt/harn/agent-workspaces/<id>` on the host, `/var/lib/harn-workspaces/<id>` inside the orchestrator |
-| Test projects | `davo-tools` on GitHub and `personal_site` on Bitbucket Cloud, both targeting `develop` |
+| Test projects | `davo-tools` on GitHub and `personal_site` on Bitbucket Cloud, both targeting `master` for new tasks |
 
 ## Inspect the active deployment
 
@@ -438,7 +438,7 @@ Save the Git token as one line outside the checkout and workspace. In an interac
 
 Set `HARN_GITHUB_GIT_TOKEN_PATH=/opt/harn/secrets/github_git_token` in the server's private `.env`. Apply [master protection](releases.md#merge-into-master) and use the [deployment workflow](releases.md#deploy-harn). Confirm the SQLite backup. No database migration or catalog edit is needed. Compose mounts the file read-only at `/run/secrets/github_git_token` in `harn`. After replacing the file on rotation, recreate the orchestrator to refresh the bind mount.
 
-For a verified GitHub HTTPS push, the helper answers only for the exact repository on `github.com` in the temporary bare repository. Redirects and inherited Git helpers are disabled for that push. A blank path keeps the existing Git credential setup. A broken configured file cannot fall back to API credentials or another helper. The API client never reads the Git file. The Git token lacks [Actions workflow dispatch permission](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). The orchestrator can access both secrets and the Docker socket, so deploy only trusted revisions.
+For a verified GitHub HTTPS push, the helper answers only for the exact repository on `github.com` in the temporary bare repository. Redirects and inherited Git helpers are disabled for that push. A blank path keeps the existing Git credential setup. A broken configured file cannot fall back to API credentials or another helper. The only API exception is a confirmed task merge. A dedicated client reads the Git file for one PUT to `https://api.github.com/repos/{owner}/{repo}/pulls/{number}/merge` with the verified SHA and merge method. It rejects redirects and never retries or substitutes credentials. The API token handles all other GitHub API operations. Require direct task PRs to protected `master`, merge commits and passing required checks. Keep saved legacy targets intact. The Git token lacks [Actions workflow dispatch permission](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event). The orchestrator can access both secrets and the Docker socket, so deploy only trusted revisions.
 
 From the server checkout, test authentication against the public repositories with a dry run. This does not create a branch or exercise all server-side branch rules.
 

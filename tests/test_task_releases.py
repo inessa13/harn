@@ -1,0 +1,377 @@
+import asyncio
+import json
+import sqlite3
+from base64 import b64encode
+from dataclasses import replace
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+import pytest
+import pytest_asyncio
+from pydantic import SecretStr
+
+from harn import release_runs
+from harn import task_releases as releases
+from harn.deployments import Deployments
+from harn.git_providers import provider_for
+from harn.git_urls import Repository
+from harn.interfaces import Blocked, ProviderError
+from harn.telegram import handle_update
+from tests.fixtures import CATALOG, approval_event, event
+from tests.test_publication import Remotes, verified
+from tests.test_recording import TOPIC
+from tests.test_release_providers import Remote
+from tests.test_release_runs import actor
+from tests.test_releases import A, B, C
+
+pytestmark = pytest.mark.asyncio
+D = "d" * 40
+NOW = "2026-12-20T10:00:00Z"
+
+
+class Service(Remote):
+    def __init__(self, p):
+        super().__init__(p.alias == "api")
+        self.repo = Repository.parse(p.repository)
+        self.source = self.repo.path
+        self.p = p
+        self.parents = [A, p.sha]
+        self.dispatches = []
+        self.current = A
+        self.report = "success"
+        self.result = "success"
+        self.environment = "staging"
+        self.configured = True
+        self.busy = False
+        self.lose = False
+        self.wrong_sha = False
+        self.transport = httpx.MockTransport(self)
+
+    def pull(self):
+        data = super().pull()
+        if self.github:
+            data["head"].update(ref=self.p.source, sha=self.p.sha)
+        else:
+            data["source"].update(branch=dict(name=self.p.source), commit=dict(hash=self.p.sha))
+            data["links"]["html"]["href"] = self.p.pr_url
+        return data
+
+    def __call__(self, req):
+        path = req.url.path
+        if "/pulls/" in path or "/pullrequests/" in path or path.endswith("/branches/master") or path.endswith("/" + C):
+            response = super().__call__(req)
+            if req.method != "GET" and self.status in (200, 202):
+                self.merged = True
+                self.tip = C
+            return response
+        if "/compare/" in path or "/merge-base/" in path:
+            base = path.split("/")[-1].split(".")[0]
+            sha = A if base == B else base
+            return httpx.Response(200, json=dict(merge_base_commit=dict(sha=sha), hash=sha))
+        n = len(self.dispatches)
+        url = f"https://github.com/{self.repo.path}/actions/runs/{n}"
+        def ok(**data):
+            return httpx.Response(200, json=data)
+        if req.method == "POST":
+            data = json.loads(req.content)
+            if self.github:
+                assert data["ref"] == "master"
+                sha = data["inputs"]["version"]
+            else:
+                assert data["target"]["selector"]["pattern"] == "deploy"
+                sha = data["target"]["commit"]["hash"]
+            self.dispatches.append(sha)
+            if self.lose:
+                raise httpx.ReadTimeout("lost")
+            if self.github:
+                return ok(workflow_run_id=n + 1)
+            return httpx.Response(201, json=dict(uuid=str(UUID(int=n+1)), build_number=n+1))
+        if path.endswith("/deployments"):
+            rows = []
+            for i in ([n, 0] if n else [0]):
+                sha = (B if self.wrong_sha else self.dispatches[-1]) if i else self.current
+                env = self.environment if i else "staging"
+                if self.github:
+                    rows.append(dict(id=i+10, sha=sha, environment=env, created_at=NOW))
+                else:
+                    state = dict(name="COMPLETED", status=dict(name="SUCCESSFUL" if not i or self.report=="success" else "FAILED"))
+                    rows.append(dict(uuid=str(i+10), environment=dict(name=env), state=state, created_on=NOW,
+                                     release=dict(commit=dict(hash=sha), pipeline=dict(uuid=str(UUID(int=i))))))
+            return httpx.Response(200, json=rows if self.github else dict(values=rows))
+        if path.endswith("/statuses"):
+            old = path.endswith("/10/statuses")
+            return httpx.Response(200, json=[dict(state="success" if old else self.report,
+                                                  log_url=url.rsplit("/", 1)[0]+"/950" if old else url)])
+        if path.endswith("deploy.yml"):
+            if not self.configured:
+                return httpx.Response(404)
+            return ok(state="active", path=".github/workflows/deploy.yml",
+                      content=b64encode(Path(".github/workflows/deploy.yml").read_bytes()).decode())
+        if path.endswith("pipelines.yml"):
+            value = "deploy" if self.configured else "other"
+            return httpx.Response(200, text=f"pipelines: {{custom: {{{value}: [{{step: {{deployment: staging}}}}]}}}}")
+        if path.endswith("/runs") or path.endswith("/pipelines"):
+            run = dict(state=dict(name="IN_PROGRESS"), target=dict(selector=dict(pattern="deploy")), status="queued")
+            return ok(workflow_runs=[run] if self.busy else [], values=[run] if self.busy else [])
+        if "/actions/runs/" in path:
+            return ok(id=n, html_url=url, status="completed", conclusion=self.result,
+                      repository=dict(full_name=self.repo.path), event="workflow_dispatch", path=".github/workflows/deploy.yml")
+        if "/pipelines/" in path:
+            return ok(uuid=str(UUID(int=n)), build_number=n, repository=dict(full_name=self.repo.path),
+                      target=dict(commit=dict(hash=self.dispatches[-1]), selector=dict(pattern="deploy")),
+                      state=dict(name="COMPLETED", result=dict(name="SUCCESSFUL" if self.result=="success" else "FAILED")))
+        assert path.endswith(self.repo.path)
+        return ok(default_branch="master", mainbranch=dict(name="master"))
+
+
+@pytest_asyncio.fixture
+async def services(store, settings, tmp_path, db_path, monkeypatch):
+    settings.github_token = SecretStr("api_secret")
+    settings.github_git_token_path = tmp_path / "credential"
+    settings.github_git_token_path.write_text("git_secret")
+    settings.bitbucket_email = SecretStr("test@example.org")
+    settings.bitbucket_api_token = SecretStr("bb_secret")
+    await verified(settings, store, tmp_path)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE project_bases SET branch='master'")
+    await Remotes().run(store)
+    with sqlite3.connect(db_path) as db:
+        reply, markup = db.execute("SELECT reply,markup FROM publication_events").fetchone()
+        assert "Release progress: 0/2" in reply and len(json.loads(markup)["inline_keyboard"]) == 2
+        # A sanitized older task with a retargeted PR and no publication keyboard.
+        db.execute("UPDATE tasks SET id=8 WHERE id=3")
+        for table in ("publication_batches", "publications", "publication_events", "verification_requests",
+                      "project_bases", "draft_runs"):
+            db.execute(f"UPDATE {table} SET task_id=8 WHERE task_id=3")
+        db.execute("UPDATE publications SET source='ai/task-8',target='develop' WHERE alias='api'")
+        db.execute("UPDATE publications SET source='ai/task-8'")
+        db.execute("UPDATE publication_events SET markup=NULL")
+    async with store.engine.connect() as conn:
+        hosts = {p.alias: Service(p) for p in await release_runs.published(conn, 8)}
+    monkeypatch.setattr(releases, "load_catalog", lambda _, fresh: CATALOG)
+    transports = {s.repo: s.transport for s in hosts.values()}
+    monkeypatch.setattr(releases, "provider_for", lambda r, s: provider_for(r, s, transport=transports[r]))
+    monkeypatch.setattr(releases, "Deployments", lambda r, s: Deployments(r, s, transports[r]))
+    return hosts["api"], hosts["ui"]
+
+
+async def preview(store, settings, svc, update=500):
+    msg = replace(actor, update_id=update)
+    await releases.callback(settings, store, msg, "s", str(svc.p.selection))
+    async with store.engine.connect() as conn:
+        row = (await conn.exec_driver_sql("SELECT * FROM processed_updates WHERE update_id=?", (update,))).one()
+        return row.reply, json.loads(row.markup)["inline_keyboard"][0][0]["callback_data"][6:]
+
+
+async def start(store, settings, svc, update=500):
+    _, key = await preview(store, settings, svc, update)
+    assert "requested" in await releases.callback(settings, store, actor, "c", key)
+    assert "unavailable" in await releases.callback(settings, store, actor, "c", key)
+
+
+async def test_restart_retry(store, settings, services, open_store, db_path):
+    gh, bb = services
+    gh.merged, gh.tip = True, D
+    text, key = await preview(store, settings, gh)
+    assert D in text and "later changes" in text and "No merge" in text
+    await releases.callback(settings, store, actor, "c", key)
+    bb.status = 202
+    await start(store, settings, bb, 501)
+    await releases.check_releases(settings, store)
+    assert gh.dispatches == [D] and not gh.writes
+    assert bb.dispatches == [C] and len(bb.writes) == 1
+    await store.engine.dispose()
+    store = await open_store()
+    bb.report = bb.result = "failure"
+    await releases.check_releases(settings, store)
+    async with store.engine.connect() as conn:
+        rows = await release_runs.published(conn, 8)
+        assert [p.state for p in rows] == ["RELEASED", "FAILED"]
+        assert "1/2" in release_runs.progress(rows)
+    bb.tip = D
+    bb.report = bb.result = "success"
+    await start(store, settings, bb, 502)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    assert bb.dispatches == [C, C] and len(bb.writes) == 1
+    assert (await store.task(-42, TOPIC)).state == "DONE"
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT count(*) FROM release_events").fetchone() == (7,)
+        assert db.execute("SELECT target FROM publications WHERE alias='api'").fetchone() == ("develop",)
+        assert db.execute("SELECT count(*) FROM release_attempts WHERE state='RELEASED'").fetchone() == (2,)
+
+
+async def test_both_open(store, settings, services, db_path):
+    gh, bb = services
+    await asyncio.gather(start(store, settings, gh), start(store, settings, bb, 501))
+    for row in await release_runs.active(store, -42):
+        await releases.check(settings, store, row)
+    gh.tip = D
+    await releases.check_releases(settings, store)
+    assert all(len(s.writes) == 1 and s.dispatches == [C] for s in services)
+    await asyncio.gather(*(releases.check_releases(settings, store) for _ in range(2)))
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT count(*) FROM release_events WHERE event_key='full:8'").fetchone() == (1,)
+
+
+async def test_access_stale_cancel(store, settings, services, db_path, monkeypatch):
+    gh, bb = services
+    gh.current = B
+    text, key = await preview(store, settings, gh)
+    assert "remove changes" in text and B in text
+    for i, kwargs in enumerate((dict(topic=12), dict(actor=8), dict(is_bot=True)), 100):
+        await handle_update(approval_event(i, "rel:x:"+key, **dict({"topic":TOPIC}, **kwargs)), settings, store)
+    assert await release_runs.pending(store, actor, key)
+    await handle_update(approval_event(600, "rel:x:"+key, topic=TOPIC), settings, store)
+    assert not await release_runs.pending(store, actor, key)
+    _, key = await preview(store, settings, gh, 501)
+    gh.current = A
+    with pytest.raises(Blocked):
+        await releases.callback(settings, store, actor, "c", key)
+    assert not gh.writes and not gh.dispatches
+    monkeypatch.setattr(releases, "load_catalog", lambda _, fresh: pytest.fail("offline"))
+    for i, command in enumerate(("/status", "/details"), 700):
+        await handle_update(event(i, command, thread_id=TOPIC), settings, store)
+    with sqlite3.connect(db_path) as db:
+        replies = db.execute("SELECT reply,markup FROM processed_updates WHERE update_id>=700 ORDER BY update_id").fetchall()
+        assert "0/2" in replies[0][0] and "PENDING" in replies[1][0] and "Release api" in replies[1][1]
+
+
+async def test_preflight(store, settings, services):
+    for svc in services:
+        svc.configured = False
+        with pytest.raises(Blocked):
+            await preview(store, settings, svc)
+        svc.configured = True
+        svc.busy = True
+        with pytest.raises(Blocked):
+            await preview(store, settings, svc)
+        assert not svc.writes and not svc.dispatches
+
+
+async def test_uncertain(store, settings, services, open_store):
+    gh, bb = services
+    gh.status = 0
+    bb.lose = True
+    await start(store, settings, gh)
+    await start(store, settings, bb, 501)
+    store = await open_store()
+    await releases.check_releases(settings, store)
+    gh.merged, gh.tip = True, C
+    await releases.check_releases(settings, store)
+    gh.report = "in_progress"
+    await releases.check_releases(settings, store)
+    assert len(await release_runs.active(store, -42)) == 2
+    gh.report = "success"
+    gh.wrong_sha = True
+    await releases.check_releases(settings, store)
+    assert all(a.state == "UNKNOWN" for a in await release_runs.active(store, -42))
+    gh.wrong_sha = False
+    gh.environment = "production"
+    await releases.check_releases(settings, store)
+    assert len(await release_runs.active(store, -42)) == 2
+    gh.environment = "staging"
+    await releases.check_releases(settings, store)
+    unresolved, = await release_runs.active(store, -42)
+    assert unresolved.alias == "ui" and unresolved.state == "UNKNOWN"
+    assert all(len(s.writes) == 1 and s.dispatches == [C] for s in services)
+
+
+async def test_wrong_parents(store, settings, services):
+    for i, svc in enumerate(services):
+        await start(store, settings, svc, 500+i)
+        svc.parents.reverse()
+    await releases.check_releases(settings, store)
+    assert all(not s.dispatches for s in services)
+    assert all(a.state == "UNKNOWN" for a in await release_runs.active(store, -42))
+
+
+async def test_denied_empty_and_superseded(store, settings, services, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from harn.interfaces import Failure
+    gh, bb = services
+    with monkeypatch.context() as patch:
+        patch.setattr(Deployments, "history", AsyncMock(return_value=[]))
+        with pytest.raises(Blocked, match="No successful"):
+            await preview(store, settings, gh)
+        patch.setattr(Deployments, "history", AsyncMock(side_effect=ProviderError(bb.repo.host, "read", Failure.DENIED)))
+        with pytest.raises(ProviderError, match="denied"):
+            await preview(store, settings, bb)
+    _, token = await preview(store, settings, gh)
+    settings.allowed_user_ids = frozenset({8})
+    for verb in ("x", "c"):
+        assert await releases.callback(settings, store, actor, verb, token) == releases.STALE
+    assert await release_runs.pending(store, actor, token)
+    settings.allowed_user_ids = frozenset({7})
+    gh.base = gh.tip = D
+    with pytest.raises(Blocked):
+        await releases.callback(settings, store, actor, "c", token)
+    assert not await release_runs.pending(store, actor, token)
+    _, token = await preview(store, settings, bb, 501)
+    monkeypatch.setattr(releases, "load_catalog", lambda _, fresh: {"ui": {"url": "https://github.com/team/app"}})
+    with pytest.raises(Blocked):
+        await releases.callback(settings, store, actor, "c", token)
+    assert all(not s.dispatches and not s.writes for s in services)
+
+
+async def test_interrupted_dispatch(store, settings, services, open_store, monkeypatch):
+    from harn import reconcile_release
+    gh, bb = services
+    await start(store, settings, gh)
+    await start(store, settings, bb, 501)
+    for row in await release_runs.active(store, -42):
+        await releases.check(settings, store, row)
+    # Simulate a lost merge response before MERGED is journaled.
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE release_attempts SET merge_sha=NULL")
+    store = await open_store()
+    for row in await release_runs.active(store, -42):
+        await releases.check(settings, store, row)
+    for row in await release_runs.active(store, -42):
+        assert row.phase == "MERGED"
+        await release_runs.advance(store, row, "DEPLOYING")
+    # A crash before POST looks identical to one after provider acceptance.
+    gh.dispatches.append(C)
+    store = await open_store()
+    await releases.check_releases(settings, store)
+    rows = await release_runs.active(store, -42)
+    assert len(rows) == 2 and all(a.state == "UNKNOWN" for a in rows)
+    assert not bb.dispatches and gh.dispatches == [C]
+    monkeypatch.setattr(reconcile_release, "Deployments", releases.Deployments)
+    attempt = next(a for a in rows if a.alias == "api")
+    gh.wrong_sha = True
+    with pytest.raises(Blocked):
+        await reconcile_release.reconcile(settings, store, attempt.id, "1")
+    gh.wrong_sha = False
+    await reconcile_release.reconcile(settings, store, attempt.id, "1")
+    await releases.check_releases(settings, store)
+    assert [a.alias for a in await release_runs.active(store, -42)] == ["ui"]
+    assert gh.dispatches == [C] and not bb.dispatches
+
+
+async def test_outbox_restart(store, settings, services, bot, open_store):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendMessage
+
+    from harn.telegram import deliver_one
+    gh, _ = services
+    await start(store, settings, gh)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    while (await store.next_reply(0)).source != "release":
+        assert await deliver_one(bot, store)
+    bot.send_message.side_effect = TelegramNetworkError(method=SendMessage(chat_id=-42, text=""), message="offline")
+    await deliver_one(bot, store)
+    store = await open_store()
+    bot.send_message.side_effect = None
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE release_events SET next_attempt_at=0")
+    for label in ("Deployment started", "Released"):
+        assert await deliver_one(bot, store)
+        sent = bot.send_message.await_args.kwargs
+        assert sent["message_thread_id"] == TOPIC and sent["chat_id"] == -42
+        assert label in sent["text"] and sent["reply_markup"].inline_keyboard[0][0].text == "View deployment"
+    assert "1/2" in sent["text"] and "Release ui" in sent["reply_markup"].inline_keyboard[1][0].text
+    assert gh.dispatches == [C] and len(gh.writes) == 1

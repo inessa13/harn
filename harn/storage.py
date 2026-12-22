@@ -9,7 +9,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import artifact_runs, draft_runs, publication_runs, rollback_runs, spec_recordings, verification_runs
+from . import artifact_runs, draft_runs, publication_runs, release_runs, rollback_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -143,6 +143,7 @@ class Store:
                 await verification_runs.migrate(conn)
                 await publication_runs.migrate(conn)
                 await rollback_runs.migrate(conn)
+                await release_runs.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
@@ -583,8 +584,11 @@ class Store:
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, NULL
                     FROM artifact_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, NULL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, e.markup
                     FROM publication_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
+                    UNION ALL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup
+                    FROM release_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
                     SELECT e.id, r.chat_id, r.thread_id, e.reply, 'rollback', e.next_attempt_at, e.markup
                     FROM rollback_events e JOIN rollbacks r USING(token)
@@ -601,7 +605,7 @@ class Store:
                           AND card.kind = 'card' AND card.message_id IS NOT NULL))
                 ) ORDER BY next_attempt_at, event IN ('artifact','publication'), event, id LIMIT 1
             """,
-                (now, now, now, now, now, now),
+                (now, now, now, now, now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
@@ -614,6 +618,8 @@ class Store:
             sql = "UPDATE publication_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "artifact":
             sql = "UPDATE artifact_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "release":
+            sql = "UPDATE release_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "rollback":
             sql = "UPDATE rollback_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "command":
@@ -660,7 +666,7 @@ class Store:
                 await conn.exec_driver_sql("""
                     UPDATE artifact_prompts SET message_id=?, expires=? WHERE update_id=? AND message_id IS NULL
                 """, (message_id, sent_at + 600, reply.id))
-            elif reply.source not in {"preparation", "command", "rollback", "artifact"}:
+            elif reply.source not in {"preparation", "command", "rollback", "artifact", "release"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),

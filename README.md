@@ -42,9 +42,9 @@ docker compose logs -f harn
 | `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@ssh.bitbucket.org:davo/selfmeta.git` or `ssh://git@ssh.bitbucket.org/davo/selfmeta.git`. |
 | `HARN_META_REPO_BRANCH` | Meta-repository branch, for example `develop` for selfmeta. Leave it empty or unset to follow the remote HEAD. |
 | `HARN_GITHUB_TOKEN` | Optional GitHub API token for PRs and release management. Grant Contents and Deployments read, Pull requests and Actions read and write. |
-| `HARN_GITHUB_GIT_TOKEN_PATH` | Optional absolute server path to a [separate GitHub HTTPS push token file](docs/staging.md#github-https-publication) with Contents read and write. Leave blank to use existing Git credentials. |
+| `HARN_GITHUB_GIT_TOKEN_PATH` | Optional absolute server path to a [separate GitHub HTTPS push token file](docs/staging.md#github-https-publication) with Contents read and write. Required for confirmed GitHub merges. A blank path keeps existing Git push credentials. |
 | `HARN_BITBUCKET_EMAIL` | Optional Atlassian account email for Bitbucket Cloud API authentication. |
-| `HARN_BITBUCKET_API_TOKEN` | Bitbucket API token paired with the email. Grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket` for lookup and creation. Release management uses `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. |
+| `HARN_BITBUCKET_API_TOKEN` | Bitbucket API token paired with the email. Grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket` for lookup, creation and merge. Task releases also need `read:repository:bitbucket` for commit and configuration reads. Release management uses `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. |
 | `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
 | `HARN_SSH_KNOWN_HOSTS_PATH` | For SSH, the absolute path on the server to the `known_hosts` file containing the verified host keys of all SSH Git servers |
 | `OPENAI_API_KEY` | Project API key used by the internal model proxy. |

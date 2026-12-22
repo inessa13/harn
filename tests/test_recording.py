@@ -49,7 +49,7 @@ def remote(settings, tmp_path, monkeypatch):
     git(checkout, "init", "--initial-branch=default")
     commit(checkout, "keep.txt", b"Preserve me\n")
     commit(checkout, ".gitattributes", b"*.md text eol=lf\n")
-    git(checkout, "push", str(bare), "default", "default:explicit")
+    git(checkout, "push", str(bare), "default", "default:explicit", "default:develop")
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
     monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{bare.as_uri()}.insteadOf")
 
@@ -118,6 +118,7 @@ def assert_tree(bare, sha, files):
 
 
 @pytest.mark.parametrize(("url", "configured", "branch", "link"), [
+    ("https://bitbucket.org/team/meta", "develop", "develop", "https://bitbucket.org/team/meta/commits/"),
     ("git@github.com:team/meta.git", "explicit", "explicit", "https://github.com/team/meta/commit/"),
     ("https://bitbucket.org/team/meta", "", "default", "https://bitbucket.org/team/meta/commits/"),
 ])

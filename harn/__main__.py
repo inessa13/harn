@@ -16,6 +16,7 @@ from .recording import run_recordings
 from .rollback_runs import recover_rollbacks, run_rollbacks
 from .spec_recordings import RecordingQueue
 from .storage import Store
+from .task_releases import run_releases
 from .telegram import deliver_replies, poll_updates, register_menu
 from .verification import run_verification
 from .verification_runs import VerificationQueue
@@ -38,6 +39,7 @@ async def main() -> None:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
                 group.create_task(run_rollbacks(settings, store))
+                group.create_task(run_releases(settings, store))
                 group.create_task(run_preparations(settings, store))
                 group.create_task(run_recordings(settings, RecordingQueue(store.engine)))
                 group.create_task(run_drafting(settings, store))
