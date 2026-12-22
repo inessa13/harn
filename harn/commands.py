@@ -11,7 +11,7 @@ class Command(NamedTuple):
 
 
 COMMANDS = [
-    Command(command="help", description="Show commands and how to register a task"),
+    Command(command="help", description="List available commands"),
     Command(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     Command(command="status", description="Show this topic's task ID and state"),
     Command(command="details", description="Show this topic's task details"),
@@ -26,35 +26,7 @@ COMMANDS = [
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
-HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS) + (
-    "\n\nUse /help, /repos and /repos+ in any topic, including General. "
-    "Use /delete in the task's topic to confirm removal of its local workspace and recorded OpenSpec change "
-    "from saved meta-repository branch tips, without deleting Git history or chat messages. "
-    "Use /releases [project [page]] or /rollback project [SHA] in any topic. "
-    "Task history covers registered projects only. Standalone rollback works across projects. "
-    "Only the requester can confirm a rollback. In a DONE task use /details to select and confirm a release. "
-    "Rebase updates a PR after verification. Release rebases when needed and asks again after conflicts. "
-    "Reply to the latest rebase question or use Cancel rebase. Retry from /details. "
-    "In a dedicated topic, register a task with a message like this:\n"
-    f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
-    "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "
-    "send /retry in the task's topic. Repeated requests queue one run for that task. "
-    "Use /retry to record a specification approved before the upgrade. "
-    "Use /retry to start implementation for tasks recorded before the upgrade. "
-    "Use /retry to start verification for tasks left in VERIFYING before the upgrade. "
-    "After a failure, check /details and send /retry in the same topic. "
-    "For a defect, /retry resumes implementation. For an infrastructure failure, it repeats the interrupted check. "
-    "After a publication failure, /retry resumes publication only and keeps confirmed PRs. "
-    "Reply to the current clarification message to continue drafting. "
-    "Use /model in any topic to see the forum model. Choose a different model in General. "
-    "Use /notes in a dedicated topic to toggle notes mode; ordinary messages are ignored until task mode is restored. "
-    "Use /ask while a draft awaits approval to ask questions as ordinary topic messages. "
-    "Turn /ask off and reply to the review to request edits. "
-    "Any allowlisted member can use /clearchat in General or a dedicated topic. Confirm or cancel within ten minutes; deletion is permanent. "
-    "It covers tracked messages under 48 hours old, through the command. "
-    "Messages from before tracking began are untracked and stay in the topic. The bot needs the Delete messages "
-    "administrator right (can_delete_messages)."
-)
+HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
 TOPIC_HINT = "Open the task's dedicated topic to use this command."
 CHAT_HINT = "Use /status to see this task or /help for available commands."
 REPOS_USAGE = "Usage: /repos [positive page number], for example /repos 2."

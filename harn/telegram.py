@@ -251,6 +251,13 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 if chosen is not None:
                     changed = await store.select_model(update.update_id, message.chat.id, chosen)
                     response = shorten(f"Forum model: {chosen}", 200) if changed else "This selection was already handled."
+                    if changed and client:
+                        try:
+                            await client.edit_message_text(chat_id=message.chat.id, message_id=message.message_id,
+                                                           text=f"Selected forum model: {chosen}", reply_markup=None)
+                        except TelegramAPIError as exc:
+                            log.info("Could not update model picker update_id=%s (%s)",
+                                     update.update_id, type(exc).__name__)
             elif dedicated and data.startswith("approve:"):
                 accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
                                                message.message_thread_id, message.message_id, data[8:], settings)
