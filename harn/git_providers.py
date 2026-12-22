@@ -1,5 +1,6 @@
 """Git hosting operations bound to one registered repository."""
 
+import asyncio
 import re
 from abc import ABC, abstractmethod
 
@@ -125,18 +126,69 @@ class HostedRepository(ABC):
         raise ProviderError(self.repository.host, "merge parents", Failure.MALFORMED)
 
     async def ancestor(self, base, tip):
-        if full_sha(base) and full_sha(tip):
-            if base == tip:
-                return True
-            if self.repository.host == Host.GITHUB:
-                result = await self._read(f"compare/{base}...{tip}")
-                common = result.get("merge_base_commit")
-                sha = common.get("sha") if isinstance(common, dict) else None
-            else:
-                sha = (await self._read(f"merge-base/{base}..{tip}")).get("hash")
-            if full_sha(sha):
-                return sha == base
-        raise ProviderError(self.repository.host, "commit ancestry", Failure.MALFORMED)
+        current, _ = await self.compare(base, tip)
+        return current
+
+    async def compare(self, base, tip, *, counts=False):
+        """Prove ancestry and optionally report how far tip is behind/ahead of base."""
+        host = self.repository.host
+        if not full_sha(base) or not full_sha(tip):
+            raise ProviderError(host, "commit ancestry", Failure.MALFORMED)
+        if base == tip:
+            return True, (0, 0) if counts else None
+        if host == Host.GITHUB:
+            result = await self._read(f"compare/{base}...{tip}")
+            common = result.get("merge_base_commit")
+            sha = common.get("sha") if isinstance(common, dict) else None
+        else:
+            sha = (await self._read(f"merge-base/{base}..{tip}")).get("hash")
+        if not full_sha(sha):
+            raise ProviderError(host, "commit ancestry", Failure.MALFORMED)
+        current = sha == base
+        if not counts:
+            return current, None
+        if host == Host.GITHUB:
+            behind, ahead = result.get("behind_by"), result.get("ahead_by")
+            if any(type(n) is not int or n < 0 for n in (behind, ahead)):
+                return current, None
+        else:
+            try:
+                async with asyncio.timeout(10), api_client(host, "commit counts", self.settings, self.transport) as client:
+                    behind = await self._commit_count(client, base, tip)
+                    ahead = await self._commit_count(client, tip, base)
+            except (ProviderError, TimeoutError, ValueError, TypeError, KeyError, RecursionError, httpx.InvalidURL):
+                return current, None
+        if (behind == 0) != current or (ahead == 0) != (sha == tip):
+            return current, None
+        return current, (behind, ahead)
+
+    async def _commit_count(self, client, include, exclude):
+        path = f"{self.root}/commits"
+        filters = dict(include=include, exclude=exclude, pagelen="100")
+        params = httpx.QueryParams(filters)
+        pages, commits = set(), set()
+        while params not in pages:
+            pages.add(params)
+            response = await request(client, Host.BITBUCKET, "commit counts", path, params=params)
+            data = response.json()
+            if not isinstance(data, dict) or not isinstance(data["values"], list):
+                raise ValueError
+            for item in data["values"]:
+                sha = item["hash"]
+                if not full_sha(sha) or sha in commits:
+                    raise ValueError
+                commits.add(sha)
+            if data.get("next") is None:
+                return len(commits)
+            # Bitbucket commits use opaque cursors. Keep the origin, path and revision filters fixed.
+            link = httpx.URL(data["next"])
+            if (link.scheme != "https" or link.netloc != response.request.url.netloc
+                    or link.path != path or link.userinfo or link.fragment):
+                raise ValueError
+            if any(k in link.params and link.params.get_list(k) != [v] for k, v in filters.items()):
+                raise ValueError
+            params = link.params.merge(filters)
+        raise ValueError
 
     async def merge(self, expected):
         host = self.repository.host

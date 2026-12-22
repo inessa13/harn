@@ -82,7 +82,26 @@ A successful publication ends with `Task #3 · DONE` for task 3, followed by all
 
 Selecting **🔄 Rebase api** or **🚀 Release api** immediately removes both api buttons from that message for everyone, even if the preview fails. The text, other projects and **View deployment** stay visible. Confirm and Cancel also disappear together after the requester uses either one. Repeated taps on an old keyboard have no effect. Use `/details` for fresh eligible actions.
 
-For example, task #11 with open harn PR #8 shows the verified commit and `Release progress: 0/1`. Select **🔄 Rebase harn** and review the task branch and current master. Only the requester can select **Confirm rebase** or **Cancel** in the original topic. If the branch already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
+For example, select **🔄 Rebase harn** on task #11 to review the task branch and current master for PR #8.
+
+```text
+Confirm rebase
+
+Task: #11
+Service: harn
+Pull request: #8 https://github.com/inessa13/harn/pull/8
+Branch: ai/task-11 → master
+Verified commit: cba1b3c
+Current master: 5d492aa
+Old dest: dc3bd3e
+10 behind / 1 ahead
+
+Replay onto master, resolve conflicts, run saved tests and update this PR on success. No merge or deployment will occur.
+```
+
+The preview shows the first seven characters of each SHA. `Old dest` appears only when the PR reports an [older destination](releases.md#when-a-pr-reports-an-older-destination). Here, the task branch lacks ten commits from live master and has one commit of its own. Identical tips show `0 behind / 0 ahead`. If exact counts are unavailable, you can still confirm after all required checks pass. The preview then says `behind/ahead unavailable`.
+
+Only the requester can select **Confirm rebase** or **Cancel** in the original topic. Confirmation checks the full SHAs. If the branch already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
 
 Codex uses the approved specification and both sides of a conflict. If a decision is needed, the bot explains the conflict, lists the alternatives and gives a recommendation. Use Telegram Reply directly on that project's latest question. Any allowlisted personal account in the topic can answer. The first answer wins. Further questions can follow after restart. The requester can use **Cancel rebase** while waiting. Turn off notes mode to send an answer.
 

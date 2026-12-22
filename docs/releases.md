@@ -128,7 +128,9 @@ docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
 
 ### When a PR reports an older destination
 
-For example, task #11 on PR #8 has a verified head of `cba1b3c`. If Git and the branch API both report master at `97ef66c`, the PR can still show its parent `dc3bd3e`. On GitHub and Bitbucket Cloud, harn verifies ancestry and checks Git, the PR source and the saved head before offering replay onto `97ef66c`. The previews use full revisions. A refresh to that same tip preserves consent. A different live tip requires a new preview.
+For example, task #11 on PR #8 has a verified head of `cba1b3c`. Git and the branch API agree on master at `5d492aa`, but the PR still reports `dc3bd3e`. On GitHub and Bitbucket Cloud, harn verifies that this older destination is an ancestor of live master and that Git and the PR source match the saved head. The [standalone rebase preview](telegram.md#update-a-published-pr) shows seven-character SHAs and includes `Old dest` only for a verified lag. Release previews and confirmation checks use full revisions. A destination refresh to the same live tip preserves consent. A different live tip requires a new preview.
+
+The rebase preview compares the verified task head with live master. GitHub supplies `behind_by` and `ahead_by` in the [comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits). For Bitbucket Cloud, harn counts all pages of [commits](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-commits/) reachable only from master (behind) and only from the task head (ahead). If either count is unavailable, the preview shows `behind/ahead unavailable`. Counts are informational. The ancestry and revision checks must still pass.
 
 A current head needs no replay. Merge requires the current PR destination and passing provider checks. After a clean update harn waits up to 30 minutes for readiness. After a conflict review the result and confirm Release again. If Git and the branch API disagree, wait for them to converge and use `/details`. If the destination is unrelated or ahead, check the repository and master history with an operator.
 

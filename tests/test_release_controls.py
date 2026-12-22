@@ -222,7 +222,17 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
     keyboard = await buttons(store)
     await handle_update(tap(8600, keyboard, j=mode), settings, store, bot)
     preview, confirmation = await response(store, 8600)
-    assert host.master in preview and host.destination in preview and host.p.sha in preview
+    if mode == 0:
+        assert preview == (
+            f"Confirm rebase\n\nTask: #11\nService: api\nPull request: #8 {host.p.pr_url}\n"
+            f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\n"
+            f"Current master: {host.master[:7]}\nOld dest: {host.destination[:7]}\n1 behind / 2 ahead\n\n"
+            "Replay onto master, resolve conflicts, run saved tests and update this PR on success. "
+            "No merge or deployment will occur."
+        )
+    else:
+        assert preview.startswith("Confirm release") and "behind" not in preview
+        assert host.master in preview and host.destination in preview and host.p.sha in preview
     assert bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text.endswith("ui")
     store = await open_store()
     await release_controls.recover(store)

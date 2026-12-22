@@ -460,6 +460,23 @@ Only an allowlisted personal account in the configured forum and original task t
 - **WHEN** a different account, wrong topic, removed requester, replay or changed revision invalidates confirmation
 - **THEN** the callback starts no work and an unauthorized caller cannot cancel another member's operation
 
+### Requirement: Show task branch divergence in the standalone rebase preview
+
+The standalone rebase preview SHALL display the first seven characters of each SHA and include `Old dest` only when the PR destination is a proven older ancestor of live master. It SHALL show the counts of commits unique to live master and to the verified task head as `N behind / M ahead`, including zero values. Counts SHALL be informational. Confirmation MUST revalidate full revisions independently of the counts.
+
+#### Scenario: Diverged task branch and lagging PR destination
+- **WHEN** live master has ten commits absent from the verified task branch, the task branch has one commit absent from master and the PR reports a proven older destination
+- **THEN** the preview shows the abbreviated verified head, current master and `Old dest`, followed by `10 behind / 1 ahead`
+
+#### Scenario: Identical tips
+- **WHEN** the verified head and PR destination both equal live master
+- **THEN** the preview omits `Old dest`, shows `0 behind / 0 ahead` and explains that no update or tests are needed
+
+#### Scenario: Commit counts unavailable
+- **WHEN** all required checks pass but either exact count is unavailable
+- **THEN** the preview shows `behind/ahead unavailable` and the requester can still confirm
+- **AND** a changed full revision invalidates confirmation even if its first seven characters match
+
 ### Requirement: Route rebase questions by Reply
 
 The bot SHALL identify the task, project and conflict, explain options and a recommendation, and request a Telegram Reply to the current question. It SHALL accept one nonblank answer from any allowlisted personal account in the same forum topic per question. The requester SHALL be able to cancel a waiting rebase. `/details` SHALL identify pending delivery or the outstanding decision.
