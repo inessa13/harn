@@ -46,6 +46,7 @@ class Service(Remote):
         self.busy = False
         self.lose = False
         self.wrong_sha = False
+        self.count_requests = 0
         self.transport = httpx.MockTransport(self)
 
     def pull(self):
@@ -69,6 +70,9 @@ class Service(Remote):
             base = path.split("/")[-1].split(".")[0]
             sha = A if base == B else base
             return httpx.Response(200, json=dict(merge_base_commit=dict(sha=sha), hash=sha))
+        if path.endswith("/commits"):
+            self.count_requests += 1
+            return httpx.Response(503)
         n = len(self.dispatches)
         url = f"https://github.com/{self.repo.path}/actions/runs/{n}"
         def ok(**data):
@@ -160,12 +164,39 @@ async def services(store, settings, tmp_path, db_path, monkeypatch):
     return hosts["api"], hosts["ui"]
 
 
-async def preview(store, settings, svc, update=500):
+async def preview(store, settings, svc, update=500, action="s"):
     msg = replace(actor, update_id=update)
-    await releases.callback(settings, store, msg, "s", str(svc.p.selection))
+    await releases.callback(settings, store, msg, action, str(svc.p.selection))
     async with store.engine.connect() as conn:
         row = (await conn.exec_driver_sql("SELECT * FROM processed_updates WHERE update_id=?", (update,))).one()
         return row.reply, json.loads(row.markup)["inline_keyboard"][0][0]["callback_data"][6:]
+
+
+@pytest.mark.parametrize("index", [0, 1])
+async def test_identical_rebase_preview(store, settings, services, index):
+    svc = services[index]
+    svc.base = svc.tip = svc.p.sha
+    text, _ = await preview(store, settings, svc, action="b")
+    assert "0 behind / 0 ahead\n\nAlready current." in text
+    assert "Old dest" not in text and svc.count_requests == 0
+
+
+@pytest.mark.parametrize("index", [0, 1])
+async def test_optional_counts_and_full_rebase_revisions(store, settings, services, index):
+    svc = services[index]
+    text, token = await preview(store, settings, svc, action="b")
+    assert "behind/ahead unavailable" in text and "Old dest" not in text
+    assert "Already current" in text
+    saved = json.loads((await release_runs.pending(store, actor, token)).snapshot)
+    assert saved["master"] == A and saved["head"] == svc.p.sha and "counts" not in saved
+    svc.base = svc.tip = A[:7] + "d" * 33
+    with pytest.raises(Blocked, match="Master changed"):
+        await releases.callback(settings, store, actor, "c", token)
+    assert not await release_runs.pending(store, actor, token)
+    _, token = await preview(store, settings, svc, 501, action="b")
+    assert "requested" in await releases.callback(settings, store, actor, "c", token)
+    assert svc.count_requests == (0 if svc.github else 2)
+    assert not svc.writes and not svc.dispatches
 
 
 async def start(store, settings, svc, update=500):

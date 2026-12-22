@@ -55,6 +55,11 @@ class Host:
     async def ancestor(self, base, tip):
         return base == tip or git(self.remote, "merge-base", base, tip) == base
 
+    async def compare(self, base, tip, *, counts=False):
+        assert counts
+        distance = git(self.remote, "rev-list", "--left-right", "--count", f"{base}...{tip}")
+        return await self.ancestor(base, tip), tuple(map(int, distance.split()))
+
     async def preflight(self, sha):
         return {"sha": self.master, "branch": "master", "latest": "0"}
 
@@ -131,7 +136,14 @@ async def begin(store, settings, host, mode="b", update=8000):
     token = button["callback_data"].split(":")[-1]
     if mode == "b":
         assert "No merge" in text and button["text"] == "Confirm rebase"
-    if host.destination != host.master:
+        assert f"Current master: {host.master[:7]}\n" in text
+        if host.destination != host.master:
+            assert f"Old dest: {host.destination[:7]}\n" in text
+        else:
+            assert "Old dest" not in text
+        if "Already current" in text:
+            assert "0 behind / 2 ahead" in text
+    elif host.destination != host.master:
         assert "older destination" in text and host.master in text and host.destination in text
     assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), "c", token)
     assert "requested" in await task_releases.callback(settings, store, actor, "c", token)

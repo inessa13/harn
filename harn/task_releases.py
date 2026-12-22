@@ -4,6 +4,7 @@ import asyncio
 import fcntl
 import json
 import logging
+from dataclasses import replace
 
 from sqlalchemy.exc import OperationalError
 
@@ -91,7 +92,7 @@ async def source_tip(api, source):
         raise Blocked(f"Cannot confirm {source} through Git. Check remote access.") from None
 
 
-async def proposal(settings, project, *, standalone=False, waiting=False):
+async def proposal(settings, project, *, standalone=False, waiting=False, preview=False):
     api, ci = await adapters(settings, project)
     live = await inspect(api, project)
     pr = live.pr
@@ -114,7 +115,11 @@ async def proposal(settings, project, *, standalone=False, waiting=False):
         if not live.current_base and not await api.ancestor(live.destination, live.master):
             raise Blocked(f"PR destination {live.destination} is not an ancestor of master {live.master}. "
                           "Check for rewritten history.")
-        current = await api.ancestor(live.master, pr.sha)
+        if standalone and preview:
+            current, counts = await api.compare(live.master, pr.sha, counts=True)
+            live = replace(live, counts=counts)
+        else:
+            current = await api.ancestor(live.master, pr.sha)
         if not standalone:
             if current and not live.current_base and not waiting:
                 raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
@@ -152,16 +157,20 @@ async def proposal(settings, project, *, standalone=False, waiting=False):
 
 
 def describe(data, live=None):
-    lag = ""
-    if live and live.pr.state == PullState.OPEN and not live.current_base:
-        lag = f"PR reports an older destination: {live.destination}\n"
+    older = live and live.pr.state == PullState.OPEN and not live.current_base
     if data["action"] == "rebase":
+        lag = f"Old dest: {live.destination[:7]}\n" if older else ""
+        distance = "behind/ahead unavailable"
+        if live and live.counts is not None:
+            behind, ahead = live.counts
+            distance = f"{behind} behind / {ahead} ahead"
         plan = ("Already current. No update or tests needed." if data["current"] else
                 "Replay onto master, resolve conflicts, run saved tests and update this PR on success.")
         return (f"Confirm rebase\n\nTask: #{data['task']}\nService: {data['alias']}\n"
                 f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-                f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n{lag}\n"
+                f"Verified commit: {data['head'][:7]}\nCurrent master: {data['master'][:7]}\n{lag}{distance}\n\n"
                 f"{plan} No merge or deployment will occur.")
+    lag = f"PR reports an older destination: {live.destination}\n" if older else ""
     text = (f"Confirm release\n\nTask: #{data['task']}\nService: {data['alias']}\nEnvironment: staging\n"
             f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
             f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n"
@@ -227,7 +236,7 @@ async def callback(settings, store, message, action, key, *, click=None):
     try:
         if action in ("s", "b"):
             project, version = await lookup(store, message, selection=key)
-            data, _, live = await proposal(settings, project, standalone=action == "b")
+            data, _, live = await proposal(settings, project, standalone=action == "b", preview=True)
             async with store.engine.begin() as conn:
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 if await journal.generation(conn, journal.service(project.repository)) != version:

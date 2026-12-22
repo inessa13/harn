@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
@@ -41,6 +41,7 @@ class Inspection:
     ready: bool
     destination: str
     draft: bool = False
+    counts: tuple[int, int] | None = field(default=None, compare=False)
 
     @property
     def current_base(self):
@@ -88,6 +89,7 @@ class GitProvider(Protocol):
     async def inspect_pull(self, number: int) -> Inspection: ...
     async def parents(self, sha: str) -> list[str]: ...
     async def ancestor(self, base: str, tip: str) -> bool: ...
+    async def compare(self, base: str, tip: str, *, counts: bool = False) -> tuple[bool, tuple[int, int] | None]: ...
     async def merge(self, expected: Inspection) -> str | None: ...
     def resolve_branch(self, target: str = "") -> Branch: ...
     def commit_url(self, sha: str) -> str: ...
