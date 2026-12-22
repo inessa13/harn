@@ -19,7 +19,11 @@ SECRETS = {
 
 
 @pytest.mark.parametrize("github,bitbucket", [(False, False), (True, False), (False, True), (True, True)])
-async def test_independent_credentials(monkeypatch, github, bitbucket, caplog):
+async def test_independent_credentials(monkeypatch, github, bitbucket, caplog, tmp_path):
+    git_token = tmp_path / "token"
+    git_token.write_text("github_pat_private")
+    monkeypatch.setenv("HARN_GITHUB_GIT_TOKEN_PATH", str(git_token))
+    assert "HARN_GITHUB_GIT_TOKEN_PATH" not in git_environment()
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value if (github if "GITHUB" in name else bitbucket) else "")
     settings = Settings(_env_file=None, bot_token="test", chat_id=-42, allowed_user_ids=[1],

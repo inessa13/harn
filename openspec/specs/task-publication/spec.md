@@ -71,3 +71,12 @@ harn SHALL enter `DONE` only after every changed project has a confirmed PR for 
 #### Scenario: A final notification is delayed
 - **WHEN** Telegram delivery fails after the final result is committed
 - **THEN** the task remains `DONE` and pending delivery resumes without repeating remote operations
+
+### Requirement: Report Git publication failures safely
+
+When reconciliation confirms that a failed push left the branch absent, harn SHALL distinguish authentication failure, insufficient repository permissions and push rejection where Git supplies evidence. It SHALL use fixed summaries without raw Git output or credentials.
+
+#### Scenario: Access is restored after a denied push
+- **WHEN** the remote denies write access and the task branch is absent
+- **THEN** the task fails at publication with the affected project and a write permission diagnostic
+- **AND** a topic retry after access is restored reuses the verified SHA, reconciles the branch and PR and completes without duplicate writes

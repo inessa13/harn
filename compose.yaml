@@ -26,6 +26,7 @@ services:
     restart: unless-stopped
     environment:
       HARN_GITHUB_TOKEN: ${HARN_GITHUB_TOKEN:-}
+      HARN_GITHUB_GIT_TOKEN_PATH: ${HARN_GITHUB_GIT_TOKEN_PATH:+/run/secrets/github_git_token}
       HARN_BITBUCKET_EMAIL: ${HARN_BITBUCKET_EMAIL:-}
       HARN_BITBUCKET_API_TOKEN: ${HARN_BITBUCKET_API_TOKEN:-}
       HARN_BOT_TOKEN: ${HARN_BOT_TOKEN:?Set the bot token}
@@ -56,6 +57,12 @@ services:
       - type: bind
         source: ${HARN_WORKSPACE_ROOT:-/opt/agent-workspaces}
         target: /var/lib/harn-workspaces
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${HARN_GITHUB_GIT_TOKEN_PATH:-/dev/null}
+        target: /run/secrets/github_git_token
+        read_only: true
         bind:
           create_host_path: false
       - type: bind

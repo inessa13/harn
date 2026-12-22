@@ -58,3 +58,22 @@ harn SHALL configure API credentials independently for each provider in the orch
 #### Scenario: A provider returns an unexpected redirect
 - **WHEN** an authenticated request or a pagination link points outside the configured provider API
 - **THEN** harn fails the operation without forwarding the credential
+
+### Requirement: Separate GitHub HTTPS publication from API access
+
+The orchestrator SHALL accept an optional absolute file path in `HARN_GITHUB_GIT_TOKEN_PATH`. Compose SHALL provide a read-only mount for that file exclusively in the orchestrator. Git subprocesses MUST NOT receive `HARN_GITHUB_TOKEN`. GitHub API requests MUST NOT use the Git token. Neither secret may appear in URLs, process arguments, logs, task workspaces, model proxy or worker containers.
+
+#### Scenario: Publish a verified GitHub commit over HTTPS
+- **WHEN** a Git token file is configured and the verified task branch needs a push
+- **THEN** Git requests credentials from an isolated helper in the trusted temporary bare repository
+- **AND** the helper returns the file token only for an HTTPS credential `get` request for exactly `github.com` and the expected repository path
+- **AND** the push disables redirects and inherited helpers, URL rewrites and interactive prompts
+
+#### Scenario: A credential is missing or rejected
+- **WHEN** the configured token file is unavailable or invalid, or an API or Git credential fails
+- **THEN** the failing operation does not substitute the other credential
+- **AND** no external helper receives the file token
+
+#### Scenario: Preserve other Git access
+- **WHEN** no file is configured or the operation is a read, specification recording, GitHub SSH push or Bitbucket operation
+- **THEN** harn retains the existing Git transport and service credentials without invoking the file helper

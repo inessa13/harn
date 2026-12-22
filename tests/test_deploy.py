@@ -99,13 +99,25 @@ def test_deploy_backup_and_build_order(checkout, tmp_path, monkeypatch, fail):
 def test_compose_rotation_and_worker_tag():
     env = {**os.environ, "HARN_CHAT_ID": "-42", "HARN_ALLOWED_USER_IDS": "[7]", "HARN_BOT_TOKEN": "test",
            "HARN_META_REPO_URL": "test", "OPENAI_API_KEY": "test", "HARN_WORKER_IMAGE": ""}
-    for tag in ("", "example:custom"):
+    for tag, path in (("", ""), ("example:custom", "/opt/harn/secrets/token")):
+        env["HARN_GITHUB_GIT_TOKEN_PATH"] = path
+        env["HARN_GITHUB_TOKEN"] = "api-secret"
         env["HARN_WORKER_IMAGE"] = tag
         services = json.loads(subprocess.check_output(
             ["docker", "compose", "--profile", "build-worker", "config", "--format", "json"], cwd=ROOT, env=env
         ))["services"]
         for name in ("harn", "model-proxy"):
             assert services[name]["logging"] == {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
+        target = "/run/secrets/github_git_token"
+        app = services["harn"]
+        assert app["environment"]["HARN_GITHUB_GIT_TOKEN_PATH"] == (target if path else "")
+        mount, = (v for v in app["volumes"] if v["target"] == target)
+        assert mount["read_only"] and mount["source"] == (path or "/dev/null")
+        assert not mount.get("bind", {}).get("create_host_path", False)
+        for name in ("worker", "model-proxy"):
+            service = services[name]
+            assert "api-secret" not in str(service) and target not in str(service)
+            assert "HARN_GITHUB" not in str(service)
         assert "logging" not in services["worker"]
         assert services["worker"]["image"] == services["harn"]["environment"]["HARN_WORKER_IMAGE"] == (tag or "harn-drafting:local")
 

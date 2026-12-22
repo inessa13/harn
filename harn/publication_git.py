@@ -12,7 +12,7 @@ from docker.types import Mount
 from requests.exceptions import RequestException
 
 from .config import Settings
-from .git_transport import WorkspaceError, git
+from .git_transport import WorkspaceError, git, push_verified
 from .interfaces import full_sha
 from .publication import Batch, Project, PublicationError
 from .workspace import checkout_path
@@ -114,9 +114,10 @@ class PublicationGit:
                 if self.tip(batch, project) is not None:
                     return
                 operation = "push"
-                git("--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "push.followTags=false",
-                    "push", "--recurse-submodules=no", "--", project.repository.remote,
-                    f"{project.sha}:refs/heads/{batch.source}", cwd=bare, failure="Git push failed.")
-        except (OSError, ValueError, WorkspaceError, subprocess.SubprocessError, DockerException, RequestException):
+                push_verified(bare, project.repository, f"{project.sha}:refs/heads/{batch.source}",
+                              self.settings.github_git_token_path)
+        except WorkspaceError as exc:
+            raise PublicationError(alias, operation, str(exc)) from None
+        except (OSError, ValueError, subprocess.SubprocessError, DockerException, RequestException):
             reason = "Check Git write access." if operation == "push" else "Could not export the verified commit."
             raise PublicationError(alias, operation, reason) from None

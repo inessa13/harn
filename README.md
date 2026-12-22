@@ -41,7 +41,8 @@ docker compose logs -f harn
 | `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can register tasks and issue commands. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |
 | `HARN_META_REPO_URL` | HTTPS or SSH Git URL, for example `git@ssh.bitbucket.org:davo/selfmeta.git` or `ssh://git@ssh.bitbucket.org/davo/selfmeta.git`. |
 | `HARN_META_REPO_BRANCH` | Meta-repository branch, for example `develop` for selfmeta. Leave it empty or unset to follow the remote HEAD. |
-| `HARN_GITHUB_TOKEN` | Optional GitHub token with Pull requests read and write permissions for publication. Release management uses Deployments read and Actions write. |
+| `HARN_GITHUB_TOKEN` | Optional GitHub API token for PRs and release management. Grant Contents and Deployments read, Pull requests and Actions read and write. |
+| `HARN_GITHUB_GIT_TOKEN_PATH` | Optional absolute server path to a [separate GitHub HTTPS push token file](docs/staging.md#github-https-publication) with Contents read and write. Leave blank to use existing Git credentials. |
 | `HARN_BITBUCKET_EMAIL` | Optional Atlassian account email for Bitbucket Cloud API authentication. |
 | `HARN_BITBUCKET_API_TOKEN` | Bitbucket API token paired with the email. Grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket` for lookup and creation. Release management uses `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. |
 | `HARN_SSH_KEY_PATH` | For SSH, the absolute path on the server to a private key with read access to the meta-repository and the selected private projects served over SSH |
@@ -56,7 +57,7 @@ docker compose logs -f harn
 
 Configure API access independently for the hosts where you need PR or deployment operations. Only the orchestrator receives these values. Keep them outside Git URLs and the catalog. Configure Git separately for preparation, specification recording and [task branch writes](docs/workspace.md#publish-verified-branches). [Provider checks](docs/staging.md#git-provider-access)
 
-harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. HTTPS-only deployments can leave both path settings empty when the service has a Git credential helper for writes. [Workspace configuration](docs/workspace.md)
+harn uses SSH for Bitbucket Cloud, including when the meta-repository or a project has an HTTPS URL. For SSH, prepare both files before starting the service. Set the private key's permissions with `chmod 600` and use a key that works without an interactive passphrase prompt. Compose mounts both files read-only. HTTPS-only deployments can leave both SSH paths empty when the service has HTTPS credentials for all required Git operations. [Workspace configuration](docs/workspace.md)
 
 The container runs a single `python -m harn` process. Compose stores the SQLite database at `/var/lib/harn/orchestrator.db` in the named volume `harn-data`. Alongside SQLite, harn keeps a Git copy for each meta-repository URL and branch selection. It fetches before each catalog read and keeps the last successfully parsed revision across service restarts. If fetching or parsing fails, harn logs a warning and uses that revision when available. Compose mounts the host workspace directory at `/var/lib/harn-workspaces`. Keep both storage locations when recreating the service. Run one instance per database and workspace root. The restart policy is `unless-stopped`.
 
@@ -66,7 +67,7 @@ The service polls Telegram for incoming requests. If the bot already has a webho
 
 ## Run tests locally
 
-Run these commands from the root of `harn`. The integration tests require Git and OpenSpec 2.4.1 on `PATH`. Install OpenSpec with npm or use the [pinned npm command in the Docker test guide](docs/drafting.md#verify-the-worker-and-model-proxy).
+Run these commands from the root of `harn`. The integration tests require Git, OpenSSL for local HTTPS tests and OpenSpec 2.4.1 on `PATH`. Install OpenSpec with npm or use the [pinned npm command in the Docker test guide](docs/drafting.md#verify-the-worker-and-model-proxy).
 
 **With uv**
 

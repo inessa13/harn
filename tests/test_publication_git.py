@@ -107,7 +107,7 @@ async def test_push_exact_pack(real_docker, settings, store, db_path, tmp_path, 
     calls = []
     original = git_transport._run_git
 
-    def capture(*args, cwd):
+    def capture(*args, cwd, env=None):
         assert repo not in cwd.parents and repo != cwd
         assert "HARN_GITHUB_TOKEN" not in git_transport.git_environment()
         if "push" in args:
@@ -116,7 +116,7 @@ async def test_push_exact_pack(real_docker, settings, store, db_path, tmp_path, 
             with pytest.raises(subprocess.CalledProcessError):
                 git(cwd, "cat-file", "-e", private)
             calls.append(args)
-        return original(*args, cwd=cwd)
+        return original(*args, cwd=cwd, env=env)
 
     monkeypatch.setattr(git_transport, "_run_git", capture)
     publisher = PublicationGit(settings) if real_docker else LocalInspection(settings)

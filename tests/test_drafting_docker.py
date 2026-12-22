@@ -106,10 +106,11 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 done
                 if touch openspec/config.yaml; then exit 1; fi
                 touch .codex/probe openspec/changes/task-1/probe
-                test -z "${HARN_GITHUB_TOKEN+x}${HARN_BITBUCKET_EMAIL+x}${HARN_BITBUCKET_API_TOKEN+x}"
+                test -z "${HARN_GITHUB_TOKEN+x}${HARN_GITHUB_GIT_TOKEN_PATH+x}"
+                test -z "${HARN_BITBUCKET_EMAIL+x}${HARN_BITBUCKET_API_TOKEN+x}"
                 test -z "${OPENAI_API_KEY+x}${HARN_BOT_TOKEN+x}${GIT_SSH_COMMAND+x}"
                 test ! -e /var/run/docker.sock && test ! -e /var/lib/harn/orchestrator.db
-                test ! -e /run/secrets/meta_key
+                test ! -e /run/secrets/meta_key && test ! -e /run/secrets/github_git_token
             """], entrypoint="sh", mounts=worker_mounts(settings, run), network=net.name,
             user=worker_user, read_only=True, cap_drop=["ALL"], tmpfs={"/tmp": ""},
             remove=True, use_config_proxy=False,

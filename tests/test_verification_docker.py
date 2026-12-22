@@ -27,9 +27,10 @@ async def test_independent_checks(settings, store, tmp_path, open_store, db_path
         set -eu
         test "$PWD" = /checkout
         test ! -e dependencies
-        test ! -e /source && test ! -e /task && test ! -e /run/secrets/meta_key
+        test ! -e /source && test ! -e /task && test ! -e /run/secrets/meta_key && test ! -e /run/secrets/github_git_token
         test ! -e /var/run/docker.sock && test ! -e /var/lib/harn/orchestrator.db
-        test -z "${HARN_GITHUB_TOKEN+x}${HARN_BITBUCKET_EMAIL+x}${HARN_BITBUCKET_API_TOKEN+x}"
+        test -z "${HARN_GITHUB_TOKEN+x}${HARN_GITHUB_GIT_TOKEN_PATH+x}"
+        test -z "${HARN_BITBUCKET_EMAIL+x}${HARN_BITBUCKET_API_TOKEN+x}"
         test -z "${OPENAI_API_KEY+x}${HARN_BOT_TOKEN+x}${GIT_SSH_COMMAND+x}${HTTPS_PROXY+x}"
         if getent hosts model-proxy; then exit 2; fi
         python -m venv --without-pip dependencies
