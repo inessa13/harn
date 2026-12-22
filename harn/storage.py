@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ class PendingReply:
     text: str
     source: str
     markup: str | None = None
+    reply_to: int | None = None
 
 
 @dataclass(frozen=True)
@@ -192,6 +194,16 @@ class Store:
                         notes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, thread_id)
                     )
                 """)
+                mode_columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(topic_modes)")}
+                if "ask" not in mode_columns:
+                    await conn.exec_driver_sql("ALTER TABLE topic_modes ADD COLUMN ask INTEGER NOT NULL DEFAULT 0")
+                await conn.exec_driver_sql("""
+                    CREATE TRIGGER IF NOT EXISTS reset_ask_after_review AFTER UPDATE OF state ON tasks
+                    WHEN OLD.state = 'WAITING_APPROVAL' AND NEW.state != 'WAITING_APPROVAL'
+                    BEGIN
+                        UPDATE topic_modes SET ask = 0 WHERE chat_id = OLD.chat_id AND thread_id = OLD.thread_id;
+                    END
+                """)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS cleanup_prompts (
                         update_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
@@ -266,11 +278,11 @@ class Store:
                            ORDER BY rowid DESC LIMIT 1) AS drafting,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
-                                                 ORDER BY rowid DESC LIMIT 1)) AS prompt_sent,
+                                                 AND stage != 'ASK' ORDER BY rowid DESC LIMIT 1)) AS prompt_sent,
                           (SELECT MAX(revision) FROM draft_revisions WHERE task_id = tasks.id) AS revision,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'card' AND e.message_id IS NOT NULL
                                  AND e.run_id = (SELECT run_id FROM draft_runs WHERE task_id = tasks.id
-                                                 ORDER BY rowid DESC LIMIT 1)) AS card_sent,
+                                                 AND stage != 'ASK' ORDER BY rowid DESC LIMIT 1)) AS card_sent,
                           a.revision AS approved_revision, s.task_id IS NOT NULL AS recording_scheduled,
                           s.candidate_sha, s.commit_sha, s.commit_url,
                           i.run_id AS implementation_id, i.state AS implementation, notice.reply AS implementation_notice
@@ -441,26 +453,43 @@ class Store:
                 (reply, task.id, message.update_id),
             )
 
-    async def answer_prompt(self, message: IncomingMessage, reply_to: int) -> bool:
+    async def route_topic_text(self, message: IncomingMessage, message_id: int, reply_to: int | None) -> bool:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            mode = (await conn.exec_driver_sql("SELECT notes, ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                               (message.chat_id, message.thread_id))).first()
+            if mode and mode.notes:
+                await self.save_topic_update(conn, message)
+                return True
+            if mode and mode.ask:
+                if message.text.startswith("repos:"):
+                    return False
+                review = await draft_runs.current_question_review(conn, message.chat_id, message.thread_id)
+                if not message.text.strip():
+                    await self.save_topic_update(conn, message)
+                elif review is None:
+                    await self.save_topic_update(conn, message, "The review or task conversation is no longer available.")
+                elif await self.save_topic_update(conn, message, task_id=review.id):
+                    await draft_runs.enqueue_question(conn, review, message.text, message_id)
+                return True
+            if reply_to is None or not message.text.strip():
+                return False
             prompt = (await conn.exec_driver_sql("""
                 SELECT t.id, r.run_id, t.state FROM tasks t JOIN draft_runs r ON r.task_id = t.id
                 JOIN draft_events e ON e.run_id = r.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND e.message_id = ?
                   AND ((t.state = 'WAITING_CLARIFICATION' AND e.kind = 'question')
                     OR (t.state = 'WAITING_APPROVAL' AND e.kind IN ('summary','card')))
-                  AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id)
+                  AND r.rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = t.id AND stage != 'ASK')
             """, (message.chat_id, message.thread_id, reply_to))).first()
-            if prompt is None or not message.text.strip():
+            if prompt is None:
                 return False
             task_id = prompt.id
-            inserted = await conn.exec_driver_sql("""
-                INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
-            """, (message.update_id, task_id, message.chat_id, message.thread_id,
-                  f"Continuing specification drafting for task #{task_id}."))
-            if inserted.rowcount:
+            if prompt.state == "WAITING_APPROVAL" and await draft_runs.questions_pending(conn, task_id):
+                await self.save_topic_update(conn, message, draft_runs.ASK_PENDING, task_id=task_id)
+                return True
+            if await self.save_topic_update(conn, message, f"Continuing specification drafting for task #{task_id}.",
+                                            task_id=task_id):
                 if not await draft_runs.enqueue_continuation(conn, task_id, message.text):
                     raise RuntimeError("Current drafting prompt has no resumable session.")
                 await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = ?", (task_id,))
@@ -479,7 +508,8 @@ class Store:
             return (await conn.exec_driver_sql("""
                 SELECT v.task_id, v.revision, v.approval_key, v.sha256, v.archive, target.message_id,
                        (t.state = 'WAITING_APPROVAL'
-                        AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+                        AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
+                                        ORDER BY rowid DESC LIMIT 1)
                         AND NOT EXISTS (SELECT 1 FROM draft_approvals a
                                         WHERE a.task_id = v.task_id AND a.revision = v.revision)) AS pending
                 FROM draft_events e JOIN draft_revisions v ON v.run_id = e.run_id
@@ -510,7 +540,7 @@ class Store:
             """, (task_id, message_id))
 
     async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
-                      message_id: int, key: str, settings: Settings) -> bool:
+                      message_id: int, key: str, settings: Settings) -> bool | str:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             review = (await conn.exec_driver_sql("""
@@ -519,7 +549,8 @@ class Store:
                 WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
                   AND e.kind = 'card' AND e.message_id = ? AND v.approval_key = ?
                   AND v.revision = (SELECT MAX(revision) FROM draft_revisions WHERE task_id = t.id)
-                  AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+                  AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
+                                  ORDER BY rowid DESC LIMIT 1)
             """, (chat_id, topic, message_id, key))).first()
             if review is None or binding(review.run_id, review.revision, review.sha256) != key:
                 return False
@@ -527,6 +558,11 @@ class Store:
                 if None in snapshot_files(review.archive, review.sha256).values():
                     return False
             except RevisionError:
+                return False
+            if await draft_runs.questions_pending(conn, review.task_id):
+                incoming = IncomingMessage(update_id, chat_id, topic, user_id, "")
+                if await self.save_topic_update(conn, incoming, draft_runs.ASK_PENDING, task_id=review.task_id):
+                    return draft_runs.ASK_PENDING
                 return False
             inserted = await conn.exec_driver_sql("""
                 INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
@@ -586,30 +622,36 @@ class Store:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
                 """
-                SELECT id, chat_id, thread_id, reply, event, markup FROM (
-                    SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at, markup
+                SELECT id, chat_id, thread_id, reply, event, markup, reply_to FROM (
+                    SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at, markup,
+                           NULL AS reply_to
                     FROM processed_updates WHERE next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at, NULL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at, NULL, NULL
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, NULL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, NULL, NULL
                     FROM artifact_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, e.markup
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, e.markup, NULL
                     FROM publication_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup, NULL
                     FROM release_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, r.chat_id, r.thread_id, e.reply, 'rollback', e.next_attempt_at, e.markup
+                    SELECT e.id, r.chat_id, r.thread_id, e.reply, 'rollback', e.next_attempt_at, e.markup, NULL
                     FROM rollback_events e JOIN rollbacks r USING(token)
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at, NULL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply,
+                           CASE WHEN r.stage = 'ASK' THEN 'ask' ELSE e.kind END, e.next_attempt_at, NULL, r.reply_to
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
+                      AND (r.stage != 'ASK' OR NOT EXISTS (
+                          SELECT 1 FROM draft_runs earlier JOIN draft_events part ON part.run_id = earlier.run_id
+                          WHERE earlier.task_id = t.id AND earlier.stage = 'ASK' AND part.id < e.id
+                            AND part.next_attempt_at IS NOT NULL))
                       AND (e.kind != 'context' OR NOT EXISTS (
                           SELECT 1 FROM draft_events outcome WHERE outcome.run_id = r.run_id
                           AND outcome.kind IN ('question','summary','card','implementation','failure')
@@ -700,13 +742,47 @@ class Store:
                 "SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?", (chat_id, thread_id)
             )).scalar())
 
-    async def ignore_note(self, message: IncomingMessage) -> None:
+    @staticmethod
+    async def save_topic_update(conn: AsyncConnection, message: IncomingMessage, reply: str = "",
+                                *, task_id: int | None = None) -> bool:
+        inserted = await conn.exec_driver_sql("""
+            INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,next_attempt_at)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING
+        """, (message.update_id, task_id, message.chat_id, message.thread_id, reply, 0 if reply else None))
+        return bool(inserted.rowcount)
+
+    async def toggle_ask(self, message: IncomingMessage, workspace_root: Path) -> None:
         async with self.engine.begin() as conn:
-            await conn.exec_driver_sql("INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,next_attempt_at) VALUES(?,?,?,'',NULL) ON CONFLICT DO NOTHING", (message.update_id, message.chat_id, message.thread_id))
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            coordinates = (message.chat_id, message.thread_id)
+            mode = (await conn.exec_driver_sql("SELECT notes, ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                               coordinates)).first()
+            enable = not (mode and mode.ask)
+            if enable and mode and mode.notes:
+                await self.save_topic_update(conn, message, "Turn off /notes before enabling /ask.")
+                return
+            if enable:
+                review = await draft_runs.current_question_review(conn, *coordinates)
+                if (review is None or review.message_id is None or not await asyncio.to_thread(
+                        draft_runs.session_rollout, workspace_root, review.id, review.thread_id)):
+                    await self.save_topic_update(conn, message, "Use /ask in the task topic after a draft with a "
+                                                 "resumable agent conversation is posted for approval.")
+                    return
+            reply = ("Ask mode is on. Type a question in this topic. Turn /ask off before replying with edits."
+                     if enable else "Ask mode is off. Reply to the current review to request edits.")
+            if await self.save_topic_update(conn, message, reply):
+                await conn.exec_driver_sql("""
+                    INSERT INTO topic_modes(chat_id,thread_id,ask) VALUES(?,?,?)
+                    ON CONFLICT(chat_id,thread_id) DO UPDATE SET ask=excluded.ask
+                """, (*coordinates, int(enable)))
 
     async def toggle_notes(self, message: IncomingMessage) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if (await conn.exec_driver_sql("SELECT ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                          (message.chat_id, message.thread_id))).scalar():
+                await self.save_topic_update(conn, message, "Turn off /ask before enabling /notes.")
+                return
             inserted = await conn.exec_driver_sql("""
                 INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,next_attempt_at)
                 VALUES(?,?,?,'',NULL) ON CONFLICT DO NOTHING
@@ -804,7 +880,7 @@ class Store:
                     UPDATE draft_events SET message_id = NULL, next_attempt_at = 0
                     WHERE message_id = ? AND run_id = (
                         SELECT r.run_id FROM tasks t JOIN draft_runs r ON r.task_id = t.id
-                        WHERE t.chat_id = ? AND t.thread_id = ?
+                        WHERE t.chat_id = ? AND t.thread_id = ? AND r.stage != 'ASK'
                           AND ((t.state = 'WAITING_CLARIFICATION' AND draft_events.kind = 'question')
                             OR (t.state = 'WAITING_APPROVAL' AND draft_events.kind IN ('summary','card')))
                         ORDER BY r.rowid DESC LIMIT 1)

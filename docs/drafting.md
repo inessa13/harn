@@ -39,6 +39,12 @@ After a successful summary, the orchestrator copies the task's change and runs O
 
 On upgrade, the scheduler processes the latest completed run for each task still in `SPEC_DRAFTING`. A saved summary uses the files currently in its workspace. A saved question goes to its topic. Both reuse the existing run and Codex thread. A task with no run still waits for its topic's `/retry`.
 
+## Ask the agent about a draft
+
+Once the review card is posted, an allowlisted member can send `/ask` in the task topic and type questions as ordinary messages. The toggle applies to the topic, persists across restarts, and is separate from `/notes`: turn one mode off before enabling the other. Commands and explicit `repos:` requests keep their usual meaning. While `/ask` is on, even a reply to the review is treated as a question. Turn `/ask` off, then reply to the current review to request edits. Leaving review turns `/ask` off automatically.
+
+Questions use the same Codex conversation and worker queue as drafting. Each turn receives a read-only copy of the saved revision and read-only project sources. Answers appear in the task topic, linked to the question when possible. Successful exchanges remain available to the agent in later turns, even after `/clearchat` removes the Telegram messages. They do not change the draft or trigger a revision. The review remains readable, but approval and revision requests must be retried once pending questions finish. Turning `/ask` off does not cancel accepted questions. If a turn fails, resend the question with `/ask` on; the task stays in review.
+
 ## Recover Docker socket access
 
 Save service logs with `docker compose logs --no-color harn > drafting.log`. To save the latest attempt for a task, substitute its ID below.

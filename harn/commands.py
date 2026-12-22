@@ -19,6 +19,7 @@ COMMANDS = [
     Command(command="model", description="Show the forum model or choose it in General"),
     Command(command="clearchat", description="Confirm clearing recent tracked messages in this topic"),
     Command(command="notes", description="Toggle notes mode in this dedicated topic"),
+    Command(command="ask", description="Toggle questions for the agent during draft review"),
     Command(command="delete", description="Delete this task's workspace and recorded OpenSpec change"),
     Command(command="releases", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
@@ -45,6 +46,8 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "Reply to the current clarification message to continue drafting. "
     "Use /model in any topic to see the forum model. Choose a different model in General. "
     "Use /notes in a dedicated topic to toggle notes mode; ordinary messages are ignored until task mode is restored. "
+    "Use /ask while a draft awaits approval to ask questions as ordinary topic messages. "
+    "Turn /ask off and reply to the review to request edits. "
     "Any allowlisted member can use /clearchat in General or a dedicated topic. Confirm or cancel within ten minutes; deletion is permanent. "
     "It covers tracked messages under 48 hours old, through the command. "
     "Messages from before tracking began are untracked and stay in the topic. The bot needs the Delete messages "

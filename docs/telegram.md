@@ -16,6 +16,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
+| `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
 | `/delete` | Task's dedicated topic | Confirm removal of the task workspace and its recorded OpenSpec change from saved meta-repository branch tips. Takes no arguments. |
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
@@ -46,6 +47,10 @@ In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with t
 To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
 Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot in the configured meta-repository branch and posts the revision, full commit SHA and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
+
+### Ask about the draft without requesting edits
+
+Send `/ask` after the review card is posted, then type questions directly in the topic. The agent can use earlier answers when you ask a follow-up or later request a revision. Answers do not change the draft. Send `/ask` again to stop sending ordinary text to the agent, then reply to the review card or summary if you want an edit. If questions are still pending, wait for them to finish before retrying an edit or approval. `/notes` and `/ask` cannot be on together.
 
 ## Follow implementation
 
