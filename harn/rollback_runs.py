@@ -6,6 +6,7 @@ from secrets import token_hex
 
 from sqlalchemy.exc import OperationalError
 
+from . import release_runs
 from .deployments import Deployments, Run
 from .git_urls import Repository
 from .interfaces import Failure, ProviderError
@@ -35,11 +36,14 @@ async def migrate(conn):
 async def propose(store, message, alias, repo, active, latest, target):
     token = token_hex(16)
     async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if await release_runs.generation(conn, release_runs.service(repo.url)) is None:
+            return None
         await conn.exec_driver_sql("""
             INSERT INTO rollbacks(token,chat_id,thread_id,user_id,alias,url,current_id,current_sha,
-                                  latest_id,latest_state,target,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending')
+                                  latest_id,latest_state,target,service,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending')
         """, (token, message.chat_id, message.thread_id, message.user_id, alias, repo.url,
-              active.id, active.sha, latest.id, latest.state, target))
+              active.id, active.sha, latest.id, latest.state, target, release_runs.service(repo.url)))
     return token
 
 
@@ -52,13 +56,14 @@ async def pending(store, message, token):
 
 async def claim(store, token, state):
     async with store.engine.begin() as conn:
-        result = await conn.exec_driver_sql("""
-            UPDATE rollbacks SET state=? WHERE token=? AND state='pending'
-            AND (? != 'dispatching' OR NOT EXISTS (
-                SELECT 1 FROM rollbacks r WHERE r.url=rollbacks.url AND r.state IN ('dispatching','running')
-            ))
-        """, (state, token, state))
-        return result.rowcount == 1
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = (await conn.exec_driver_sql(
+            "SELECT service FROM rollbacks WHERE token=? AND state='pending'", (token,)
+        )).first()
+        if not row or (state == "dispatching" and not await release_runs.reserve(conn, row.service, token)):
+            return False
+        await conn.exec_driver_sql("UPDATE rollbacks SET state=? WHERE token=?", (state, token))
+        return True
 
 
 async def notice(conn, row, text, markup=None):
@@ -73,6 +78,8 @@ async def dispatched(store, row, state, text, run: Run | None = None, markup=Non
             UPDATE rollbacks SET state=?,run_id=?,run_url=? WHERE token=? AND state='dispatching'
         """, (state, run.id if run else None, run.url if run else None, row.token))
         if result.rowcount:
+            if state == "rejected":
+                await release_runs.free(conn, row.token)
             await notice(conn, row, text, markup)
 
 
@@ -107,6 +114,7 @@ async def check_rollbacks(settings, store):
                     "UPDATE rollbacks SET state=? WHERE token=? AND state='running'", (state, row.token)
                 )
                 if result.rowcount:
+                    await release_runs.free(conn, row.token)
                     outcome = "✅ Rollback succeeded" if state == "success" else "❌ Rollback failed"
                     await notice(conn, row, f"{outcome}\n{row.run_url}")
 

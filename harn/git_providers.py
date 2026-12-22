@@ -8,8 +8,19 @@ import httpx
 from .config import Settings
 from .git_transport import Branch, lookup_branch
 from .git_urls import Host, Repository
-from .interfaces import Failure, GitProvider, ProviderError, PullRequest, PullState, full_sha
+from .interfaces import Failure, GitProvider, Inspection, ProviderError, PullRequest, PullState, full_sha
 from .provider_http import api_client, next_page, request
+
+
+def merge_token(settings):
+    path = settings.github_git_token_path if settings else None
+    try:
+        token = path.read_bytes().removesuffix(b"\n").removesuffix(b"\r") if path else b""
+    except OSError:
+        token = b""
+    if not re.fullmatch(rb"[A-Za-z0-9_]+", token):
+        raise ProviderError(Host.GITHUB, "merge token file", Failure.CREDENTIALS)
+    return token.decode("ascii")
 
 
 class HostedRepository(ABC):
@@ -50,6 +61,114 @@ class HostedRepository(ABC):
             raise ValueError("Expected a full Git commit SHA.")
         repo = self.repository
         return f"https://{repo.host}/{repo.path}/{self.commit_path}/{sha}"
+
+    @property
+    def root(self):
+        return self.collection.rsplit("/", 1)[0]
+
+    async def _read(self, path):
+        host = self.repository.host
+        async with api_client(host, "release inspection", self.settings, self.transport) as client:
+            response = await request(client, host, "release inspection", f"{self.root}/{path}")
+            try:
+                data = response.json()
+                if isinstance(data, dict):
+                    return data
+            except (ValueError, RecursionError):
+                pass
+            raise ProviderError(host, "release inspection", Failure.MALFORMED)
+
+    async def inspect_pull(self, number):
+        host = self.repository.host
+        if type(number) is not int or number <= 0:
+            raise ProviderError(host, "PR number", Failure.MALFORMED)
+        github = host == Host.GITHUB
+        item = await self._read(f"{'pulls' if github else 'pullrequests'}/{number}")
+        try:
+            _, source, _, target = self._branches(item)
+            pr = self._parse(item, number, source, target)
+            if not pr or type(item[self.number_key]) is not int or item[self.number_key] != number:
+                raise ValueError
+            merge = None
+            if pr.state == PullState.MERGED:
+                merge = item["merge_commit_sha"] if github else item["merge_commit"]["hash"]
+                if not full_sha(merge):
+                    raise ValueError
+            if github:
+                ready = item.get("mergeable") is True and item.get("mergeable_state") == "clean"
+                base = item["base"]["sha"]
+            else:
+                ready = not item.get("conflicted") and item.get("mergeable", True) is True
+                base = item["destination"]["commit"]["hash"]
+            master = await self._read("branches/master" if github else "refs/branches/master")
+            tip = master["commit"]["sha"] if github else master["target"]["hash"]
+            if master["name"] != "master" or not full_sha(tip) or not full_sha(base):
+                raise ValueError
+            return Inspection(pr, tip, merge, ready and not item.get("draft") and base == tip)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            raise ProviderError(host, "PR identity or merge evidence", Failure.MALFORMED) from None
+
+    async def parents(self, sha):
+        github = self.repository.host == Host.GITHUB
+        if full_sha(sha):
+            data = await self._read(f"{'commits' if github else 'commit'}/{sha}")
+            key = "sha" if github else "hash"
+            try:
+                parents = [p[key] for p in data["parents"]]
+                if data[key] == sha and all(map(full_sha, parents)):
+                    return parents
+            except (TypeError, KeyError):
+                pass
+        raise ProviderError(self.repository.host, "merge parents", Failure.MALFORMED)
+
+    async def ancestor(self, base, tip):
+        if full_sha(base) and full_sha(tip):
+            if base == tip:
+                return True
+            if self.repository.host == Host.GITHUB:
+                result = await self._read(f"compare/{base}...{tip}")
+                common = result.get("merge_base_commit")
+                sha = common.get("sha") if isinstance(common, dict) else None
+            else:
+                sha = (await self._read(f"merge-base/{base}..{tip}")).get("hash")
+            if full_sha(sha):
+                return sha == base
+        raise ProviderError(self.repository.host, "commit ancestry", Failure.MALFORMED)
+
+    async def merge(self, expected):
+        host = self.repository.host
+        pr = expected.pr
+        if (pr.repository != self.repository or pr.target != "master" or pr.state != PullState.OPEN
+                or not expected.ready or await self.inspect_pull(pr.number) != expected):
+            raise ProviderError(host, "PR changed or blocked", Failure.CONFLICT)
+        path = f"{self.collection}/{pr.number}/merge"
+        if host == Host.GITHUB:
+            # This client lives for exactly one fixed-origin PUT. No token fallback.
+            token = merge_token(self.settings)
+            async with httpx.AsyncClient(base_url="https://api.github.com", trust_env=False,
+                                         follow_redirects=False, transport=self.transport,
+                                         headers={"Authorization": f"Bearer {token}"}) as client:
+                result = await request(client, host, "merge", path, put=True, expected_status=200,
+                                       payload={"merge_method": "merge", "sha": pr.sha})
+            try:
+                data = result.json()
+                if data["merged"] is True and full_sha(data["sha"]):
+                    return data["sha"]
+            except (ValueError, KeyError, TypeError, RecursionError):
+                pass
+            raise ProviderError(host, "merge", Failure.UNCERTAIN)
+        async with api_client(host, "merge", self.settings, self.transport) as client:
+            result = await request(client, host, "merge", path, expected_status=(200, 202),
+                                   payload={"merge_strategy": "merge_commit"})
+            if result.status_code == 202:
+                return None  # Poll the recorded PR, never follow arbitrary response URLs.
+            try:
+                sha = result.json()["merge_commit"]["hash"]
+                if full_sha(sha):
+                    return sha
+            except (ValueError, KeyError, TypeError, RecursionError):
+                pass
+            raise ProviderError(host, "merge", Failure.UNCERTAIN)
 
     async def find_pull_request(self, source: str, target: str) -> PullRequest | None:
         """Return absence only after checking every page, including terminal PRs."""

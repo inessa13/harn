@@ -4,14 +4,15 @@ import asyncio
 import re
 from hashlib import sha256
 
-from aiogram.types import InlineKeyboardButton as Button, InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardButton as Button
+from aiogram.types import InlineKeyboardMarkup
 
-from . import rollback_runs
+from . import rollback_runs, task_releases
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .commands import available_aliases
 from .deployments import Deployments, current
 from .git_urls import Repository
-from .interfaces import Failure, ProviderError
+from .interfaces import Blocked, Failure, ProviderError
 
 UNCONFIGURED = "Deployment is not configured"
 UNAVAILABLE = "This rollback is unavailable or already handled."
@@ -86,6 +87,8 @@ async def propose(store, message, alias, repo, history, prefix):
         return "No matching successful release with a different SHA.", None
     target = next(item.sha for item in history if item.sha in targets)
     token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target)
+    if not token:
+        return "A release or rollback is active or unresolved for this service.", None
     text = (f"⚠️ Confirm rollback\n\nProject: {alias}\nEnvironment: staging\n\n"
             f"Current: {active.sha[:7]}\nTarget:  {target[:7]}\n\n"
             "The application will be redeployed.\nDatabase contents will be preserved.")
@@ -93,11 +96,36 @@ async def propose(store, message, alias, repo, history, prefix):
                             Button(text="Cancel", callback_data=f"rel:n:{token}")]])
 
 
+RESTRICTED = "History is limited to registered projects in this task. The project is unavailable."
+
+
+async def scope(store, message, catalog):
+    task = await store.task(message.chat_id, message.thread_id)
+    if not task:
+        return catalog, []
+    allowed, missing = {}, []
+    for alias, original in task.projects.items():
+        url = project_url(catalog.get(alias, {}))
+        try:
+            if url and Repository.parse(url) == Repository.parse(original):
+                allowed[alias] = catalog[alias]
+                continue
+        except ValueError:
+            pass
+        missing.append(f"{alias} · Registered repository unavailable")
+    return allowed, missing
+
+
 async def browse(settings, store, message, catalog, command, args):
+    if command == "releases":
+        available, missing = await scope(store, message, catalog)
+        if available is not catalog and args and args[0] not in available:
+            return RESTRICTED, None
+        catalog = available
     if command == "releases" and not args:
         lines = await asyncio.gather(*(summary(alias, catalog[alias], settings)
                                        for alias in available_aliases(catalog)))
-        return "\n".join(["Latest staging releases · UTC", *lines]), None
+        return "\n".join(["Latest staging releases · UTC", *lines, *missing]), None
     arg = args[1] if len(args) == 2 else ""
     if command == "releases":
         if len(args) > 2 or (arg and not re.fullmatch("[1-9][0-9]{0,6}", arg)):
@@ -160,18 +188,23 @@ async def callback(settings, store, message, data):
         return UNAVAILABLE
     _, action, *args = data.split(":")
     try:
+        if action in ("s", "c", "x") and len(args) == 1:
+            return await task_releases.callback(settings, store, message, action, args[0])
         if action in ("y", "n") and len(args) == 1:
             return await decide(settings, store, message, args[0], action == "y")
         if action not in ("p", "t") or len(args) != 2:
             return UNAVAILABLE
         catalog = await asyncio.to_thread(load_catalog, settings)
-        for alias in available_aliases(catalog):
+        allowed, _ = await scope(store, message, catalog)
+        for alias in available_aliases(allowed):
             if project_key(alias, project_url(catalog[alias])) == args[0]:
                 command = "releases" if action == "p" else "rollback"
                 text, markup = await browse(settings, store, message, catalog, command, [alias, args[1]])
                 await store.queue_reply(message, text, markup=markup)
                 return None
-        return UNAVAILABLE
+        return RESTRICTED if allowed is not catalog else UNAVAILABLE
+    except Blocked as exc:
+        return str(exc)
     except CatalogUnavailable:
         return "The project catalog is temporarily unavailable."
     except ProviderError as exc:

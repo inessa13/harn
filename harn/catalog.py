@@ -41,7 +41,7 @@ def _read_projects(repo: Path, revision: str) -> dict[str, dict]:
     return projects
 
 
-def load_catalog(settings: Settings) -> dict[str, dict]:
+def load_catalog(settings: Settings, *, fresh=False) -> dict[str, dict]:
     """Fetch the selected branch and retain the newest readable catalog across restarts."""
     url = str(settings.meta_repo_url)
     branch = settings.meta_repo_branch.strip()
@@ -64,6 +64,8 @@ def load_catalog(settings: Settings) -> dict[str, dict]:
                 _git(repo, "update-ref", LAST_GOOD, sha)
                 return projects
             except (OSError, ValueError) as exc:
+                if fresh:
+                    raise
                 log.warning("Catalog refresh failed for %s (%s). Trying the last readable revision.", ref, exc)
                 return _read_projects(repo, LAST_GOOD)
     except (OSError, ValueError) as exc:

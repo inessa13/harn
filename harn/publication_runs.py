@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import verification_runs
+from . import release_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import GitProvider, full_sha
 from .publication import Batch, Project, PublicationError
@@ -155,8 +155,12 @@ async def outcome(conn, task_id, attempt, error=None):
     await conn.exec_driver_sql("UPDATE tasks SET state=?,latest_failure=? WHERE id=?", (state, failure, task_id))
     await conn.exec_driver_sql("UPDATE publication_batches SET state=?,token=NULL WHERE task_id=?",
                                (state.lower(), task_id))
-    await conn.exec_driver_sql("INSERT INTO publication_events(task_id,attempt,reply) VALUES (?,?,?)",
-                               (task_id, attempt, f"Task #{task_id} · {state}\n{summary}{links}"))
+    services = await release_runs.published(conn, task_id)
+    if services:
+        links += "\n\n" + release_runs.progress(services)
+    await conn.exec_driver_sql("INSERT INTO publication_events(task_id,attempt,reply,markup) VALUES (?,?,?,?)",
+                               (task_id, attempt, f"Task #{task_id} · {state}\n{summary}{links}",
+                                release_runs.markup(services)))
 
 
 async def retry(conn, task_id):

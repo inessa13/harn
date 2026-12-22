@@ -8,7 +8,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/help` | Any topic, including General | List commands and show the registration format |
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
-| `/releases` | Any topic, including General | Show each project's latest successful staging release. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
+| `/releases` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
@@ -68,7 +68,19 @@ Use `/status` for the current state. In `/details`, **Agent tests** comes from C
 
 If one publication fails, the topic receives the available PR links, affected alias, operation and reason. For a branch conflict, compare both full SHAs before taking action. For an uncertain PR creation, check the provider for an existing PR. After correcting the issue, send `/retry` once in the original topic. The bot acknowledges with a message such as `Task #3 · PUBLISHING · Resuming publication.` It checks the existing results and continues unfinished work. No Codex run, check or fresh approval is scheduled. Repeated commands during publication or after completion report the current state.
 
-A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. Review and merge on the provider.
+A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. The summary shows `Release progress: 0/2` for two published projects and one **🚀 Release** button per change. The task stays `DONE`.
+
+### Release a service
+
+Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
+
+- **🚀 Release harn** shows the verified task head, current master, PR and staging commit. Review any warning about removing staging changes. Confirm to merge and deploy the resulting merge commit.
+- After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
+- After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
+
+Follow **View deployment**. A success reports the deployed SHA and updated progress such as `Release progress: 1/2`. The last success queues a single full-release notice. For `UNKNOWN`, follow the [recovery guide](releases.md#recover-a-task-release). Manual deployments appear only in history.
+
+History pages show ten entries in UTC including manual deployments. **Current** marks the latest success. Page and rollback buttons from history respect the current topic scope. Standalone `/rollback project [SHA]` still works for any available project. Both operations share an exclusive staging reservation across tasks and aliases.
 
 ## Verify approval in a test forum
 

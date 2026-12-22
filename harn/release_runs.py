@@ -1,0 +1,237 @@
+"""Task release journal and shared staging reservations."""
+
+import json
+from secrets import token_hex
+
+from . import verification_runs
+from .git_urls import Repository
+from .interfaces import full_sha
+
+
+def service(url):
+    repo = Repository.parse(url)
+    return f"{repo.host}/{repo.path}/staging"
+
+
+async def migrate(conn):
+    for table, column in (("publication_events", "markup"), ("rollbacks", "service")):
+        columns = await conn.exec_driver_sql(f"PRAGMA table_info({table})")
+        if column not in {r.name for r in columns}:
+            await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS service_claims (
+            service TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0, owner TEXT
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS release_previews (
+            token TEXT PRIMARY KEY, task_id INTEGER NOT NULL, alias TEXT NOT NULL,
+            chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+            service TEXT NOT NULL, generation INTEGER NOT NULL, snapshot TEXT NOT NULL,
+            consumed INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS release_attempts (
+            id INTEGER PRIMARY KEY, token TEXT UNIQUE NOT NULL REFERENCES release_previews(token),
+            task_id INTEGER NOT NULL, alias TEXT NOT NULL, state TEXT NOT NULL, phase TEXT NOT NULL,
+            merge_sha TEXT, candidate TEXT, run_id TEXT, run_url TEXT, deployment_id TEXT,
+            reason TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    await conn.exec_driver_sql("""
+        CREATE INDEX IF NOT EXISTS latest_release ON release_attempts(task_id,alias,id)
+    """)
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS release_events (
+            id INTEGER PRIMARY KEY, event_key TEXT UNIQUE NOT NULL, task_id INTEGER NOT NULL,
+            reply TEXT NOT NULL, markup TEXT, next_attempt_at INTEGER DEFAULT 0
+        )
+    """)
+    for r in await conn.exec_driver_sql("SELECT token,url FROM rollbacks WHERE service IS NULL"):
+        await conn.exec_driver_sql("UPDATE rollbacks SET service=? WHERE token=?", (service(r.url), r.token))
+    # Legacy aliases can share a repository. free() transfers ownership to the next active token.
+    await conn.exec_driver_sql("""
+        INSERT OR IGNORE INTO service_claims(service,owner)
+        SELECT service,token FROM rollbacks WHERE state IN ('dispatching','unknown','running')
+    """)
+
+
+async def generation(conn, key):
+    row = (await conn.exec_driver_sql("""
+        SELECT generation,owner FROM service_claims WHERE service=?
+    """, (key,))).first()
+    if not row:
+        return 0
+    return None if row.owner else row.generation
+
+
+async def reserve(conn, key, token, expected=None):
+    """Caller holds BEGIN IMMEDIATE. Invalidate competing confirmations even after completion."""
+    version = await generation(conn, key)
+    if version is None or (expected is not None and version != expected):
+        return False
+    await conn.exec_driver_sql("""
+        INSERT INTO service_claims VALUES (?,?,?)
+        ON CONFLICT(service) DO UPDATE SET generation=excluded.generation, owner=excluded.owner
+    """, (key, version + 1, token))
+    await conn.exec_driver_sql("DELETE FROM release_previews WHERE service=? AND consumed=0", (key,))
+    await conn.exec_driver_sql("""
+        UPDATE rollbacks SET state='stale' WHERE service=? AND state='pending' AND token!=?
+    """, (key, token))
+    return True
+
+
+async def free(conn, token):
+    await conn.exec_driver_sql("""
+        UPDATE service_claims SET owner=(SELECT token FROM rollbacks WHERE service=service_claims.service
+            AND state IN ('dispatching','unknown','running') LIMIT 1) WHERE owner=?
+    """, (token,))
+
+
+async def published(conn, task_id):
+    batch = (await conn.exec_driver_sql("""
+        SELECT b.implementation_id,b.approval,t.projects FROM publication_batches b JOIN tasks t ON t.id=b.task_id
+        JOIN verification_requests q USING(implementation_id)
+        WHERE t.id=? AND t.state='DONE' AND b.state='done' AND q.state='passed' AND q.task_id=t.id
+    """, (task_id,))).first()
+    if not batch:
+        return []
+    checks = await verification_runs.progress(conn, batch.implementation_id)
+    try:
+        registered = json.loads(batch.projects)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(registered, dict) or not batch.approval:
+        return []
+    if (set(registered) != {v.alias for v in checks}
+            or any(v.state != "passed" or v.exit_code != 0 or v.failure_kind for v in checks)):
+        return []
+    changed = {v.alias: v.sha for v in checks if v.base != v.sha}
+    rows = (await conn.exec_driver_sql("""
+        SELECT p.*,p.rowid AS selection,COALESCE(a.state,'PENDING') AS state,
+               a.candidate,a.merge_sha,a.run_url,a.reason,a.id AS attempt_id,t.chat_id,t.thread_id
+        FROM publications p JOIN tasks t ON t.id=p.task_id
+        LEFT JOIN release_attempts a ON a.id=(SELECT MAX(id) FROM release_attempts
+            WHERE task_id=p.task_id AND alias=p.alias)
+        WHERE p.task_id=? ORDER BY p.rowid
+    """, (task_id,))).all()
+    if len(rows) != len(changed):
+        return []
+    for p in rows:
+        try:
+            repo = Repository.parse(p.repository)
+            if (repo != Repository.parse(registered[p.alias]) or p.provider != repo.host
+                    or p.phase != "confirmed" or p.approval != batch.approval
+                    or p.source != f"ai/task-{task_id}" or not full_sha(p.sha)
+                    or p.sha != changed[p.alias] or p.remote_tip != p.sha or not p.pr_url
+                    or type(p.pr_number) is not int or p.pr_number <= 0):
+                return []
+        except (KeyError, ValueError, TypeError):
+            return []
+    return rows
+
+
+def progress(rows):
+    return f"Release progress: {sum(p.state == 'RELEASED' for p in rows)}/{len(rows)}"
+
+
+def markup(rows, url=None):
+    buttons = [[dict(text="View deployment", url=url)]] if url else []
+    for p in rows:
+        if p.state in ("PENDING", "FAILED"):
+            label = "Retry deployment" if p.candidate else "Release"
+            buttons.append([dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
+    return json.dumps(dict(inline_keyboard=buttons)) if buttons else None
+
+
+async def preview(store, message, project, version, snapshot):
+    token = token_hex(16)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("""
+            INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot)
+            VALUES (?,?,?,?,?,?,?,?,?)
+        """, (token, project.task_id, project.alias, message.chat_id, message.thread_id, message.user_id,
+              service(project.repository), version, json.dumps(snapshot)))
+    return token
+
+
+async def consume(store, message, token, confirm):
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = (await conn.exec_driver_sql("""
+            UPDATE release_previews SET consumed=1 WHERE token=? AND chat_id=? AND thread_id=? AND user_id=?
+                AND consumed=0 RETURNING *
+        """, (token, message.chat_id, message.thread_id, message.user_id))).first()
+        if not confirm or not row:
+            return row
+        projects = await published(conn, row.task_id)
+        project = next((p for p in projects if p.alias == row.alias), None)
+        if (not project or project.state not in ("PENDING", "FAILED")
+                or (project.chat_id, project.thread_id) != (row.chat_id, row.thread_id)
+                or service(project.repository) != row.service
+                or not await reserve(conn, row.service, token, row.generation)):
+            return None
+        data = json.loads(row.snapshot)
+        state = "MERGING" if data["action"] == "merge" else "MERGED"
+        phase = "CONFIRMED" if state == "MERGING" else state
+        await conn.exec_driver_sql("""
+            INSERT INTO release_attempts(token,task_id,alias,state,phase,merge_sha,candidate)
+            VALUES (?,?,?,?,?,?,?)
+        """, (token, row.task_id, row.alias, state, phase, data["merge"], data["candidate"]))
+        return row
+
+
+async def pending(store, message, token):
+    async with store.engine.connect() as conn:
+        return (await conn.exec_driver_sql("""
+            SELECT * FROM release_previews WHERE token=? AND chat_id=? AND thread_id=? AND user_id=? AND consumed=0
+        """, (token, message.chat_id, message.thread_id, message.user_id))).first()
+
+
+async def active(store, chat_id, token=None):
+    async with store.engine.connect() as conn:
+        return (await conn.exec_driver_sql("""
+            SELECT a.*,p.snapshot,p.chat_id,p.thread_id,p.user_id,
+                   unixepoch()-unixepoch(a.created_at) AS age FROM release_attempts a
+            JOIN release_previews p USING(token)
+            WHERE p.chat_id=? AND a.state NOT IN ('FAILED','RELEASED') AND (? IS NULL OR a.token=?)
+        """, (chat_id, token, token))).all()
+
+
+async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None):
+    """Compare the saved checkpoint before advancing it or granting the dispatch right."""
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = (await conn.exec_driver_sql("""
+            UPDATE release_attempts SET state=?,phase=?,reason=?,updated_at=CURRENT_TIMESTAMP,
+                merge_sha=COALESCE(?,merge_sha),candidate=COALESCE(?,candidate),
+                run_id=COALESCE(?,run_id),run_url=COALESCE(?,run_url),deployment_id=COALESCE(?,deployment_id)
+            WHERE id=? AND state=? AND phase=? AND run_id IS ? AND merge_sha IS ? RETURNING *
+        """, (state, attempt.phase if state == "UNKNOWN" else state, reason, merge, candidate,
+              run.id if run else None, run.url if run else None, deployment, attempt.id,
+              attempt.state, attempt.phase, attempt.run_id, attempt.merge_sha))).first()
+        if not row:
+            return None
+        if state in ("RELEASED", "FAILED"):
+            await free(conn, row.token)
+        if run or state in ("RELEASED", "FAILED", "UNKNOWN"):
+            services = await published(conn, row.task_id)
+            info = json.loads((await conn.exec_driver_sql(
+                "SELECT snapshot FROM release_previews WHERE token=?", (row.token,))).scalar_one())
+            title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown",
+                     "DEPLOYING": "🚀 Deployment started"}[state]
+            text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
+                    f"Commit: {row.candidate or info['head']}\nPull request: {info['url']}")
+            if reason:
+                text += "\n" + reason
+            if services:
+                text += "\n\n" + progress(services)
+            await conn.exec_driver_sql("""
+                INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
+            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url)))
+            if state == "RELEASED" and services and all(p.state == "RELEASED" for p in services):
+                await conn.exec_driver_sql("""
+                    INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
+                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} fully released to staging."))
+        return row
