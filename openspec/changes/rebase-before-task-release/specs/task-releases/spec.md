@@ -1,0 +1,86 @@
+## MODIFIED Requirements
+
+### Requirement: Check eligibility before remote writes
+
+On selection and again on confirmation harn SHALL verify authorization, task and publication evidence, repository identity, PR number, source branch and effective verified head, live PR state and destination, candidate revisions, staging history, compatible deployment configuration and absence of competing operations. For open PRs it SHALL check ancestry before merge readiness. Any missing prerequisite or stale confirmation MUST block the write and give an authorized member a safe reason.
+
+#### Scenario: Deployment unavailable
+- **WHEN** a published project such as `davo-tools` lacks a confirmed compatible dispatch and staging reporting mechanism
+- **THEN** harn explains the missing prerequisite before merging or dispatching and keeps the project in the progress total
+
+#### Scenario: The proposal becomes stale
+- **WHEN** the catalog alias moves to another repository, the verified head changes, `master` advances, staging changes or the PR becomes merged after preview
+- **THEN** confirmation starts no write and the member needs a fresh preview of an eligible action
+
+#### Scenario: Staging includes other work
+- **WHEN** the current staging SHA is outside the candidate history
+- **THEN** the preview warns that deployment could remove changes and identifies the current and proposed revisions before accepting confirmation
+
+### Requirement: Merge the verified head once
+
+On a confirmed merge and deploy request harn SHALL merge an eligible open PR into `master` only if the effective verified head contains its current tip. It SHALL record `MERGING` before submitting the merge and `MERGED` only after proving the resulting merge SHA, its parents and inclusion in `master`. It SHALL select that exact commit for deployment.
+
+#### Scenario: Normal release
+- **WHEN** a member confirms a mergeable PR from an up-to-date verified task head
+- **THEN** the provider creates one merge commit with the confirmed `master` tip and verified head as parents
+- **AND** harn deploys that full merge SHA even if another commit subsequently lands on `master`
+
+#### Scenario: Unsafe or inconclusive merge
+- **WHEN** the PR is closed without merging, targets another branch, still conflicts at merge time, fails required checks or yields an unverified merge result
+- **THEN** harn blocks deployment and distinguishes a definite refusal from an unresolved outcome
+
+### Requirement: Offer deployment after a manual merge
+
+For a manually merged published PR harn SHALL verify the PR's original repository and effective verified head and prove the merged changes are in current `master`. It SHALL offer deployment of that exact current tip without a rebase or new merge, even when the recorded publication target differs from the live PR destination. It MUST preserve historical publication data.
+
+#### Scenario: Task 8 was retargeted manually
+- **GIVEN** task 8 was published to `develop` before upgrade and its PR was retargeted to `master` and merged manually
+- **WHEN** a member chooses its service from `/details` and the verified merge is in `master` with newer commits
+- **THEN** the preview names the current `master` SHA and explains that it includes later changes
+- **AND** confirming the unchanged preview dispatches that SHA once without merging or republishing
+
+#### Scenario: Missing ancestry
+- **WHEN** the provider marks a PR merged but harn cannot prove the verified changes are present in `master`
+- **THEN** the bot explains why deployment is blocked and makes no write
+
+### Requirement: Serialize service operations across tasks
+
+harn SHALL admit at most one active rebase, release or rollback for the same provider repository and staging environment across aliases, tasks and topics. It MUST reject repeated or superseded confirmations and prevent a competing write while a previous outcome remains unresolved.
+
+#### Scenario: Concurrent actions
+- **WHEN** a standalone rebase, two release confirmations, a replayed update and a rollback race for the same service
+- **THEN** only one operation acquires permission to write and another service can still proceed
+- **AND** a stale confirmation cannot start another attempt after the winner finishes
+
+#### Scenario: A release needs a rebase
+- **WHEN** an accepted release pauses for clarification, verifies a candidate, reconciles an uncertain push or continues automatically to merge
+- **THEN** the same service remains reserved across transitions and restart until the operation ends or hands control back for fresh confirmation
+- **AND** competing actions through other aliases or tasks cannot write
+
+## ADDED Requirements
+
+### Requirement: Bring the open PR up to date before merge
+
+If the current master tip is absent from the effective verified head, harn SHALL require a rebase even for a mergeable PR. Release confirmation SHALL cover that update and automatic continuation only after a clean replay, successful independent check, confirmed PR update and fresh eligibility checks. Any replay conflict SHALL invalidate automatic continuation even if Codex needed no member input.
+
+#### Scenario: Clean rebase of a mergeable PR
+- **WHEN** a member confirms Release for a behind PR and its clean rebase passes verification and updates the same PR
+- **THEN** harn waits for required provider checks on the new head and automatically continues the confirmed release once eligible without another prompt
+- **AND** it verifies the merge parents against the confirmed master and new head and deploys only the proven merge SHA
+
+#### Scenario: Conflict resolved
+- **WHEN** a release rebase with one or more conflicts passes verification and updates the PR
+- **THEN** harn reports the resolution and new verified head and requires a fresh release preview and confirmation before merging
+- **AND** declining leaves the updated PR open with release progress unchanged
+
+#### Scenario: Eligibility changes after push
+- **WHEN** master advances, the PR changes unexpectedly, staging changes or the requester loses access before merge
+- **THEN** harn retains evidence of the verified update, stops automatic continuation and requires fresh eligibility and confirmation
+
+#### Scenario: A protected merge remains blocked
+- **WHEN** required checks fail or the provider refuses the updated head
+- **THEN** harn reports the block without bypassing protections, deploying or repeating the rebase for an already current head
+
+#### Scenario: Deployment retry after a rebased merge
+- **WHEN** a deployment failed after the confirmed rebased head was merged and the task branch was deleted
+- **THEN** a freshly confirmed eligible retry deploys the saved merge SHA without a branch update or another merge
