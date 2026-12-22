@@ -7,17 +7,18 @@ import logging
 
 from sqlalchemy.exc import OperationalError
 
+from . import release_controls as controls
 from . import release_runs as journal
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .deployments import Deployments, Run
 from .git_providers import merge_token, provider_for
 from .git_transport import WorkspaceError
 from .git_urls import Host, Repository
-from .interfaces import Blocked, Failure, ProviderError, PullState
+from .interfaces import Blocked, Failure, ProviderError, PullState, full_sha
 
 log = logging.getLogger(__name__)
 STALE = "Release unavailable or changed. Open /details for a fresh preview."
-UNKNOWN = "Check the PR and CI with an operator. No automatic retry."
+UNKNOWN = "Ask an operator to reconcile the PR and CI before taking further action. Do not retry."
 RETRY = "Use /details to review a new attempt."
 
 
@@ -34,9 +35,15 @@ async def lookup(store, topic, *, alias=None, selection=None, attempt=None):
                     raise Blocked("Rebase verification history is inconsistent.")
                 version = await journal.generation(conn, journal.service(p.repository))
                 if attempt is None and version is None:
-                    raise Blocked("A rebase, release or rollback is active or unresolved for this service.")
+                    raise Blocked("A rebase, release or rollback is active or unresolved for this service. "
+                                  "Wait for completion or ask an operator to reconcile it.")
                 return p, version
-    raise Blocked(STALE)
+        if selection and (await conn.exec_driver_sql("""
+            SELECT 1 FROM publications p JOIN publication_batches b USING(task_id)
+            WHERE p.task_id=? AND p.rowid=? AND (b.approval IS NULL OR b.approval='' OR p.approval IS NOT b.approval)
+        """, (task_id, selection))).first():
+            raise Blocked("Missing or inconsistent approval. Ask an operator to verify the publication.")
+    raise Blocked("No eligible publication. Check approval, verification and release status.")
 
 
 async def adapters(settings, project):
@@ -55,9 +62,16 @@ async def inspect(api, project):
     live = await api.inspect_pull(project.pr_number)
     pr = live.pr
     if (pr.repository != Repository.parse(project.repository) or pr.url != project.pr_url
-            or pr.number != project.pr_number or pr.source != project.source or pr.sha != project.sha
-            or pr.target != "master"):
-        raise Blocked("PR identity, verified head or live master destination changed.")
+            or pr.number != project.pr_number):
+        raise Blocked("The PR identity changed. Check the registered repository and PR.")
+    if pr.source != project.source:
+        raise Blocked("The PR source changed. Restore the registered task branch.")
+    if pr.target != "master":
+        raise Blocked("The PR no longer targets master. Restore the destination before retrying.")
+    if not full_sha(pr.sha) or not full_sha(live.master):
+        raise Blocked("Missing or invalid source or master revision.")
+    if pr.sha != project.sha:
+        raise Blocked(f"The PR source changed. Verified: {project.sha}\nPR: {pr.sha}\nReview the new head.")
     return live
 
 
@@ -74,7 +88,7 @@ async def source_tip(api, source):
     try:
         return (await asyncio.to_thread(api.resolve_branch, source)).sha
     except WorkspaceError:
-        raise Blocked("Cannot confirm the remote branch.") from None
+        raise Blocked(f"Cannot confirm {source} through Git. Check remote access.") from None
 
 
 async def proposal(settings, project, *, standalone=False, waiting=False):
@@ -82,10 +96,28 @@ async def proposal(settings, project, *, standalone=False, waiting=False):
     live = await inspect(api, project)
     pr = live.pr
     if pr.state == PullState.OPEN:
-        if project.candidate or live.draft or not live.current_base:
-            raise Blocked("PR is not ready. Check draft status and master revision.")
+        if project.candidate:
+            raise Blocked("The saved deployment requires a merged PR. Check the previous deployment.")
+        if live.draft:
+            raise Blocked("This PR is a draft. Mark it ready for review.")
+        if not full_sha(live.destination):
+            raise Blocked("Missing or invalid PR destination revision. Check the provider.")
+        for branch, expected in (("master", live.master), (pr.source, project.sha)):
+            tip = await source_tip(api, branch)
+            if not full_sha(tip):
+                raise Blocked(f"Git did not return a valid revision for {branch}. Check remote access.")
+            if tip != expected:
+                provider = "GitHub" if pr.repository.host == Host.GITHUB else "Bitbucket"
+                label = f"{provider} API" if branch == "master" else "PR and verified head"
+                raise Blocked(f"The {branch} branch revisions disagree.\nGit: {tip}\n{label}: {expected}\n"
+                              "Wait for the revisions to match.", stage="Checking remote branches")
+        if not live.current_base and not await api.ancestor(live.destination, live.master):
+            raise Blocked(f"PR destination {live.destination} is not an ancestor of master {live.master}. "
+                          "Check for rewritten history.")
         current = await api.ancestor(live.master, pr.sha)
         if not standalone:
+            if current and not live.current_base and not waiting:
+                raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
             if current and not live.ready and not waiting:
                 raise Blocked("PR is not ready. Check conflicts, branch protection and required checks.")
             if pr.repository.host == Host.GITHUB:
@@ -115,26 +147,25 @@ async def proposal(settings, project, *, standalone=False, waiting=False):
                     source=pr.source, head=pr.sha, master=live.master, target=pr.target, merge=live.merge,
                     candidate=candidate, staging=staging, warning=not included)
     if pr.state == PullState.OPEN:
-        if await source_tip(api, "master") != live.master:
-            raise Blocked("The Git and provider master revisions differ.")
-        if await source_tip(api, pr.source) != project.sha:
-            raise Blocked("The remote task branch differs from the verified commit.")
         snapshot.update(approval=project.approval, current=current)
     return snapshot, api, live
 
 
-def describe(data):
+def describe(data, live=None):
+    lag = ""
+    if live and live.pr.state == PullState.OPEN and not live.current_base:
+        lag = f"PR reports an older destination: {live.destination}\n"
     if data["action"] == "rebase":
         plan = ("Already current. No update or tests needed." if data["current"] else
                 "Replay onto master, resolve conflicts, run saved tests and update this PR on success.")
         return (f"Confirm rebase\n\nTask: #{data['task']}\nService: {data['alias']}\n"
                 f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-                f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n\n"
+                f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n{lag}\n"
                 f"{plan} No merge or deployment will occur.")
     text = (f"Confirm release\n\nTask: #{data['task']}\nService: {data['alias']}\nEnvironment: staging\n"
             f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
             f"Verified commit: {data['head']}\nCurrent master: {data['master']}\n"
-            f"Current staging: {data['staging']['sha']}\n\n")
+            f"{lag}Current staging: {data['staging']['sha']}\n\n")
     if data["action"] == "merge":
         text += "Merge the pull request and deploy the resulting merge commit to staging."
     elif data["action"] == "update":
@@ -157,43 +188,111 @@ def confirmation(token, standalone=False):
     return json.dumps(dict(inline_keyboard=buttons))
 
 
-async def callback(settings, store, message, action, key):
+def compare(expected, observed):
+    for field, label in (("master", "Master"), ("head", "Verified head"), ("staging", "Staging"),
+                         ("approval", "Approval"), ("action", "Release plan"), ("candidate", "Deployment commit")):
+        before, after = expected.get(field), observed.get(field)
+        if before == after:
+            continue
+        if field == "staging" and before and after:
+            before, after = before["sha"], after["sha"]
+            if before == after:
+                raise Blocked("Staging deployment or CI configuration changed. Review the latest deployment.")
+        if full_sha(before) and full_sha(after):
+            raise Blocked(f"{label} changed. Expected: {before}\nObserved: {after}\nReview the new revision.")
+        raise Blocked(f"{label} changed. Review the latest task state.")
+    if observed != expected:
+        raise Blocked(STALE)
+
+
+def diagnostic(exc):
+    if isinstance(exc, Blocked):
+        return str(exc)
+    if isinstance(exc, CatalogUnavailable):
+        return "The project catalog is unavailable. Check catalog access or wait for recovery."
+    if isinstance(exc, ProviderError):
+        remedy = {
+            Failure.CREDENTIALS: "Ask an operator to configure provider credentials.",
+            Failure.DENIED: "Ask an operator to check repository access.",
+            Failure.THROTTLED: "Wait for the rate limit to reset.",
+            Failure.TRANSPORT: "Wait for the provider to recover.",
+        }.get(exc.kind, "Check the PR and provider status with an operator.")
+        return f"{exc} {remedy}"
+    return "Unexpected error. Ask an operator to inspect the task journal."
+
+
+async def callback(settings, store, message, action, key, *, click=None):
     if not message.is_allowed(settings.chat_id, settings.allowed_user_ids):
         return STALE
-    if action in ("s", "b"):
-        project, version = await lookup(store, message, selection=key)
-        data, _, _ = await proposal(settings, project, standalone=action == "b")
-        token = await journal.preview(store, message, project, version, data)
-        await store.queue_reply(message, describe(data), markup=confirmation(token, action == "b"))
-        return None
-    if action == "x":
-        cancelled = await journal.consume(store, message, key, False)
-        if not cancelled:
-            return STALE
-        return "Rebase cancelled." if json.loads(cancelled.snapshot)["action"] == "rebase" else "Release cancelled."
-    preview = await journal.pending(store, message, key)
-    if action != "c" or not preview:
-        return STALE
     try:
-        project, version = await lookup(store, message, alias=preview.alias)
-        data, _, _ = await proposal(settings, project, standalone=json.loads(preview.snapshot)["action"] == "rebase")
-        if version != preview.generation or data != json.loads(preview.snapshot):
-            raise Blocked(STALE)
-    except (Blocked, CatalogUnavailable, ProviderError):
-        await journal.consume(store, message, key, False)
+        if action in ("s", "b"):
+            project, version = await lookup(store, message, selection=key)
+            data, _, live = await proposal(settings, project, standalone=action == "b")
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if await journal.generation(conn, journal.service(project.repository)) != version:
+                    raise Blocked("Service reservation changed during preview. Review the latest status.")
+                token = await journal.save_preview(conn, message, project, version, data)
+                text, markup = describe(data, live), confirmation(token, action == "b")
+                if click:
+                    await controls.finish(conn, click, text, markup)
+                else:
+                    await conn.exec_driver_sql("""
+                        INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,markup) VALUES(?,?,?,?,?)
+                    """, (message.update_id, message.chat_id, message.thread_id, text, markup))
+            return None
+        preview = await journal.pending(store, message, key)
+        if action not in ("c", "x") or not preview:
+            if click:
+                raise Blocked("This confirmation expired or was already handled. Check the latest service status.")
+            return STALE
+        expected = json.loads(preview.snapshot)
+        if action == "c":
+            project, version = await lookup(store, message, alias=preview.alias)
+            if version != preview.generation:
+                raise Blocked("The service reservation changed. Review the latest release status.")
+            data, _, _ = await proposal(settings, project, standalone=expected["action"] == "rebase")
+            compare(expected, data)
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if not await journal.consume_locked(conn, message, key, action == "c"):
+                if click:
+                    await controls.refuse(conn, click, "The confirmation is stale. Check the service reservation.")
+                return STALE
+            operation = "Rebase" if expected["action"] == "rebase" else "Release"
+            text = (f"{operation} cancelled." if action == "x" else
+                    f"{operation} requested. Follow progress here or in /details.")
+            if click:
+                await controls.finish(conn, click, text + (" Use /details for fresh actions." if action == "x" else ""))
+            return text
+    except OperationalError:
         raise
-    if not await journal.consume(store, message, key, True):
-        return STALE
-    if data["action"] == "rebase":
-        return "Rebase requested. Follow progress here or in /details."
-    return "Release requested. Follow progress here or in /details."
+    except Exception as exc:
+        if not click:
+            if action == "c":
+                await journal.consume(store, message, key, False)
+            raise
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            stage = exc.stage if isinstance(exc, Blocked) else None
+            if isinstance(exc, CatalogUnavailable):
+                stage = "Loading the project catalog"
+            if stage:
+                stage = ("Confirmation" if click.token else "Preview") + " · " + stage
+            reason = diagnostic(exc)
+            if not isinstance(exc, (Blocked, ProviderError, CatalogUnavailable)):
+                reason += f" Reference: update {message.update_id}."
+            await controls.refuse(conn, click, reason, stage)
+        return None
 
 
 async def refused(store, attempt, exc):
     if exc.kind == Failure.UNCERTAIN:
-        await journal.advance(store, attempt, "UNKNOWN", reason=UNKNOWN)
+        status = f" (HTTP {exc.status})" if exc.status else ""
+        await journal.advance(store, attempt, "UNKNOWN",
+                              reason=f"{exc.host} {exc.operation} outcome uncertain{status}. {UNKNOWN}")
     else:
-        await journal.advance(store, attempt, "FAILED", reason=f"{exc} {RETRY}")
+        await journal.advance(store, attempt, "FAILED", reason=f"{diagnostic(exc)} {RETRY}")
 
 
 def new_deployment(repo, deployment, staging):
@@ -224,8 +323,7 @@ async def resume(settings, store, row):
     project, _ = await lookup(store, row, alias=row.alias, attempt=row.id)
     if row.phase == "CONFIRMED":
         fresh, api, live = await proposal(settings, project)
-        if fresh != data:
-            raise Blocked(STALE)
+        compare(data, fresh)
         intent = await journal.advance(store, row, "MERGING")
         if not intent:
             return
@@ -233,6 +331,8 @@ async def resume(settings, store, row):
             sha = await api.merge(live)
         except ProviderError as exc:
             await refused(store, intent, exc)
+        except Exception:
+            await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN)
         else:
             if sha:
                 await journal.advance(store, intent, "MERGING", merge=sha)
@@ -247,7 +347,7 @@ async def resume(settings, store, row):
     if row.phase == "MERGING" and live.pr.state == PullState.OPEN and row.age < 90:
         return  # Allow provider propagation and asynchronous merges.
     if row.phase == "MERGING" and live.pr.state == PullState.CLOSED:
-        await journal.advance(store, row, "FAILED", reason="PR closed without merging.")
+        await journal.advance(store, row, "FAILED", reason=f"PR closed without merging. Review its status. {RETRY}")
         return
     await prove(api, live, data["master"] if merging else None)
     if row.merge_sha and live.merge != row.merge_sha:
@@ -257,8 +357,7 @@ async def resume(settings, store, row):
         return
     if (not merging and live.master != data["master"]) or not await api.ancestor(row.candidate, live.master):
         raise Blocked(STALE)
-    if (row.task_id != data["task"] or await ci.preflight(row.candidate) != data["staging"]):
-        raise Blocked("Staging or CI configuration changed.")
+    compare(data, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
     intent = await journal.advance(store, row, "DEPLOYING")
     if not intent:
         return
@@ -266,6 +365,8 @@ async def resume(settings, store, row):
         run = await ci.dispatch(row.candidate, branch=data["staging"]["branch"])
     except ProviderError as exc:
         await refused(store, intent, exc)
+    except Exception:
+        await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN)
     else:
         await journal.advance(store, intent, "DEPLOYING", run=run)
 
@@ -275,11 +376,13 @@ async def check(settings, store, row):
         if row.user_id not in settings.allowed_user_ids and row.phase != "DEPLOYING":
             raise Blocked("Requester is no longer authorized.")
         await resume(settings, store, row)
-    except (Blocked, CatalogUnavailable, ProviderError) as exc:
+    except OperationalError:
+        raise
+    except Exception as exc:
         if row.phase in ("CONFIRMED", "MERGED"):
-            await journal.advance(store, row, "FAILED", reason=f"{exc} {RETRY}")
+            await journal.advance(store, row, "FAILED", reason=f"{diagnostic(exc)} {RETRY}")
         else:
-            await journal.advance(store, row, "UNKNOWN", reason=f"{exc} {UNKNOWN}")
+            await journal.advance(store, row, "UNKNOWN", reason=f"{diagnostic(exc)} {UNKNOWN}")
 
 
 async def check_releases(settings, store):

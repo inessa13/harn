@@ -10,7 +10,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, verification_runs
+from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -96,6 +96,7 @@ class Cleanup:
 class Store:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
+        self.release_edit_lock = asyncio.Lock()
 
     @classmethod
     async def open(cls, path: Path, *, legacy_model: str = DEFAULT_DRAFT_MODEL) -> Store:
@@ -146,6 +147,7 @@ class Store:
                 await publication_runs.migrate(conn)
                 await rollback_runs.migrate(conn)
                 await release_runs.migrate(conn)
+                await release_controls.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), message_id INTEGER NOT NULL,
@@ -718,6 +720,7 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
             if reply.source == "release":
                 await conn.exec_driver_sql("""
                     UPDATE rebase_turns SET message_id=? WHERE message_id IS NULL AND 'question:'||run_id=(

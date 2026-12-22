@@ -58,3 +58,15 @@ def event(
             },
         }
     )
+
+
+def release_event(number, data, keyboard, *, message_id=800, **kwargs):
+    from aiogram.types import InlineKeyboardMarkup
+
+    update = approval_event(number, data, message_id=message_id, **kwargs)
+    source = update.callback_query.message
+    source = source.model_copy(update={
+        "from_user": source.from_user.model_copy(update={"id": 123, "is_bot": True}),
+        "reply_markup": InlineKeyboardMarkup(inline_keyboard=keyboard),
+    })
+    return update.model_copy(update={"callback_query": update.callback_query.model_copy(update={"message": source})})

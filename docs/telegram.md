@@ -19,6 +19,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
 | `/delete` | Task's dedicated topic | Confirm removal of the task workspace and its recorded OpenSpec change from saved meta-repository branch tips. Takes no arguments. |
 
+On `/releases harn` or `/releases harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
+
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
 When preparation reaches `SPEC_DRAFTING`, harn queues a notice for the original topic. Newly prepared tasks enter the drafting queue automatically. A task already in `SPEC_DRAFTING` at upgrade waits for `/retry` in its own topic. Repeated commands schedule one initial run. Use `/details` to inspect progress.
@@ -78,11 +80,33 @@ A successful publication ends with `Task #3 · DONE` for task 3, followed by all
 
 ### Update a published PR
 
+Selecting **🔄 Rebase api** or **🚀 Release api** immediately removes both api buttons from that message for everyone, even if the preview fails. The text, other projects and **View deployment** stay visible. Confirm and Cancel also disappear together after the requester uses either one. Repeated taps on an old keyboard have no effect. Use `/details` for fresh eligible actions.
+
 For example, task #11 with open harn PR #8 shows the verified commit and `Release progress: 0/1`. Select **🔄 Rebase harn** and review the task branch and current master. Only the requester can select **Confirm rebase** or **Cancel** in the original topic. If the branch already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
 
 Codex uses the approved specification and both sides of a conflict. If a decision is needed, the bot explains the conflict, lists the alternatives and gives a recommendation. Use Telegram Reply directly on that project's latest question. Any allowlisted personal account in the topic can answer. The first answer wins. Further questions can follow after restart. The requester can use **Cancel rebase** while waiting. Turn off notes mode to send an answer.
 
 Use `/details` for the current stage, candidate, last verified commit, check result and next action. A failed test leaves the PR unchanged. After correcting the cause, select the desired action and confirm a new attempt. For an unknown push outcome, [check the remote evidence](releases.md#recover-a-task-branch-update). A completed task stays `DONE` throughout.
+
+For example, if live readings disagree, the original topic receives a report like this one. Revisions are abbreviated here.
+
+```text
+❌ Task #11 · Rebase failed
+
+Project: harn
+Pull request: #8
+Stage: Preview · Checking remote branches
+
+The master branch revisions disagree.
+Git: 97ef66c
+GitHub API: dc3bd3e
+Wait for the revisions to match.
+
+No branch update, merge or deployment started from this click.
+Use /details for fresh actions.
+```
+
+If the report says **Push outcome unknown** or **Deployment outcome uncertain**, leave the operation with the operator for [reconciliation](releases.md#read-action-reports). Do not repeat the write.
 
 ### Release a service
 

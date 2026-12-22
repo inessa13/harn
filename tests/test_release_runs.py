@@ -99,3 +99,23 @@ async def test_verified_chain(store, settings, tmp_path, open_store):
         await conn.exec_driver_sql("UPDATE rebase_checks SET exit_code=1")
         first, second = await journal.published(conn,3)
         assert first.broken and not second.broken and journal.progress([first,second]).endswith("0/2")
+
+
+async def test_upgrade_with_active_release(store, settings, tmp_path, open_store, db_path):
+    p, other = await publish(settings, store, tmp_path)
+    data = dict(action="merge", candidate=None, merge=None)
+    key = await journal.preview(store, actor, p, 0, data)
+    pending = await journal.preview(store, actor, other, 0, data)
+    assert await journal.consume(store, actor, key, True)
+    await store.engine.dispose()
+    with sqlite3.connect(db_path) as db:
+        db.execute("DROP TABLE release_clicks")
+        db.execute("DROP TABLE release_messages")
+    for _ in range(2):
+        store = await open_store()
+        assert (await journal.pending(store, actor, pending)).alias == other.alias
+        assert (await journal.active(store, -42))[0].token == key
+        async with store.engine.connect() as conn:
+            assert len(await journal.published(conn, 3)) == 2
+            assert await journal.generation(conn, journal.service(p.repository)) is None
+            assert not (await conn.exec_driver_sql("SELECT * FROM release_clicks")).first()

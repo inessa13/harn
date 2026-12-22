@@ -76,7 +76,8 @@ async def reserve(conn, key, token, expected=None):
         INSERT INTO service_claims VALUES (?,?,?)
         ON CONFLICT(service) DO UPDATE SET generation=excluded.generation, owner=excluded.owner
     """, (key, version + 1, token))
-    await conn.exec_driver_sql("DELETE FROM release_previews WHERE service=? AND consumed=0", (key,))
+    # Keep ownership evidence for stale confirmation keyboards.
+    await conn.exec_driver_sql("UPDATE release_previews SET consumed=1 WHERE service=? AND consumed=0", (key,))
     await conn.exec_driver_sql("""
         UPDATE rollbacks SET state='stale' WHERE service=? AND state='pending' AND token!=?
     """, (key, token))
@@ -177,31 +178,35 @@ async def save_preview(conn, message, project, version, snapshot):
 async def consume(store, message, token, confirm):
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
-        row = (await conn.exec_driver_sql("""
-            UPDATE release_previews SET consumed=1 WHERE token=? AND chat_id=? AND thread_id=? AND user_id=?
-                AND consumed=0 RETURNING *
-        """, (token, message.chat_id, message.thread_id, message.user_id))).first()
-        if not confirm or not row:
-            return row
-        projects = await published(conn, row.task_id)
-        project = next((p for p in projects if p.alias == row.alias), None)
-        data = json.loads(row.snapshot)
-        if (not project or project.broken or data.get("head", project.sha) != project.sha
-                or project.state not in ("PENDING", "FAILED")
-                or (project.chat_id, project.thread_id) != (row.chat_id, row.thread_id)
-                or service(project.repository) != row.service
-                or not await reserve(conn, row.service, token, row.generation)):
-            return None
-        if data["action"] in ("rebase", "update"):
-            await rebase_runs.begin(conn, row, project, data)
-            return row
-        state = "MERGING" if data["action"] == "merge" else "MERGED"
-        phase = "CONFIRMED" if state == "MERGING" else state
-        await conn.exec_driver_sql("""
-            INSERT INTO release_attempts(token,task_id,alias,state,phase,merge_sha,candidate)
-            VALUES (?,?,?,?,?,?,?)
-        """, (token, row.task_id, row.alias, state, phase, data["merge"], data["candidate"]))
+        return await consume_locked(conn, message, token, confirm)
+
+
+async def consume_locked(conn, message, token, confirm):
+    row = (await conn.exec_driver_sql("""
+        UPDATE release_previews SET consumed=1 WHERE token=? AND chat_id=? AND thread_id=? AND user_id=?
+            AND consumed=0 RETURNING *
+    """, (token, message.chat_id, message.thread_id, message.user_id))).first()
+    if not confirm or not row:
         return row
+    projects = await published(conn, row.task_id)
+    project = next((p for p in projects if p.alias == row.alias), None)
+    data = json.loads(row.snapshot)
+    if (not project or project.broken or data.get("head", project.sha) != project.sha
+            or project.state not in ("PENDING", "FAILED")
+            or (project.chat_id, project.thread_id) != (row.chat_id, row.thread_id)
+            or service(project.repository) != row.service
+            or not await reserve(conn, row.service, token, row.generation)):
+        return None
+    if data["action"] in ("rebase", "update"):
+        await rebase_runs.begin(conn, row, project, data)
+        return row
+    state = "MERGING" if data["action"] == "merge" else "MERGED"
+    phase = "CONFIRMED" if state == "MERGING" else state
+    await conn.exec_driver_sql("""
+        INSERT INTO release_attempts(token,task_id,alias,state,phase,merge_sha,candidate)
+        VALUES (?,?,?,?,?,?,?)
+    """, (token, row.task_id, row.alias, state, phase, data["merge"], data["candidate"]))
+    return row
 
 
 async def pending(store, message, token):
@@ -243,10 +248,28 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 SELECT COALESCE(r.merge_snapshot,p.snapshot) FROM release_previews p
                 LEFT JOIN rebases r USING(token) WHERE p.token=?
             """, (row.token,))).scalar_one())
-            title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown",
+            title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown · Release",
                      "DEPLOYING": "🚀 Deployment started"}[state]
             text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
                     f"Commit: {row.candidate or info['head']}\nPull request: {info['url']}")
+            if state in ("UNKNOWN", "FAILED"):
+                stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
+                         "MERGED": "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
+                text += f"\nPR #{info['number']} · Stage: {stage}"
+                if (await conn.exec_driver_sql("SELECT 1 FROM rebases WHERE token=? AND confirmed=1",
+                                               (row.token,))).first():
+                    text += f"\nBranch updated to {info['head']}."
+                if attempt.phase in ("CONFIRMED", "MERGING"):
+                    text += ("\nMerge outcome uncertain." if state == "UNKNOWN" else "\nNo merge completed.")
+                    text += " Deployment did not start."
+                else:
+                    text += f"\nPR merged at {row.merge_sha}."
+                    if state == "UNKNOWN":
+                        text += " Deployment outcome uncertain."
+                    elif not row.run_id:
+                        text += " No deployment started."
+                    else:
+                        text += " Check the deployment run before retrying."
             if reason:
                 text += "\n" + reason
             if services:

@@ -39,8 +39,12 @@ class Inspection:
     master: str
     merge: str | None
     ready: bool
+    destination: str
     draft: bool = False
-    current_base: bool = True
+
+    @property
+    def current_base(self):
+        return self.destination == self.master
 
 
 class Failure(StrEnum):
@@ -56,6 +60,10 @@ class Failure(StrEnum):
 
 class Blocked(Exception):
     """A safe release eligibility diagnostic."""
+
+    def __init__(self, reason, *, stage=None):
+        super().__init__(reason)
+        self.stage = stage
 
 
 class ProviderError(Exception):

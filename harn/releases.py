@@ -3,6 +3,7 @@
 import asyncio
 import re
 from hashlib import sha256
+from secrets import token_hex
 
 from aiogram.types import InlineKeyboardButton as Button
 from aiogram.types import InlineKeyboardMarkup
@@ -72,7 +73,10 @@ def page(alias, repo, history, number):
         navigation.append(Button(text="Previous", callback_data=f"rel:p:{key}:{number - 1}"))
     if len(history) > end:
         navigation.append(Button(text="Next", callback_data=f"rel:p:{key}:{number + 1}"))
-    return "\n\n".join(lines), keyboard(buttons + ([navigation] if navigation else []))
+    if navigation:
+        buttons.append(navigation)
+    buttons.append([Button(text="Cancel", callback_data=f"rel:h:{token_hex(16)}")])
+    return "\n\n".join(lines), keyboard(buttons)
 
 
 async def propose(store, message, alias, repo, history, prefix):
@@ -190,8 +194,6 @@ async def callback(settings, store, message, data):
     try:
         if action == "k" and len(args)==1 and message.is_allowed(settings.chat_id, settings.allowed_user_ids):
             return await rebases.cancel(store, message, args[0])
-        if action in ("s", "b", "c", "x") and len(args) == 1:
-            return await task_releases.callback(settings, store, message, action, args[0])
         if action in ("y", "n") and len(args) == 1:
             return await decide(settings, store, message, args[0], action == "y")
         if action not in ("p", "t") or len(args) != 2:

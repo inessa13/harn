@@ -25,7 +25,7 @@ from aiogram.types import (
 )
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, release_runs, releases
+from . import artifact_runs, release_controls, release_runs, releases, task_releases
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
@@ -195,6 +195,31 @@ async def show_revision(client: Bot, store: Store, message: Message, data: str) 
                 raise
 
 
+async def handle_release_click(client, settings, store, incoming, query):
+    message = query.message
+    sender = message.from_user
+    if (not client or not sender or not sender.is_bot or sender.id != client.id or message.forward_origin
+            or await store.was_processed(incoming.update_id)):
+        return False
+    click = await release_controls.claim(store, incoming, message, query.data)
+    if not click:
+        return False
+    try:
+        await client.answer_callback_query(query.id)
+    except TelegramAPIError:
+        log.info("Could not acknowledge release click for update %s", incoming.update_id)
+    _, action, key, *_ = query.data.split(":")
+    if action in ("p", "t"):
+        response = await releases.callback(settings, store, incoming, query.data)
+        if response:
+            await store.queue_reply(incoming, response)
+    else:
+        await release_controls.edit(client, store, incoming.chat_id, message.message_id)
+        if action != "h":
+            await task_releases.callback(settings, store, incoming, action, key, click=click)
+    return True
+
+
 async def handle_update(update: Update, settings: Settings, store: Store, bot: Bot | None = None) -> None:
     query = update.callback_query
     if query is not None:
@@ -216,7 +241,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                response = await releases.callback(settings, store, incoming, data)
+                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
+                    if await handle_release_click(client, settings, store, incoming, query):
+                        return
+                else:
+                    response = await releases.callback(settings, store, incoming, data)
             elif data.startswith("model:") and message.message_thread_id in (None, 1):
                 chosen = next((model for model in settings.available_models if model_callback(model) == data), None)
                 if chosen is not None:
@@ -391,7 +420,7 @@ class TelegramNotifier:
 
 
 async def deliver_one(bot: Bot, store: Store) -> bool:
-    return await dispatch(store, TelegramNotifier(bot, store), int(time()))
+    return await release_controls.edit(bot, store) or await dispatch(store, TelegramNotifier(bot, store), int(time()))
 
 
 async def deliver_replies(bot: Bot, store: Store) -> None:
