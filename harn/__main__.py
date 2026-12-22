@@ -12,6 +12,7 @@ from .config import Settings, settings_error_message
 from .drafting import run_drafting
 from .preparation import run_preparations
 from .publisher import run_publications
+from .rebases import run_rebases
 from .recording import run_recordings
 from .rollback_runs import recover_rollbacks, run_rollbacks
 from .spec_recordings import RecordingQueue
@@ -39,6 +40,7 @@ async def main() -> None:
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
                 group.create_task(run_rollbacks(settings, store))
+                group.create_task(run_rebases(settings, store))
                 group.create_task(run_releases(settings, store))
                 group.create_task(run_preparations(settings, store))
                 group.create_task(run_recordings(settings, RecordingQueue(store.engine)))

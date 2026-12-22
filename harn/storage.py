@@ -10,7 +10,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import artifact_runs, draft_runs, publication_runs, release_runs, rollback_runs, spec_recordings, verification_runs
+from . import artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage
 from .revisions import RevisionError, binding, snapshot_files
@@ -461,6 +461,8 @@ class Store:
             if mode and mode.notes:
                 await self.save_topic_update(conn, message)
                 return True
+            if reply_to and message.text.strip() and await rebase_runs.answer(conn, message, reply_to):
+                return True
             if mode and mode.ask:
                 if message.text.startswith("repos:"):
                     return False
@@ -716,7 +718,12 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
-            if reply.source == "publication":
+            if reply.source == "release":
+                await conn.exec_driver_sql("""
+                    UPDATE rebase_turns SET message_id=? WHERE message_id IS NULL AND 'question:'||run_id=(
+                        SELECT event_key FROM release_events WHERE id=?)
+                """, (message_id, reply.id))
+            elif reply.source == "publication":
                 await conn.exec_driver_sql(
                     "UPDATE publication_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),

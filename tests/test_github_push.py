@@ -178,6 +178,12 @@ def test_github_https_push(tmp_path, github, case, message, caplog, capsys):
         assert not git(remote, "branch")
         push_verified(bare, REPO, f"{sha}:{REF}", secret)
         assert git(remote, "show-ref").decode().strip() == f"{sha} {REF}"
+        git(source, "switch", "--orphan", "rebased")
+        commit(source, "report", b"verified rewrite")
+        candidate = git(source, "rev-parse", "HEAD").decode().strip()
+        git(bare, "fetch", str(source), candidate)
+        push_verified(bare, REPO, f"{candidate}:{REF}", secret, lease=(8, sha))
+        assert git(remote, "show-ref").decode().strip() == f"{candidate} {REF}"
         assert ("/example/api.git/git-receive-pack", True) in requests
     assert requests and all(path.startswith("/example/api.git/") for path, _ in requests)
     output = caplog.text + str(capsys.readouterr())

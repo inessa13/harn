@@ -110,6 +110,7 @@ class Check:
     command: str
     state: str
     deadline: int
+    rebase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -179,6 +180,15 @@ async def validate_inputs(conn, request, projects):
     return run
 
 
+async def rebase_check(conn):
+    row = (await conn.exec_driver_sql("""
+        SELECT c.run_id,r.implementation,r.task_id,r.alias,c.sha,c.image,c.command,c.state,c.deadline,r.token
+        FROM rebase_checks c JOIN rebases r USING(token)
+        WHERE c.cleaned=0 ORDER BY c.state='queued',c.rowid LIMIT 1
+    """)).first()
+    return Check(*row) if row else None
+
+
 class VerificationQueue:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
@@ -189,6 +199,13 @@ class VerificationQueue:
             current = await pending(conn)
             if current:
                 return current
+            candidate = await rebase_check(conn)
+            if candidate:
+                if candidate.state == "queued":
+                    await conn.exec_driver_sql(
+                        "UPDATE rebase_checks SET state='reserved', deadline=? WHERE run_id=?",
+                        (now + timeout, candidate.run_id))
+                return await rebase_check(conn)
             request = (await conn.exec_driver_sql("""
                 SELECT q.* FROM verification_requests q JOIN tasks t ON t.id = q.task_id
                 WHERE q.state = 'queued' AND t.state = 'VERIFYING' ORDER BY q.rowid LIMIT 1
@@ -206,6 +223,10 @@ class VerificationQueue:
 
     async def launched(self, check: Check) -> bool:
         async with self.engine.begin() as conn:
+            if check.rebase:
+                return bool((await conn.exec_driver_sql("""
+                    UPDATE rebase_checks SET state='launched' WHERE run_id=? AND token=? AND sha=? AND state='reserved'
+                """, (check.run_id, check.rebase, check.sha))).rowcount)
             changed = await conn.exec_driver_sql("""
                 UPDATE verification_runs SET state = 'launched' WHERE run_id = ? AND state = 'reserved'
                   AND implementation_id = ? AND alias = ? AND sha = ?
@@ -214,6 +235,11 @@ class VerificationQueue:
 
     async def cleaned(self, check: Check) -> None:
         async with self.engine.begin() as conn:
+            if check.rebase:
+                await conn.exec_driver_sql("""
+                    UPDATE rebase_checks SET cleaned=1 WHERE run_id=? AND state IN ('passed','failed')
+                """, (check.run_id,))
+                return
             await conn.exec_driver_sql("""
                 UPDATE verification_runs SET cleaned = 1 WHERE run_id = ? AND state IN ('passed','failed')
             """, (check.run_id,))
@@ -221,6 +247,18 @@ class VerificationQueue:
     async def finish(self, check: Check, result: Result) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if check.rebase:
+                if check != await rebase_check(conn) or check.state not in ("reserved", "launched"):
+                    return
+                kind, reason = result.failure(check)
+                await conn.exec_driver_sql("""
+                    UPDATE rebase_checks SET state=?,exit_code=?,log=?,reason=? WHERE run_id=?
+                """, ("failed" if kind else "passed", result.exit_code, result.log, reason, check.run_id))
+                await conn.exec_driver_sql("""
+                    UPDATE rebases SET phase=?,reason=?,updated=unixepoch()
+                    WHERE token=? AND candidate=? AND phase='VERIFYING'
+                """, ("INTERRUPTED" if kind else "VERIFIED", reason, check.rebase, check.sha))
+                return
             current = await pending(conn)
             if current != check or check.state not in ("reserved", "launched"):
                 return

@@ -103,3 +103,25 @@ docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
 - For `UNKNOWN` dispatch, check provider audit records. Never identify the run by time or SHA alone. Without unique evidence, leave the slot reserved. When authoritative evidence identifies the original run, use `docker compose exec -T harn python -m harn.reconcile_release ATTEMPT_ID RUN_ID`. For Bitbucket supply the pipeline UUID and append `--build BUILD_NUMBER`. This checks the run and matching new terminal deployment before binding the run for polling. It cannot dispatch. A confirmed failure permits a freshly confirmed retry of the saved SHA.
 - For self-deployment, preserve the SQLite volume. Confirm startup resumes tracking the recorded run, then compare the deployment status, running SHA and original topic notice. A manual run does not create a task release.
 - Before downgrade stop new confirmations, reconcile active operations, back up SQLite and record run IDs. Restore a compatible revision through the manual workflow. Earlier builds cannot enforce the shared reservation or resume task releases. Inspect outstanding CI before resuming service.
+
+### Upgrade and downgrade with task rebases
+
+Drain writes and back up SQLite and the workspace volume together before upgrading. Startup adds empty rebase, turn and check journals. Earlier publications use the original verified commit until a tested rewrite is confirmed. Open a new preview from `/details` after upgrade. Old open-PR previews lack the approval and ancestry snapshot and cannot authorize a rewrite. Already submitted merges and deployments resume from the release journal.
+
+Before downgrading, stop confirmations, reconcile all pending writes and retain the database and workspaces. Keep affected releases disabled on older builds because they cannot follow the verified head history or recover rebase claims. Restore a compatible coordinator before resuming. Never reset a remote branch to a database backup.
+
+## Recover a task branch update
+
+An open task PR must target master in the registered repository. The source must match the last verified commit and the exact task branch. The only permitted rewrite uses `--force-with-lease=refs/heads/ai/task-<id>:<previous-full-sha>` on that single ref. Initial publication uses ordinary push. Never override repository protections. Rebase requires Git read and write access and PR inspection. Release also checks staging and merge permissions before beginning.
+
+Inspect the latest attempts alongside the verification record.
+
+```sh
+docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
+  'SELECT r.task_id,r.alias,r.phase,r.head,r.master,r.candidate,r.remote_tip,r.pr_tip,c.state,c.exit_code FROM rebases r LEFT JOIN rebase_checks c USING(token) ORDER BY r.rowid DESC LIMIT 20;'
+```
+
+- Before push, compare the saved master and task SHAs with the live refs. If either moved, request a new preview. A mismatched task head requires investigating the external change. Never adopt it as verified.
+- During `PUSHING` or `UNKNOWN`, inspect the exact PR by number and use `git ls-remote --refs origin refs/heads/ai/task-11 refs/heads/master` in the registered repository, substituting the actual task ID. The coordinator keeps the service reserved and repeats only reads. Both the PR and task ref must show the tested candidate. Restore read access if needed. The previous SHA alone cannot rule out an in-flight push. Leave the claim in place while evidence is inconclusive.
+- After a definite refusal or failed test, fix permissions or the check environment and confirm a new attempt from `/details`. After a successful push, a newer master stops automatic merge. Never undo the confirmed rewrite. Review the updated PR and start a fresh release preview.
+- A clean Release waits up to 30 minutes for readiness on the new head. A conflicted replay always requires another release confirmation. Neither a resolution nor a successful check permits bypassing protected merge requirements.

@@ -17,10 +17,12 @@ from docker.types import LogConfig, Mount
 from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
+from . import rebase_agent
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run
 from .interfaces import RunEvent
-from .turns import draft_result, process_turn, publish_review, question_snapshot
+from .turns import draft_result as draft_result
+from .turns import process_turn, publish_review, question_snapshot
 from .implementation import implementation_prompt
 from .storage import Store
 from .workspace import WorkspaceError, checkout_path, repository_identity
@@ -30,7 +32,7 @@ log = logging.getLogger(__name__)
 RUN_SECONDS = 30 * 60
 
 
-def codex_command(run: Run) -> list[str]:
+def codex_command(run: Run | rebase_agent.Turn) -> list[str]:
     if run.model is None:
         raise DraftError("The Codex reservation has no saved model.")
     command = ["exec", "--sandbox", "danger-full-access"]
@@ -42,6 +44,8 @@ def codex_command(run: Run) -> list[str]:
                     "-c", 'model_providers.harn.wire_api="responses"'])
     if run.resume_thread:
         command.append(run.resume_thread)
+    if isinstance(run, rebase_agent.Turn):
+        return [*command, "--", run.input]
     if run.implementing:
         return [*command, "--", implementation_prompt(run)]
     if run.asking:
@@ -97,15 +101,16 @@ class RuntimeRunner:
         self.settings = settings
         self.user = user if user is not None else f"{os.getuid()}:{os.getgid()}"
 
-    def find(self, run: Run):
+    def find(self, run: Run | rebase_agent.Turn):
         try:
             return self.client.containers.get(f"harn-draft-{run.run_id}")
         except NotFound:
             return None
 
-    def create(self, run: Run):
+    def create(self, run: Run | rebase_agent.Turn):
         try:
-            mounts = worker_mounts(self.settings, run)
+            mounts = (rebase_agent.mounts(self.settings, run) if isinstance(run, rebase_agent.Turn)
+                      else worker_mounts(self.settings, run))
         except (OSError, WorkspaceError) as exc:
             raise DraftError("The prepared workspace could not be mounted.") from exc
         network = self.settings.implementation_network if run.implementing else self.settings.worker_network
@@ -183,7 +188,7 @@ class DockerTurn:
     runner: RuntimeRunner
     container: object | None = None
 
-    def observe(self, run: Run) -> RunEvent:
+    def observe(self, run: Run | rebase_agent.Turn) -> RunEvent:
         self.container = container = self.runner.find(run)
         if container is None:
             return RunEvent("missing")
@@ -255,10 +260,16 @@ async def schedule(settings: Settings, queue: DraftQueue) -> None:
             try:
                 await adopt_review(settings, queue)
                 run = await queue.next_run(int(time()), RUN_SECONDS)
+                if not run:
+                    run = await rebase_agent.next_turn(queue.engine, int(time()), RUN_SECONDS)
                 if run:
                     if client is None:
                         client = await asyncio.to_thread(docker.from_env)
-                    await process_run(queue, RuntimeRunner(client, settings), run)
+                    runner = RuntimeRunner(client, settings)
+                    if isinstance(run, rebase_agent.Turn):
+                        await rebase_agent.process(queue.engine, DockerTurn(runner), run)
+                    else:
+                        await process_run(queue, runner, run)
             except (OperationalError, DockerException, RequestException) as exc:
                 # A lost Docker reply can follow a successful create, start or remove.
                 context = f"task={run.task_id} run={run.run_id} state={run.state}" if run else "polling queue"

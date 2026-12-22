@@ -149,6 +149,10 @@ async def services(store, settings, tmp_path, db_path, monkeypatch):
         db.execute("UPDATE publication_events SET markup=NULL")
     async with store.engine.connect() as conn:
         hosts = {p.alias: Service(p) for p in await release_runs.published(conn, 8)}
+    async def tip(api, source):
+        svc = next(s for s in hosts.values() if s.repo == api.repository)
+        return svc.tip if source == "master" else svc.p.sha
+    monkeypatch.setattr(releases, "source_tip", tip)
     monkeypatch.setattr(releases, "load_catalog", lambda _, fresh: CATALOG)
     transports = {s.repo: s.transport for s in hosts.values()}
     monkeypatch.setattr(releases, "provider_for", lambda r, s: provider_for(r, s, transport=transports[r]))
@@ -373,5 +377,30 @@ async def test_outbox_restart(store, settings, services, bot, open_store):
         sent = bot.send_message.await_args.kwargs
         assert sent["message_thread_id"] == TOPIC and sent["chat_id"] == -42
         assert label in sent["text"] and sent["reply_markup"].inline_keyboard[0][0].text == "View deployment"
-    assert "1/2" in sent["text"] and "Release ui" in sent["reply_markup"].inline_keyboard[1][0].text
+    assert "1/2" in sent["text"] and [b.text for b in sent["reply_markup"].inline_keyboard[1]] == ["🔄 Rebase ui", "🚀 Release ui"]
     assert gh.dispatches == [C] and len(gh.writes) == 1
+
+
+@pytest.mark.parametrize("index", [0,1])
+async def test_rebase_preflight(store, settings, services, index, monkeypatch):
+    svc = services[index]
+    async def behind(self, base, tip):
+        return tip != svc.p.sha
+    assert (await releases.proposal(settings,svc.p))[0]["action"] == "merge"
+    svc.ready = False
+    with pytest.raises(Blocked):
+        await releases.proposal(settings,svc.p)
+    monkeypatch.setattr(type(provider_for(svc.repo,settings)), "ancestor", behind)
+    for svc.ready in (True,False):
+        assert (await releases.proposal(settings,svc.p))[0]["action"] == "update"
+    svc.configured = False
+    assert (await releases.proposal(settings,svc.p,standalone=True))[0]["action"] == "rebase"
+    svc.target = "develop"
+    with pytest.raises(Blocked):
+        await releases.proposal(settings,svc.p,standalone=True)
+    svc.target = "master"
+    async def unknown(*args):
+        raise Blocked("Unknown tip")
+    monkeypatch.setattr(releases,"source_tip",unknown)
+    with pytest.raises(Blocked):
+        await releases.proposal(settings,svc.p,standalone=True)

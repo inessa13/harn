@@ -1,0 +1,580 @@
+"""Task 11 with a real disposable Git remote, simulated hosting, Codex and staging."""
+
+import asyncio
+import json
+import os
+import sqlite3
+from dataclasses import replace
+from time import time
+from unittest.mock import Mock
+from uuid import uuid4
+
+import docker
+import pytest
+
+from harn import rebase_agent, rebases, release_runs, task_releases
+from harn.drafting import codex_command
+from harn.git_transport import Branch, WorkspaceError
+from harn.git_urls import Repository
+from harn.interfaces import Blocked, Inspection, PullRequest, PullState, RunEvent
+from harn.telegram import deliver_one, handle_update
+from harn.verification import VerificationRuntime, reconcile
+from harn.verification_runs import Result, VerificationQueue
+from tests.fixtures import event
+from tests.test_publication import Remotes, verified
+from tests.test_rebase_git import git, repository
+from tests.test_recording import TOPIC
+from tests.test_release_runs import actor
+
+pytestmark = pytest.mark.asyncio
+
+
+class Host:
+    def __init__(self, p, remote, master):
+        self.repo = Repository.parse(p.repository)
+        self.remote = remote
+        self.master = master
+        self.pr = PullRequest(self.repo, p.source, "master", 8, p.pr_url, PullState.OPEN, p.sha, p.approval)
+        self.ready = True
+        self.merges = []
+        self.deployments = []
+        self.reported = None
+
+    def resolve_branch(self, source):
+        return Branch(source, git(self.remote, "rev-parse", source))
+
+    async def inspect_pull(self, number):
+        assert number == 8
+        tip = self.reported or self.resolve_branch(self.pr.source).sha
+        pr = replace(self.pr, sha=tip)
+        if self.merges:
+            return Inspection(replace(pr, state=PullState.MERGED), "f" * 40, "f" * 40, False)
+        return Inspection(pr, self.master, None, self.ready)
+
+    async def ancestor(self, base, tip):
+        return base == tip or git(self.remote, "merge-base", base, tip) == base
+
+    async def preflight(self, sha):
+        return {"sha": self.master, "branch": "master", "latest": "0"}
+
+    async def merge(self, live):
+        assert live.ready and live.master == self.master
+        assert await self.ancestor(self.master, live.pr.sha)
+        self.merges.append(live.pr.sha)
+        return "f" * 40
+
+    async def parents(self, sha):
+        return [self.master, self.merges[0]]
+
+    async def dispatch(self, sha, branch):
+        from harn.deployments import Run
+
+        self.deployments.append(sha)
+        return Run("1", "https://example.org/build")
+
+
+async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=True):
+    await verified(settings, store, tmp_path)
+    await Remotes().run(store)
+    row, repo = repository(tmp_path, conflict)
+    settings.allowed_user_ids = frozenset({7, 8})
+    command = "test ! -e /task && test ! -e /source && test ! -e /var/run/docker.sock && test ! -e extra.tmp && grep approved report"
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("UPDATE tasks SET id=11 WHERE id=3")
+        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            if any(c[1] == "task_id" for c in db.execute(f"PRAGMA table_info({name})")):
+                db.execute(f"UPDATE {name} SET task_id=11 WHERE task_id=3")
+        for table in ("verification_projects", "verification_runs", "implementation_heads"):
+            db.execute(f"UPDATE {table} SET sha=? WHERE alias=?", (row.head, alias))
+        db.execute(
+            "UPDATE verification_projects SET verification_command=?,verification_image='python:3.12-slim'",
+            (command,),
+        )
+        db.execute("UPDATE publications SET source='ai/task-11',target='master'")
+        db.execute(
+            "UPDATE publications SET sha=?,remote_tip=?,pr_number=8,pr_url=substr(pr_url,1,length(pr_url)-1)||'8' WHERE alias=?",
+            (row.head, row.head, alias),
+        )
+        db.execute("UPDATE publication_events SET next_attempt_at=NULL")
+        db.execute("UPDATE draft_events SET next_attempt_at=NULL")
+        db.execute("UPDATE processed_updates SET next_attempt_at=NULL")
+        db.execute("UPDATE preparation_events SET next_attempt_at=NULL")
+    async with store.engine.connect() as conn:
+        p = next(p for p in await release_runs.published(conn, 11) if p.alias == alias)
+    host = Host(p, repo.remote, row.master)
+    host.p = p
+    monkeypatch.setattr(Repository, "remote", property(lambda self: repo.remote))
+    monkeypatch.setattr(task_releases, "load_catalog", lambda *args, **kwargs: {alias: {"url": p.repository}})
+    monkeypatch.setattr(task_releases, "provider_for", lambda *args: host)
+    monkeypatch.setattr(task_releases, "Deployments", lambda *args: host)
+    monkeypatch.setattr(task_releases, "merge_token", lambda *args: "token")
+    host.pushes = []
+    push = rebases.push_verified
+
+    def record(*args, **kwargs):
+        host.pushes.append((args[2], kwargs["lease"]))
+        return push(*args, **kwargs)
+
+    monkeypatch.setattr(rebases, "push_verified", record)
+    return host
+
+
+async def begin(store, settings, host, mode="b", update=8000):
+    msg = replace(actor, update_id=update)
+    await task_releases.callback(settings, store, msg, mode, str(host.p.selection))
+    with sqlite3.connect(settings.database_path) as db:
+        text, buttons = db.execute(
+            "SELECT reply,markup FROM processed_updates WHERE update_id=?", (update,)
+        ).fetchone()
+        button = json.loads(buttons)["inline_keyboard"][0][0]
+    token = button["callback_data"].split(":")[-1]
+    if mode == "b":
+        assert "No merge" in text and button["text"] == "Confirm rebase"
+    assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), "c", token)
+    assert "requested" in await task_releases.callback(settings, store, actor, "c", token)
+    assert "unavailable" in await task_releases.callback(settings, store, actor, "c", token)
+    return token
+
+
+async def status(store, token):
+    async with store.engine.connect() as conn:
+        return (await conn.exec_driver_sql("SELECT * FROM rebases WHERE token=?", (token,))).one()
+
+
+async def verify(store, code=0):
+    queue = VerificationQueue(store.engine)
+    check = await queue.next_run(int(time()), 600)
+    assert check.rebase and check.image == "python:3.12-slim"
+    await queue.launched(check)
+    running = await queue.next_run(int(time()), 600)
+    await queue.finish(running, Result(code, "sanitized"))
+    await queue.finish(running, Result(1, "late failure"))
+    await queue.cleaned(running)
+    return check
+
+
+async def turn(store, settings, result):
+    now = int(time())
+    run = await rebase_agent.next_turn(store.engine, now, 600)
+    runtime = Mock()
+    runtime.observe.return_value = RunEvent("missing")
+    await rebase_agent.process(store.engine, runtime, run)
+    resumed = await rebase_agent.next_turn(store.engine, now, 600)
+    assert resumed.state == "launched" and resumed.run_id == run.run_id
+    assert "model-proxy" in str(codex_command(run))
+    mounts = rebase_agent.mounts(settings, run)
+    assert [m["Target"] for m in mounts if not m["ReadOnly"]] == ["/task/.codex"]
+    output = b"\n".join(
+        json.dumps(e).encode()
+        for e in [
+            {"type": "thread.started", "thread_id": run.resume_thread or str(uuid4())},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(result)}},
+            {"type": "turn.completed"},
+        ]
+    )
+    runtime.observe.return_value = RunEvent("finished", output)
+    await rebase_agent.process(store.engine, runtime, resumed)
+    await rebase_agent.process(store.engine, runtime, await rebase_agent.next_turn(store.engine, now, 600))
+    assert runtime.create.call_count == runtime.start.call_count == 1
+    return run
+
+
+resolution = {"summary": "Keep both changes", "files": {"report": "approved and new master\n"}}
+question = {
+    "question": "How should reports combine?",
+    "options": ["Both", "Merged"],
+    "recommendation": "Both for clarity",
+}
+
+
+@pytest.mark.parametrize("alias", ["api", "ui"])
+@pytest.mark.parametrize("mode,conflict", [("b", False), ("s", False), ("b", True), ("s", True)])
+async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store, alias, mode, conflict):
+    host = await setup(store, settings, tmp_path, monkeypatch, alias, conflict)
+    host.ready = not conflict
+    key = await begin(store, settings, host, mode)
+    await rebases.poll(settings, store)
+    if conflict:
+        assert (await status(store, key)).phase == "RESOLVING"
+        await turn(store, settings, resolution)
+        await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "VERIFYING"
+    check = await verify(store)
+    assert not host.pushes
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "PUSHING"
+    store = await open_store()
+    await rebases.poll(settings, store)
+    host.ready = False
+    await rebases.poll(settings, store)
+    assert not host.merges
+    host.ready = True
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "DONE"
+    assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
+    assert git(host.remote, "rev-parse", "ai/task-11") == check.sha
+    assert git(host.remote, "rev-parse", "master") == host.master
+    assert "approved" in git(host.remote, "show", "ai/task-11:report")
+    async with store.engine.connect() as conn:
+        p = next(p for p in await release_runs.published(conn, 11) if p.alias == alias)
+        assert p.sha == check.sha and p.original == host.p.sha and p.pr_number == 8
+    if mode == "b":
+        repeat = await begin(store, settings, host, "b", 8001)
+        await rebases.poll(settings, store)
+        assert "Already current" in (await status(store, repeat)).reason
+        assert not await VerificationQueue(store.engine).next_run(int(time()), 600)
+    if mode == "b" or conflict:
+        await task_releases.check_releases(settings, store)
+        assert not host.merges and not host.deployments
+        await begin(store, settings, host, "s", 8002)
+    await task_releases.check_releases(settings, await open_store())
+    assert host.merges == [check.sha] and host.deployments == ["f" * 40] and len(host.pushes) == 1
+
+
+@pytest.mark.parametrize("alias", ["api", "ui"])
+async def test_questions(store, settings, tmp_path, monkeypatch, open_store, bot, alias):
+    host = await setup(store, settings, tmp_path, monkeypatch, alias)
+    key = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    initial = await turn(store, settings, question)
+    settings.draft_models = (settings.draft_model, "replacement")
+    await store.select_model(4001, -42, "replacement")
+    for i in range(2):
+        assert not await rebase_agent.next_turn(store.engine, int(time()), 600)
+        store = await open_store()
+        prompt = event(801 + i, thread_id=TOPIC).message
+        bot.send_message.return_value = prompt
+        while await deliver_one(bot, store):
+            pass
+        text = bot.send_message.await_args.kwargs["text"]
+        assert "Recommendation" in text and "Reply to" in text and alias in text
+        n = 9000 + i * 10
+        await handle_update(
+            event(n, "invalid", user_id=10, thread_id=TOPIC, reply_to_message=prompt), settings, store
+        )
+        await handle_update(
+            event(n + 1, "stale", thread_id=TOPIC, reply_to_message=event(800 + i).message), settings, store
+        )
+        await handle_update(event(n + 2, "/details", thread_id=TOPIC), settings, store)
+        assert (await status(store, key)).phase == "WAITING"
+        with sqlite3.connect(settings.database_path) as db:
+            assert (
+                "Reply to the latest"
+                in db.execute("SELECT reply FROM processed_updates WHERE update_id=?", (n + 2,)).fetchone()[0]
+            )
+        assert await rebases.cancel(store, replace(actor, user_id=8), key) == task_releases.STALE
+        answers = [event(n + j, f"both {j}", user_id=8, thread_id=TOPIC, reply_to_message=prompt) for j in (3, 4)]
+        await asyncio.gather(*(handle_update(update, settings, store) for update in answers))
+        assert (await status(store, key)).phase == "ANSWERED"
+        store = await open_store()
+        await rebases.poll(settings, store)
+        run = await turn(store, settings, question if i == 0 else resolution)
+        assert run.resume_thread and run.model == initial.model and run.input.count('"answer":') == i + 1
+    await rebases.poll(settings, store)
+    await verify(store)
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    assert len(host.pushes) == 1 and not host.merges and not host.deployments
+    assert (await status(store, key)).confirmed
+    with sqlite3.connect(settings.database_path) as db:
+        assert db.execute("SELECT count(*) FROM rebase_turns WHERE actor=8").fetchone()[0] == 2
+
+
+async def test_cancel(store, settings, tmp_path, monkeypatch):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    key = await begin(store, settings, host)
+    await rebases.poll(settings, store)
+    await turn(store, settings, question)
+    await rebases.cancel(store, actor, key)
+    assert (await status(store, key)).phase == "CANCELLED"
+    await rebases.poll(settings, store)
+    assert not host.pushes and not (settings.workspace_root / ".rebases" / key).exists()
+
+
+@pytest.mark.parametrize("alias", ["api", "ui"])
+async def test_failed_checks_retry(store, settings, tmp_path, monkeypatch, alias):
+    host = await setup(store, settings, tmp_path, monkeypatch, alias, False)
+    key = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    failed = await verify(store, 1)
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "FAILED"
+    assert not host.pushes and not host.merges and not host.deployments
+    key = await begin(store, settings, host, "b", 8001)
+    await rebases.poll(settings, store)
+    assert (await verify(store)).run_id != failed.run_id
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    assert (await status(store, key)).confirmed and len(host.pushes) == 1
+
+
+@pytest.mark.parametrize(
+    "failure", ["digest", "settings", "worker", "missing", "master", "branch", "before", "lost", "during"]
+)
+async def test_stop_or_reconcile(store, settings, tmp_path, monkeypatch, open_store, failure):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=failure == "worker")
+    key = await begin(store, settings, host, "s")
+    if failure in ("digest", "settings"):
+        with sqlite3.connect(settings.database_path) as db:
+            db.execute(
+                "UPDATE draft_revisions SET archive=x'00'"
+                if failure == "digest"
+                else "UPDATE verification_projects SET verification_command=''"
+            )
+        await rebases.poll(settings, store)
+    else:
+        await rebases.poll(settings, store)
+        if failure == "worker":
+            await turn(store, settings, {"files": {"other": "oops"}, "summary": "unsafe"})
+        elif failure == "missing":
+            queue = VerificationQueue(store.engine)
+            check = await queue.next_run(int(time()), 600)
+            await queue.launched(check)
+            running = await queue.next_run(int(time()), 600)
+            await queue.finish(running, Result(None, "", "Container missing."))
+            await queue.cleaned(running)
+        else:
+            await verify(store)
+            if failure == "master":
+                host.master = git(host.remote, "rev-parse", "master^")
+            if failure == "branch":
+                git(host.remote, "update-ref", "refs/heads/ai/task-11", host.master)
+            if failure in ("before", "lost", "during"):
+                push = rebases.push_verified
+
+                def interrupt(*args, **kwargs):
+                    if failure != "before":
+                        push(*args, **kwargs)
+                    if failure == "during":
+                        host.master = git(host.remote, "rev-parse", "master^")
+                    raise WorkspaceError("Lost response")
+
+                monkeypatch.setattr(rebases, "push_verified", interrupt)
+        await rebases.poll(settings, store)
+    store = await open_store()
+    if failure == "lost":
+        host.reported = host.p.sha
+        await rebases.poll(settings, store)
+        assert (await status(store, key)).phase == "UNKNOWN"
+        host.reported = None
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    row = await status(store, key)
+    if failure == "before":
+        assert row.phase == "UNKNOWN"
+        with pytest.raises(Blocked):
+            await begin(store, settings, host, "b", 8001)
+    elif failure == "lost":
+        assert row.confirmed and row.phase == "DONE"
+    else:
+        assert row.phase == "FAILED"
+    assert len(host.pushes) == int(failure in ("lost", "during"))
+    assert not host.merges and not host.deployments
+
+
+@pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires Docker and worker image")
+async def test_docker_check(store, settings, tmp_path, monkeypatch, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    key = await begin(store, settings, host)
+    await rebases.poll(settings, store)
+    (settings.workspace_root / ".rebases" / key / "checkout" / "extra.tmp").touch()
+    client = docker.from_env()
+    runtime = VerificationRuntime(client, settings)
+    try:
+        queue = VerificationQueue(store.engine)
+        for _ in range(100):
+            check = await queue.next_run(int(time()), 600)
+            if not check:
+                break
+            assert check.rebase == key
+            await reconcile(queue, runtime, check)
+            if check.state == "launched":
+                queue = VerificationQueue((await open_store()).engine)
+            await asyncio.sleep(0.1)
+        assert (await status(store, key)).phase == "VERIFIED"
+        assert not host.pushes
+    finally:
+        if check:
+            runtime.cleanup(check)
+        client.close()
+
+
+async def test_independent_questions(store, settings, tmp_path, monkeypatch, bot):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    first = await begin(store, settings, host)
+    await rebases.poll(settings, store)
+    await turn(store, settings, question)
+    async with store.engine.connect() as conn:
+        api, ui = await release_runs.published(conn, 11)
+        assert api.rebase.phase == "WAITING" and ui.rebase is None
+    token = await release_runs.preview(
+        store, actor, ui, 0, {"action": "rebase", "master": host.master, "head": ui.sha}
+    )
+    assert await release_runs.consume(store, actor, token, True)
+    row = await status(store, first)
+    async with store.engine.begin() as conn:
+        second = (await conn.exec_driver_sql("SELECT * FROM rebases WHERE token=?", (token,))).one()
+        await rebase_agent.enqueue(conn, second, row.context, settings)
+    run = await rebase_agent.next_turn(store.engine, int(time()), 600)
+    await rebase_agent.finish(store.engine, run, str(uuid4()), question)
+    assert run.token == token
+    prompts = {}
+    while reply := await store.next_reply(int(time())):
+        prompt_id = 1200 + len(prompts)
+        if reply.source == "release":
+            prompts[reply.text.splitlines()[0].split()[-1]] = prompt_id
+        await store.finish_delivery(reply, prompt_id, int(time()))
+    await handle_update(
+        event(10200, "Answer UI", user_id=8, thread_id=TOPIC, reply_to_message=event(prompts["ui"]).message),
+        settings,
+        store,
+    )
+    assert (await status(store, first)).phase == "WAITING"
+    assert (await status(store, token)).phase == "ANSWERED"
+
+
+@pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires Docker and worker image")
+async def test_codex_resolution_through_proxy(store, settings, tmp_path, monkeypatch, open_store):
+    from contextlib import ExitStack
+    from pathlib import Path
+
+    from harn.drafting import DockerTurn, RuntimeRunner
+
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    key = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    with ExitStack() as stack:
+        client = docker.from_env()
+        stack.callback(client.close)
+        network = client.networks.create("harn-conflict-" + uuid4().hex, internal=True)
+        stack.callback(network.remove)
+        settings.worker_network = network.name
+        image = os.getenv("HARN_TEST_PROXY_IMAGE", "harn-orchestrator:test")
+        for alias, cmd, env in (
+            (
+                "upstream",
+                ["python", "-c", Path(__file__).with_name("draft_upstream.py").read_text()],
+                {"DRAFT_MODELS": json.dumps(settings.available_models)},
+            ),
+            (
+                "model-proxy",
+                ["python", "-m", "harn.model_proxy"],
+                {
+                    "OPENAI_API_KEY": "upstream-test-key",
+                    "MODEL_RESPONSES_URL": "http://upstream:8080/v1/responses",
+                },
+            ),
+        ):
+            srv = client.containers.create(
+                image,
+                cmd,
+                environment=env,
+                network=network.name,
+                use_config_proxy=False,
+                networking_config={network.name: client.api.create_endpoint_config(aliases=[alias])},
+            )
+            stack.callback(srv.remove, force=True)
+            srv.start()
+        rootless = "name=rootless" in (client.info().get("SecurityOptions") or [])
+        runner = RuntimeRunner(client, settings, user="0:0" if rootless else None)
+        run = await rebase_agent.next_turn(store.engine, int(time()), 120)
+        await rebase_agent.process(store.engine, DockerTurn(runner), run)
+        container = runner.find(run)
+
+        def remove():
+            if worker := runner.find(run):
+                worker.remove(force=True, v=True)
+
+        stack.callback(remove)
+        assert {m["Destination"]: m["RW"] for m in container.attrs["Mounts"] if m["Type"] == "bind"} == {
+            "/task/.codex": True,
+            "/task/inputs": False,
+            "/task/checkout": False,
+        }
+        assert "OPENAI_API_KEY" not in str(container.attrs["Config"]["Env"])
+        assert container.wait(timeout=120)["StatusCode"] == 0
+        store = await open_store()
+        for _ in range(2):
+            recovered = await rebase_agent.next_turn(store.engine, int(time()), 120)
+            assert run.run_id == recovered.run_id
+            await rebase_agent.process(store.engine, DockerTurn(runner), recovered)
+        assert (await status(store, key)).phase == "RESOLVED"
+        await rebases.poll(settings, store)
+        assert (await status(store, key)).phase == "VERIFYING"
+        assert not host.pushes
+
+
+async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, monkeypatch, open_store, bot):
+    from aiogram.exceptions import TelegramNetworkError
+    from aiogram.methods import SendMessage
+
+    from tests.fixtures import approval_event
+
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    with sqlite3.connect(settings.database_path) as db:
+        keyboard = json.loads(db.execute("SELECT markup FROM publication_events").fetchone()[0])
+        assert [[b["text"] for b in row] for row in keyboard["inline_keyboard"]] == [
+            ["🔄 Rebase api", "🚀 Release api"],
+            ["🔄 Rebase ui", "🚀 Release ui"],
+        ]
+    await handle_update(event(1900, "/details", thread_id=TOPIC), settings, store)
+    await deliver_one(bot, store)
+    details = bot.send_message.await_args.kwargs
+    assert "Verified commit: " + host.p.sha in details["text"]
+    rebase = details["reply_markup"].inline_keyboard[0][0]
+    await handle_update(approval_event(1901, rebase.callback_data), settings, store, bot)
+    await deliver_one(bot, store)
+    confirm, cancel = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0]
+    await handle_update(approval_event(1902, confirm.callback_data, topic=TOPIC + 1), settings, store, bot)
+    await handle_update(approval_event(1903, cancel.callback_data), settings, store, bot)
+    await handle_update(approval_event(1904, confirm.callback_data), settings, store, bot)
+    assert not await release_runs.pending(store, actor, confirm.callback_data[6:])
+    key = await begin(store, settings, host, "s")
+    await deliver_one(bot, store)
+    await rebases.poll(settings, store)
+    await turn(store, settings, resolution)
+    await rebases.poll(settings, store)
+    checked = await verify(store)
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "DONE" and not host.merges
+    bot.send_message.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text=""), "offline")
+    await deliver_one(bot, store)
+    store = await open_store()
+    bot.send_message.side_effect = None
+    with sqlite3.connect(settings.database_path) as db:
+        db.execute("UPDATE release_events SET next_attempt_at=0")
+    await deliver_one(bot, store)
+    notice = bot.send_message.await_args.kwargs
+    assert "Confirm release" in notice["text"] and checked.sha in notice["text"] and "Keep both" in notice["text"]
+    confirm, cancel = notice["reply_markup"].inline_keyboard[0]
+    await handle_update(approval_event(2001, confirm.callback_data), settings, store, bot)
+    await handle_update(approval_event(2001, confirm.callback_data), settings, store, bot)
+    await task_releases.check_releases(settings, store)
+    assert host.merges == [checked.sha] and len(host.pushes) == 1
+
+
+@pytest.mark.parametrize("change", ["authorization", "staging", "checks"])
+async def test_handoff_changes(store, settings, tmp_path, monkeypatch, change):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    key = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    await verify(store)
+    for _ in range(2):
+        await rebases.poll(settings, store)
+    if change == "authorization":
+        settings.allowed_user_ids = frozenset({8})
+    elif change == "staging":
+
+        async def changed(_):
+            return {"sha": host.master, "branch": "master", "latest": "9"}
+
+        host.preflight = changed
+    else:
+        host.ready = False
+        with sqlite3.connect(settings.database_path) as db:
+            db.execute("UPDATE rebases SET updated=0")
+    await rebases.poll(settings, store)
+    row = await status(store, key)
+    assert row.confirmed and row.phase == "FAILED"
+    assert not host.merges and not host.deployments and len(host.pushes) == 1

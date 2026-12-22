@@ -8,7 +8,7 @@ Establish whether the exact local commits for a recorded approval satisfy every 
 
 ### Requirement: Verify a fixed set of project commits
 
-harn SHALL bind verification to one completed implementation, its recorded approval and the saved final SHA, base, `verification_image` and `verification_command` for every selected project. It SHALL run each command from a fresh checkout of that SHA in its own Docker container without access to other projects, the live workspace, hosting credentials, model secrets, SQLite or the Docker socket.
+During development harn SHALL bind verification to one completed implementation, its recorded approval and the saved final SHA, base, `verification_image` and `verification_command` for every selected project. It SHALL run each command from a fresh checkout of that SHA in its own Docker container without access to other projects, the live workspace, hosting credentials, model secrets, SQLite or the Docker socket.
 
 #### Scenario: Only one project changed
 - **WHEN** a task changes the first project and leaves the second at its base
@@ -34,7 +34,7 @@ harn SHALL persist a unique `run_id` before launch and keep a separate SQLite hi
 
 ### Requirement: Distinguish a defect from an interrupted check
 
-A failed required check SHALL block all project publication and enter `FAILED` at `VERIFYING` with project, check, reason and retry route. A valid failing command result indicating a code defect SHALL require implementation repair. An infrastructure failure SHALL allow retry of just the interrupted check with the same inputs and a fresh run ID.
+A failed required development check SHALL block all project publication and enter `FAILED` at `VERIFYING` with project, check, reason and retry route. A valid failing command result indicating a code defect SHALL require implementation repair. An infrastructure failure SHALL allow retry of just the interrupted check with the same inputs and a fresh run ID.
 
 #### Scenario: The second project's test fails
 - **WHEN** the first check passes and the second reports a test failure
@@ -47,7 +47,7 @@ A failed required check SHALL block all project publication and enter `FAILED` a
 
 ### Requirement: Decide the outcome for the whole task
 
-harn SHALL require successful results for every selected SHA from the same implementation before leaving verification successfully. It SHALL atomically persist the resulting state and pending topic notice. Changed tasks SHALL enter `PUBLISHING`. An unchanged task SHALL enter `DONE` only with a saved rationale identifying existing coverage and passing checks on all bases.
+harn SHALL require successful results for every selected SHA from the same implementation before leaving development verification successfully. It SHALL atomically persist the resulting state and pending topic notice. Changed tasks SHALL enter `PUBLISHING`. An unchanged task SHALL enter `DONE` only with a saved rationale identifying existing coverage and passing checks on all bases.
 
 #### Scenario: One or both branches advanced
 - **WHEN** all checks pass and at least one head differs from its base
@@ -61,3 +61,30 @@ harn SHALL require successful results for every selected SHA from the same imple
 #### Scenario: Unjustified unchanged task
 - **WHEN** every head equals its base but the saved implementation has no rationale
 - **THEN** harn reports a failure and cannot declare completion or publish code
+
+### Requirement: Verify each rebased candidate independently
+
+After every actual rebase harn SHALL run the selected project's saved `verification_command` in its saved `verification_image` on a clean checkout of the full candidate SHA in a fresh Docker container. It MUST isolate the check from other projects, working copies, credentials, model secrets, SQLite and the Docker socket. Only a recorded successful exit for that candidate and attempt SHALL permit its push.
+
+#### Scenario: The catalog has changed
+- **WHEN** a rebase completes after project check settings changed in the catalog
+- **THEN** only that project runs with the original verification inputs and no untracked files from conflict resolution
+- **AND** a missing saved setting or unavailable candidate blocks the push without substituting current defaults, a previous pass or Codex's report
+
+#### Scenario: Restart during checks
+- **WHEN** harn restarts after reserving or launching a rebase check
+- **THEN** it reconciles the unique run ID and persists the attempt, SHA, outcome, available exit code and sanitized diagnostics once before cleanup
+- **AND** a late result for a superseded candidate cannot authorize publication
+
+### Requirement: Retry a failed rebase check in isolation
+
+A failing command, infrastructure failure or missing valid result SHALL stop the rebase before push, merge or dispatch. harn SHALL preserve the failure and offer a new confirmed attempt for that project without reopening development or changing other projects' results.
+
+#### Scenario: Failed test from Release
+- **WHEN** the new commit fails the required check
+- **THEN** the original PR head and release counts remain unchanged and the topic receives the alias, failed SHA, reason and retry action
+- **AND** retry revalidates the inputs and runs a fresh container with a new run ID before any push
+
+#### Scenario: New input on retry
+- **WHEN** the approved inputs or remote revisions no longer match the failed attempt
+- **THEN** harn rejects reuse of the candidate and its results and requires a fresh eligible preview

@@ -36,7 +36,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     fixture_change = write_change(tmp_path / "fixture", 1)
     files = {p.relative_to(fixture_change).as_posix(): p.read_text() for p in fixture_change.rglob("*.md")}
     settings.draft_models = (settings.draft_model, "gpt-5.4")
-    files["notes/review.txt"] = "Review from Telegram 🌍\n" * 160
+    files["notes/review.txt"] = "Review from Telegram 🌍\n" * 360
     bases = {}
     for alias in ("api", "ui"):
         checkout = root / "repos" / alias
@@ -125,6 +125,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
 
         results = ({"questions": ["Which branch?"]}, {"summary": "Drafted for release"},
                    {"summary": "Added rollback instructions."})
+        first_key = None
         for turn, expected in enumerate(results):
             stack.callback(remove_worker, run)
             await process_run(queue, runtime, run)
@@ -183,21 +184,25 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                     deliveries = db.execute(
                         "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
                     ).fetchall()
-                assert deliveries == [("card", None), ("summary", 810 + turn)]
+                assert deliveries == [("card", None), ("context", None), ("summary", 810 + turn)]
             await store.engine.dispose()
             store = await open_store()
             queue = DraftQueue(store.engine, settings)
             bot.send_message.return_value = event(820 + turn).message
+            if turn:
+                assert await deliver_one(bot, store)
+                delivery = bot.send_message.await_args.kwargs
+            bot.send_message.return_value = event(830 + turn).message
             while await deliver_one(bot, store):
                 pass
             if turn:
-                delivery = bot.send_message.await_args.kwargs
+                assert "Context window" in bot.send_message.await_args.kwargs["text"]
                 read, approve = delivery["reply_markup"].inline_keyboard[0]
                 with sqlite3.connect(db_path) as db:
                     deliveries = db.execute(
                         "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
                     ).fetchall()
-                assert deliveries == [("card", 820 + turn), ("summary", 810 + turn)]
+                assert deliveries == [("card", 820 + turn), ("context", 830 + turn), ("summary", 810 + turn)]
                 reader_id = 840 + turn
                 bot.send_message.return_value = event(reader_id).message
                 await handle_update(approval_event(10 + turn, read.callback_data, message_id=820 + turn, topic=10),
@@ -226,6 +231,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 with ZipFile(BytesIO(data)) as archive:
                     assert "rollback instructions" in page["text"]
                     assert page["text"].split("\n\n", 2)[2] == archive.read("design.md").decode()
+                assert first_key
                 await handle_update(approval_event(8, first_key, message_id=821, topic=10), settings, store, bot)
                 assert (await store.task(-42, 10)).state == "WAITING_APPROVAL"
                 approval = approval_event(9, approve.callback_data, message_id=822, topic=10)

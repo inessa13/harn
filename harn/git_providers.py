@@ -104,7 +104,8 @@ class HostedRepository(ABC):
             tip = master["commit"]["sha"] if github else master["target"]["hash"]
             if master["name"] != "master" or not full_sha(tip) or not full_sha(base):
                 raise ValueError
-            return Inspection(pr, tip, merge, ready and not item.get("draft") and base == tip)
+            draft = bool(item.get("draft"))
+            return Inspection(pr, tip, merge, ready and not draft and base == tip, draft, base == tip)
         except (ValueError, TypeError, AttributeError, KeyError):
             raise ProviderError(host, "PR identity or merge evidence", Failure.MALFORMED) from None
 

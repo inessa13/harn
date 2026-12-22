@@ -74,13 +74,21 @@ Use `/status` for the current state. In `/details`, **Agent tests** comes from C
 
 If one publication fails, the topic receives the available PR links, affected alias, operation and reason. For a branch conflict, compare both full SHAs before taking action. For an uncertain PR creation, check the provider for an existing PR. After correcting the issue, send `/retry` once in the original topic. The bot acknowledges with a message such as `Task #3 · PUBLISHING · Resuming publication.` It checks the existing results and continues unfinished work. No Codex run, check or fresh approval is scheduled. Repeated commands during publication or after completion report the current state.
 
-A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. The summary shows `Release progress: 0/2` for two published projects and one **🚀 Release** button per change. The task stays `DONE`.
+A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. The summary shows `Release progress: 0/2` for two published projects and a **🔄 Rebase** and **🚀 Release** pair for each published open PR. The task stays `DONE`.
+
+### Update a published PR
+
+For example, task #11 with open harn PR #8 shows the verified commit and `Release progress: 0/1`. Select **🔄 Rebase harn** and review the task branch and current master. Only the requester can select **Confirm rebase** or **Cancel** in the original topic. If the branch already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
+
+Codex uses the approved specification and both sides of a conflict. If a decision is needed, the bot explains the conflict, lists the alternatives and gives a recommendation. Use Telegram Reply directly on that project's latest question. Any allowlisted personal account in the topic can answer. The first answer wins. Further questions can follow after restart. The requester can use **Cancel rebase** while waiting. Turn off notes mode to send an answer.
+
+Use `/details` for the current stage, candidate, last verified commit, check result and next action. A failed test leaves the PR unchanged. After correcting the cause, select the desired action and confirm a new attempt. For an unknown push outcome, [check the remote evidence](releases.md#recover-a-task-branch-update). A completed task stays `DONE` throughout.
 
 ### Release a service
 
 Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
 
-- **🚀 Release harn** shows the verified task head, current master, PR and staging commit. Review any warning about removing staging changes. Confirm to merge and deploy the resulting merge commit.
+- **🚀 Release harn** shows the verified task head, current master, PR and staging commit. Review any warning about removing staging changes. If the verified head lacks master, confirmation includes rebase and tests. A clean replay continues automatically once the updated PR passes provider checks. After any conflict, review the resolution and choose **🚀 Release harn** again to confirm the new head. Only the resulting merge commit is deployed.
 - After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
 - After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
 

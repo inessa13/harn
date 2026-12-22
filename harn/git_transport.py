@@ -9,10 +9,15 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .git_urls import Host, Repository
+from .interfaces import full_sha
 
 
 class WorkspaceError(Exception):
     pass
+
+
+class PushRejected(WorkspaceError):
+    """The remote definitely refused the single ref update."""
 
 
 class Branch(NamedTuple):
@@ -60,7 +65,7 @@ def _push_failure(stderr: bytes) -> str:
 
 
 def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path | None,
-                  *, dry_run: bool = False) -> None:
+                  *, dry_run: bool = False, lease: tuple[int, str] | None = None) -> None:
     """Push from the trusted publication repository, never from a worker checkout."""
     remote = repo.remote
     options = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "push.followTags=false"]
@@ -76,12 +81,32 @@ def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path |
         env = {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
     options.extend(["push", "--recurse-submodules=no"])
+    if lease is not None:
+        task_id, expected = lease
+        ref = f"refs/heads/ai/task-{task_id}"
+        sha, _, target = refspec.partition(":")
+        if (type(task_id) is not int or task_id <= 0 or target != ref or not full_sha(expected)
+                or not full_sha(sha) or len(sha) != len(expected) or sha == expected):
+            raise PushRejected("Invalid rebase ref or revision.")
+        options.extend(["--porcelain", f"--force-with-lease={ref}:{expected}"])
     if dry_run:
         options.append("--dry-run")
     try:
         _run_git(*options, "--", remote, refspec, cwd=bare, env=env)
     except subprocess.CalledProcessError as exc:
-        raise WorkspaceError(_push_failure(exc.stderr or b"")) from None
+        stderr = exc.stderr or b""
+        if lease:
+            # Only Git's single-ref status or a definite authentication refusal
+            # permits a retry. Remote diagnostic text alone cannot prove rejection.
+            rejected = any(line.startswith(b"!\t") and re.search(rb"\[(remote )?rejected\]", line)
+                           for line in (exc.stdout or b"").splitlines())
+            if rejected:
+                raise PushRejected("Git push rejected. Check branch rules and remote history.") from None
+            if (re.search(rb"(?im)^fatal: (authentication failed|could not read username|could not read password"
+                          rb"|unable to access .*: The requested URL returned error: (401|403)$)", stderr)
+                    or re.search(rb"(?im)^git@[^ ]+: permission denied \(publickey", stderr)):
+                raise PushRejected(_push_failure(stderr)) from None
+        raise WorkspaceError(_push_failure(stderr)) from None
     except subprocess.TimeoutExpired:
         raise WorkspaceError("Git push timed out.") from None
 

@@ -353,6 +353,9 @@ class DraftQueue:
     async def next_run(self, now: int, timeout: int) -> Run | None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if (await conn.exec_driver_sql(
+                    "SELECT 1 FROM rebase_turns WHERE state!='queued' AND cleaned=0 LIMIT 1")).first():
+                return None
             # Finish cleanup after a crash before claiming the next workspace.
             row = (await conn.exec_driver_sql("""
                 SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects,

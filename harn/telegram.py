@@ -139,7 +139,27 @@ async def handle_command(
                 reply += "\n" + release_runs.progress(services)
                 if command == "details":
                     for p in services:
-                        reply += f"\n{p.alias} · {p.state} · {p.candidate or p.sha} · PR #{p.pr_number}"
+                        reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number}\nVerified commit: {p.sha}"
+                        if p.candidate:
+                            reply += f"\nDeployment commit: {p.candidate}"
+                        if p.broken:
+                            reply += "\nInconsistent verification history. Contact an operator."
+                        elif p.rebase:
+                            r = p.rebase
+                            reply += f"\nRebase: {r.phase} · master {r.master}"
+                            if r.candidate and not r.confirmed:
+                                reply += f"\nCandidate: {r.candidate}"
+                            if r.checked:
+                                reply += f"\nRebase check: {r.checked}"
+                                if r.exit_code is not None:
+                                    reply += f" · exit {r.exit_code}"
+                            if r.phase == "UPDATED" and not r.conflicted:
+                                reply += "\nChecking PR readiness."
+                            if r.reason:
+                                reply += f"\n{r.reason}"
+                            if r.phase == "WAITING":
+                                reply += ("\nReply to the latest rebase question." if r.delivered
+                                          else "\nQuestion waiting for delivery.")
                         if p.run_url:
                             reply += f"\n{p.run_url}"
                         if p.reason:
