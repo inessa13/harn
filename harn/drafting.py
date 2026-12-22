@@ -20,7 +20,7 @@ from sqlalchemy.exc import OperationalError
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run
 from .interfaces import RunEvent
-from .turns import draft_result, process_turn, publish_review
+from .turns import draft_result, process_turn, publish_review, question_snapshot
 from .implementation import implementation_prompt
 from .storage import Store
 from .workspace import WorkspaceError, checkout_path, repository_identity
@@ -44,6 +44,18 @@ def codex_command(run: Run) -> list[str]:
         command.append(run.resume_thread)
     if run.implementing:
         return [*command, "--", implementation_prompt(run)]
+    if run.asking:
+        if not run.resume_thread:
+            raise DraftError("The task agent conversation is unavailable.")
+        prompt = (
+            f"Answer the member's question in English about the reviewed revision v{run.revision} "
+            f"in openspec/changes/task-{run.task_id}/. Use its read-only contents, the selected project "
+            "sources and the saved conversation. This is a question turn, not drafting or implementation. "
+            "Do not edit files or start work. If asked for edits, explain how to turn /ask off and reply "
+            'to the current review to request a revision. Return only JSON: {"answer":"..."}.\n\n'
+            f"Member's question:\n{run.input}"
+        )
+        return [*command, "--", prompt]
     prompt = (
         f"Draft the shared OpenSpec change in openspec/changes/task-{run.task_id}/. "
         f"Read the selected projects under repos/: {json.dumps(run.projects)}. "
@@ -61,17 +73,20 @@ def worker_mounts(settings: Settings, run: Run, *, inspect: bool = False) -> lis
     root = settings.workspace_root.absolute()
     task = root / str(run.task_id)
     host = settings.host_workspace_root or root
-    paths = [(task / ".codex", False), (task / "openspec/config.yaml", True),
-             (task / f"openspec/changes/task-{run.task_id}", False)]
+    change = Path(f"openspec/changes/task-{run.task_id}")
+    paths = [(task / ".codex", Path(".codex"), False),
+             (task / "openspec/config.yaml", Path("openspec/config.yaml"), True),
+             (question_snapshot(root, run) if run.asking else task / change, change, run.asking)]
     if inspect:
         paths = []
-    paths.extend((checkout_path(task, alias), inspect or not run.implementing) for alias in run.projects)
+    paths.extend((path, path.relative_to(task), inspect or not run.implementing)
+                 for path in (checkout_path(task, alias) for alias in run.projects))
     mounts = []
-    for path, readonly in paths:
+    for path, target, readonly in paths:
         relative = path.relative_to(root)
         if path.resolve(strict=True) != root.resolve() / relative or not host.is_absolute():
             raise DraftError("Check the task workspace bind paths.")
-        mounts.append(Mount(str(Path("/task") / path.relative_to(task)), str(host / relative),
+        mounts.append(Mount(str(Path("/task") / target), str(host / relative),
                             type="bind", read_only=readonly))
     return mounts
 

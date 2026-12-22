@@ -2,7 +2,8 @@
 
 import json
 from dataclasses import dataclass, field
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
@@ -10,6 +11,9 @@ from . import verification_runs
 from .config import Settings
 from .implementation import clarification, report
 from .revisions import Snapshot, binding
+
+
+ASK_PENDING = "Agent questions are pending. Try again when they finish."
 
 
 class DraftError(Exception):
@@ -35,6 +39,43 @@ def parse_result(message: str | None) -> dict:
     raise DraftError("Codex must return clarification questions or a draft summary.")
 
 
+def parse_answer(message: str | None) -> dict:
+    try:
+        result = json.loads(message)
+        if isinstance(result, dict) and result.keys() == {"answer"}:
+            answer = result["answer"]
+            if isinstance(answer, str) and answer.strip():
+                answer.encode("utf-8")
+                return result
+    except (TypeError, ValueError, RecursionError):
+        pass
+    raise DraftError("Codex did not return a valid answer.")
+
+
+def answer_parts(answer: str):
+    encoded = answer.encode("utf-16-le")
+    offset = 0
+    while offset < len(encoded):
+        part = encoded[offset:offset + 8192].decode("utf-16-le", errors="ignore")
+        yield part
+        offset += len(part.encode("utf-16-le"))
+
+
+def session_rollout(workspace_root: Path, task_id: int, thread_id: str | None) -> Path | None:
+    if not thread_id:
+        return None
+    try:
+        if str(UUID(thread_id)) != thread_id:
+            return None
+        root = workspace_root.resolve() / str(task_id) / ".codex/sessions"
+        paths = list(root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
+        if len(paths) == 1 and paths[0].is_file() and paths[0].resolve().is_relative_to(root):
+            return paths[0]
+    except (TypeError, ValueError, OSError, RuntimeError):
+        pass
+    return None
+
+
 async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS draft_sessions (
@@ -55,6 +96,7 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         ("stage", "TEXT NOT NULL DEFAULT 'SPEC_DRAFTING'"),
         ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
         ("initialized", "INTEGER NOT NULL DEFAULT 0"), ("context_percent", "INTEGER"),
+        ("reply_to", "INTEGER"),
     ):
         if name not in columns:
             await conn.exec_driver_sql(f"ALTER TABLE draft_runs ADD COLUMN {name} {definition}")
@@ -125,7 +167,8 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         JOIN draft_events e ON e.run_id = v.run_id AND e.kind = 'snapshot'
         JOIN tasks t ON t.id = v.task_id
         WHERE t.state = 'WAITING_APPROVAL'
-          AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1)
+          AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
+                          ORDER BY rowid DESC LIMIT 1)
         ON CONFLICT(run_id, kind) DO NOTHING
     """)
     await conn.exec_driver_sql("""
@@ -202,6 +245,35 @@ async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str)
     return bool(inserted.rowcount)
 
 
+async def current_question_review(conn: AsyncConnection, chat_id: int, topic: int):
+    return (await conn.exec_driver_sql("""
+        SELECT t.id, v.revision, v.sha256, s.thread_id, card.message_id
+        FROM tasks t JOIN draft_revisions v ON v.task_id = t.id
+        JOIN draft_sessions s ON s.task_id = t.id
+        LEFT JOIN draft_events card ON card.run_id = v.run_id AND card.kind = 'card'
+        WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
+          AND s.thread_id IS NOT NULL AND s.thread_id != ''
+          AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
+                          ORDER BY rowid DESC LIMIT 1)
+          AND NOT EXISTS (SELECT 1 FROM artifact_jobs j WHERE j.task_id = t.id)
+        ORDER BY v.revision DESC LIMIT 1
+    """, (chat_id, topic))).first()
+
+
+async def enqueue_question(conn: AsyncConnection, review, question: str, message_id: int) -> None:
+    await conn.exec_driver_sql("""
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, stage, revision, sha256, reply_to)
+        VALUES (?, ?, ?, ?, 'queued', 'ASK', ?, ?, ?)
+    """, (uuid4().hex, review.id, question, review.thread_id, review.revision, review.sha256, message_id))
+
+
+async def questions_pending(conn: AsyncConnection, task_id: int) -> bool:
+    return bool((await conn.exec_driver_sql("""
+        SELECT 1 FROM draft_runs WHERE task_id = ? AND stage = 'ASK'
+          AND state IN ('queued','reserved','launched') LIMIT 1
+    """, (task_id,))).scalar())
+
+
 async def enqueue_implementation(conn: AsyncConnection, task_id: int) -> bool:
     """Bind the run to the latest approval only once its commit is confirmed."""
     inserted = await conn.exec_driver_sql("""
@@ -268,6 +340,10 @@ class Run:
     def implementing(self) -> bool:
         return self.stage == "IMPLEMENTING"
 
+    @property
+    def asking(self) -> bool:
+        return self.stage == "ASK"
+
 
 class DraftQueue:
     def __init__(self, engine: AsyncEngine, settings: Settings):
@@ -316,6 +392,21 @@ class DraftQueue:
                 raise DraftError("The recorded approval does not match this implementation.")
             return archive
 
+    async def question_archive(self, run: Run) -> bytes:
+        async with self.engine.connect() as conn:
+            archive = (await conn.exec_driver_sql("""
+                SELECT v.archive FROM draft_revisions v JOIN tasks t ON t.id = v.task_id
+                JOIN draft_sessions s ON s.task_id = t.id
+                WHERE t.id = ? AND t.state = 'WAITING_APPROVAL' AND v.revision = ? AND v.sha256 = ?
+                  AND s.thread_id = ?
+                  AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
+                                  ORDER BY rowid DESC LIMIT 1)
+                  AND NOT EXISTS (SELECT 1 FROM artifact_jobs j WHERE j.task_id = t.id)
+            """, (run.task_id, run.revision, run.sha256, run.resume_thread))).scalar_one_or_none()
+        if archive is None:
+            raise DraftError("The question's review or conversation is no longer available.")
+        return archive
+
     async def initialized(self, run: Run) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
@@ -358,8 +449,24 @@ class DraftQueue:
 
     async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None,
                      snapshot: Snapshot | None = None, heads: dict[str, str] | None = None) -> None:
+        if run.asking:
+            await self.finish_question(run, result, error)
+            return
         await self.save_result(run.run_id, run.task_id, result, error, snapshot, stage=run.stage,
                                heads=heads, revision=run.revision)
+
+    async def finish_question(self, run: Run, result: dict | None, error: str | None) -> None:
+        async with self.engine.begin() as conn:
+            changed = await conn.exec_driver_sql("""
+                UPDATE draft_runs SET state = ?, result = ?, error = ?
+                WHERE run_id = ? AND stage = 'ASK' AND state IN ('reserved','launched')
+            """, ("failed" if error else "completed", json.dumps(result) if result else None, error, run.run_id))
+            if changed.rowcount:
+                text = (f"Task #{run.task_id} · Question failed\n{error}\n"
+                        "Resend your question with /ask mode on to try again." if error else result["answer"])
+                await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)",
+                                           [(run.run_id, f"ask:{position}", part)
+                                            for position, part in enumerate(answer_parts(text))])
 
     async def save_result(self, run_id: str, task_id: int, result: dict | None, error: str | None,
                           snapshot: Snapshot | None, *, legacy: bool = False, stage: str = "SPEC_DRAFTING",

@@ -3,14 +3,16 @@
 import asyncio
 import json
 import logging
+import shutil
+from pathlib import Path
 from time import time
 from uuid import UUID
 
 from .config import Settings
-from .draft_runs import DraftError, DraftQueue, Run, parse_result
+from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_result, session_rollout
 from .implementation import ImplementationError, parse_implementation, restore_change
 from .interfaces import RuntimeRunner
-from .revisions import RevisionError, capture
+from .revisions import RevisionError, approved_files, capture
 
 
 log = logging.getLogger(__name__)
@@ -48,16 +50,13 @@ def context_percent(output: bytes) -> int | None:
 
 def session_context(settings: Settings, run: Run, thread_id: str | None) -> int | None:
     """Read the current turn's Codex rollout token-count event, not cumulative usage."""
-    if not thread_id:
+    path = session_rollout(settings.workspace_root, run.task_id, thread_id)
+    if path is None:
         return None
     try:
-        root = (settings.workspace_root / str(run.task_id) / ".codex" / "sessions").resolve()
-        paths = list(root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
-        if len(paths) != 1 or not paths[0].resolve().is_relative_to(root):
-            return None
         current = False
         latest = None
-        with paths[0].open(encoding="utf-8") as stream:
+        with path.open(encoding="utf-8") as stream:
             for line in stream:
                 event = json.loads(line)
                 payload = event.get("payload", {})
@@ -91,7 +90,7 @@ def reported_thread(output: bytes, expected: str | None) -> str | None:
     return None
 
 
-def draft_result(output: bytes, *, implementing: bool = False) -> dict:
+def draft_result(output: bytes, *, implementing: bool = False, asking: bool = False) -> dict:
     message = None
     completed = False
     for event in events(output):
@@ -102,19 +101,58 @@ def draft_result(output: bytes, *, implementing: bool = False) -> dict:
             raise DraftError("Codex reported a failed turn.")
         if event["type"] == "turn.completed":
             completed = True
-    parse = parse_implementation if implementing else parse_result
+    parse = parse_answer if asking else parse_implementation if implementing else parse_result
     if not completed:
         raise DraftError("Codex exited before completing its turn. Check the worker logs and available memory.")
     return parse(message if isinstance(message, str) else None)
 
 
+def question_snapshot(root: Path, run: Run) -> Path:
+    return root / str(run.task_id) / f".ask-{run.run_id}"
+
+
+def remove_question_snapshot(root: Path, run: Run) -> None:
+    snapshot = question_snapshot(root.resolve(), run)
+    try:
+        if snapshot.parent.resolve() != snapshot.parent or snapshot.is_symlink():
+            raise DraftError("Check the task's question snapshot path.")
+        if snapshot.exists():
+            shutil.rmtree(snapshot)
+    except OSError as exc:
+        raise DraftError("Could not remove the question snapshot.") from exc
+
+
+def prepare_question_snapshot(root: Path, run: Run, archive: bytes) -> None:
+    snapshot = question_snapshot(root.resolve(), run)
+    try:
+        files = approved_files(archive, run.sha256)
+        remove_question_snapshot(root, run)
+        for name, contents in files.items():
+            path = snapshot / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(contents)
+    except RevisionError as exc:
+        raise DraftError(str(exc)) from exc
+    except OSError as exc:
+        raise DraftError("Could not prepare the reviewed specification for this question.") from exc
+
+
 async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, settings: Settings) -> None:
     if run.state in {"completed", "failed"}:
         await asyncio.to_thread(runtime.cleanup, run)
+        if run.asking:
+            await asyncio.to_thread(remove_question_snapshot, settings.workspace_root, run)
         await queue.cleaned(run)
         return
 
     event = await asyncio.to_thread(runtime.observe, run)
+    if run.asking and event.status in ("missing", "created") and time() < run.deadline:
+        if event.status == "created" or run.state == "reserved":
+            archive = await queue.question_archive(run)
+            if not await asyncio.to_thread(session_rollout, settings.workspace_root, run.task_id, run.resume_thread):
+                raise DraftError("The saved conversation could not be resumed.")
+            if event.status == "missing":
+                await asyncio.to_thread(prepare_question_snapshot, settings.workspace_root, run, archive)
     if event.status == "missing":
         if run.state == "launched":
             raise DraftError("The launched Codex container is missing.")
@@ -153,7 +191,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
             raise thread_error
         if not thread_id:
             raise DraftError("Codex did not report a thread ID.")
-        result = draft_result(output, implementing=run.implementing)
+        result = draft_result(output, implementing=run.implementing, asking=run.asking)
         if run.implementing:
             heads = None
             if "requirement" not in result:

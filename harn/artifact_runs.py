@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from time import time
 from uuid import uuid4
 
+from .draft_runs import ASK_PENDING, questions_pending
 from .git_urls import Repository
 
 
@@ -99,6 +100,8 @@ async def request(engine, incoming):
             reply = "No task is registered in this topic."
         elif (state := await job_state(conn, task_id)) in {"queued", "running", "done"}:
             reply = f"Task #{task_id} artifact cleanup: {state if state != 'done' else 'complete'}."
+        elif await questions_pending(conn, task_id):
+            reply = ASK_PENDING
         elif not await eligible(conn, task_id):
             reply = BUSY
         else:
@@ -140,6 +143,8 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         pending = await prompt(conn, incoming, message_id, token)
         if pending is None:
             return UNAVAILABLE
+        if await questions_pending(conn, pending.task_id):
+            return ASK_PENDING
         if not await eligible(conn, pending.task_id):
             return BUSY
     if reason := await check_runtime(pending.task_id):
@@ -148,6 +153,8 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if await prompt(conn, incoming, message_id, token) != pending:
             return UNAVAILABLE
+        if await questions_pending(conn, pending.task_id):
+            return ASK_PENDING
         if not await eligible(conn, pending.task_id):
             return BUSY
         state = await job_state(conn, pending.task_id)

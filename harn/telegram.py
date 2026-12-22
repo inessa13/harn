@@ -20,6 +20,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     LinkPreviewOptions,
     Message,
+    ReplyParameters,
     Update,
 )
 from sqlalchemy.exc import OperationalError
@@ -107,9 +108,13 @@ async def handle_command(
         await store.start_cleanup(incoming, message_id)
         return
     elif incoming.thread_id == 1:
-        reply = (f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
+        reply = ("Use /ask in the dedicated task topic while its draft awaits approval." if command == "ask"
+                 else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
     elif command == "notes":
         await store.toggle_notes(incoming)
+        return
+    elif command == "ask":
+        await store.toggle_ask(incoming, settings.workspace_root)
         return
     elif command == "retry":
         await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
@@ -200,7 +205,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif dedicated and data.startswith("approve:"):
                 accepted = await store.approve(update.update_id, query.from_user.id, message.chat.id,
                                                message.message_thread_id, message.message_id, data[8:], settings)
-                response = "Revision approved." if accepted else "This approval is unavailable."
+                response = (accepted if isinstance(accepted, str) else
+                            "Revision approved." if accepted else "This approval is unavailable.")
             elif dedicated and data.startswith("del:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
                                            query.from_user.id, "")
@@ -269,10 +275,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 incoming = replace(incoming, thread_id=1)
             await handle_command(incoming, settings, store, bot or update.bot, message.message_id)
             return
-        if await store.notes_mode(incoming.chat_id, incoming.thread_id):
-            await store.ignore_note(incoming)
-            return
-        if message.reply_to_message and await store.answer_prompt(incoming, message.reply_to_message.message_id):
+        reply_to = message.reply_to_message.message_id if message.reply_to_message else None
+        if await store.route_topic_text(incoming, message.message_id, reply_to):
             return
         if not incoming.text.startswith("repos:") and await store.task(incoming.chat_id, incoming.thread_id):
             await store.queue_reply(incoming, CHAT_HINT)
@@ -325,6 +329,9 @@ class TelegramNotifier:
             destination = {"chat_id": reply.chat_id}
             if reply.thread_id != 1:
                 destination["message_thread_id"] = reply.thread_id
+            if reply.reply_to is not None:
+                destination["reply_parameters"] = ReplyParameters(message_id=reply.reply_to,
+                                                                   allow_sending_without_reply=True)
             if reply.source in {"retire", "retire_card"}:
                 revision = await store.revision_delivery(reply.id)
                 keyboard = None
