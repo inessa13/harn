@@ -27,6 +27,57 @@ def events(output: bytes):
             raise DraftError("Codex returned an invalid JSON event.") from None
 
 
+def context_percent(output: bytes) -> int | None:
+    # Codex token-usage updates provide the latest context size and model window.
+    # The turn.completed usage object is cumulative and must not be used here.
+    latest = None
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+            if event.get("type") != "thread.token_usage.updated":
+                continue
+            usage = event["token_usage"]
+            used = usage["last"]["total_tokens"]
+            capacity = usage["model_context_window"]
+            if (type(used) is int and type(capacity) is int and 0 <= used <= capacity and capacity > 0):
+                latest = (used * 100 * 2 + capacity) // (2 * capacity)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return latest
+
+
+def session_context(settings: Settings, run: Run, thread_id: str | None) -> int | None:
+    """Read the current turn's Codex rollout token-count event, not cumulative usage."""
+    if not thread_id:
+        return None
+    try:
+        root = (settings.workspace_root / str(run.task_id) / ".codex" / "sessions").resolve()
+        paths = list(root.glob(f"*/*/*/rollout-*-{thread_id}.jsonl"))
+        if len(paths) != 1 or not paths[0].resolve().is_relative_to(root):
+            return None
+        current = False
+        latest = None
+        with paths[0].open(encoding="utf-8") as stream:
+            for line in stream:
+                event = json.loads(line)
+                payload = event.get("payload", {})
+                if event.get("type") != "event_msg":
+                    continue
+                if payload.get("type") == "task_started":
+                    started = payload.get("started_at")
+                    current = type(started) is int and run.deadline - 1800 <= started <= run.deadline
+                    latest = None
+                elif current and payload.get("type") == "token_count":
+                    info = payload.get("info") or {}
+                    used = (info.get("last_token_usage") or {}).get("total_tokens")
+                    capacity = info.get("model_context_window")
+                    if type(used) is int and type(capacity) is int and 0 <= used <= capacity and capacity > 0:
+                        latest = (used * 200 + capacity) // (2 * capacity)
+        return latest if current else None
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+        return None
+
+
 def reported_thread(output: bytes, expected: str | None) -> str | None:
     for event in events(output):
         if event["type"] == "thread.started":
@@ -92,6 +143,9 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
     except DraftError as exc:
         thread_error = exc
         thread_id = None
+    if event.status == "finished" or expired:
+        measured = await asyncio.to_thread(session_context, settings, run, thread_id or run.thread_id or run.resume_thread)
+        await queue.observe_context(run, measured if measured is not None else context_percent(output))
     if event.status == "finished":
         if event.failure:
             raise DraftError(event.failure)

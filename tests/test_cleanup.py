@@ -8,6 +8,7 @@ from aiogram.methods import DeleteMessages
 
 from harn.cleanup import cleanup_one
 from harn.storage import MESSAGE_LIFETIME
+from harn.intake import IncomingMessage
 from harn.telegram import deliver_one, handle_update
 from tests.fixtures import event
 
@@ -25,6 +26,13 @@ def tracked(db_path):
 async def finish(bot, store):
     while await cleanup_one(bot, store):
         pass
+
+
+async def confirm_cleanup(store, bot, update_id, thread_id=10):
+    assert await deliver_one(bot, store)
+    result = await store.resolve_cleanup(IncomingMessage(-update_id, -42, thread_id, 7, ""), update_id, 'yes', bot.send_message.return_value.message_id)
+    assert result == "Cleanup confirmed."
+    assert await cleanup_one(bot, store)  # Remove confirmation buttons.
 
 
 async def test_tracking_and_expiry(settings, store, bot, db_path):
@@ -45,15 +53,15 @@ async def test_tracking_and_expiry(settings, store, bot, db_path):
         await deliver_one(bot, store)
         await handle_update(event(9, "/details", message_id=40), settings, store)
         await deliver_one(bot, store)
-        expected = [(-42, 10, n) for n in [33, 37, 39, 40, 800, 801]] + [(-42, 11, 34)]
+        expected = [(-42, 1, 5)] + [(-42, 10, n) for n in [33, 37, 39, 40, 800, 801]] + [(-42, 11, 34)]
         assert tracked(db_path) == expected
     with patch("harn.storage.time", return_value=now + 1):
         await store.expire_messages()
-    assert tracked(db_path) == expected[1:]
+    assert tracked(db_path) == [item for item in expected if item != (-42, 10, 33)]
 
 
 @pytest.mark.parametrize("fields", [
-    {"thread_id": None, "is_topic": False}, {"chat_id": -43}, {"user_id": 99},
+    {"chat_id": -43}, {"user_id": 99},
 ])
 async def test_cleanup_access(settings, store, bot, fields):
     await handle_update(event(1, "/clearchat", **fields), settings, store, bot)
@@ -70,15 +78,17 @@ async def test_cleanup_access(settings, store, bot, fields):
 
 async def test_no_rights_then_ordinary_member_in_empty_topic(settings, store, bot, db_path):
     await handle_update(event(31, "/clearchat"), settings, store)
+    await confirm_cleanup(store, bot, 31)
     bot.get_chat_member.return_value.can_delete_messages = False
     await finish(bot, store)
     bot.delete_messages.assert_not_awaited()
-    assert tracked(db_path) == [(-42, 10, 31)]
+    assert tracked(db_path) == [(-42, 10, 31), (-42, 10, 800)]
     await deliver_one(bot, store)
     assert "can_delete_messages" in bot.send_message.await_args.kwargs["text"]
 
     bot.get_chat_member.return_value.can_delete_messages = True
     await handle_update(event(32, "/clearchat", message_id=810), settings, store)
+    await confirm_cleanup(store, bot, 32)
     await finish(bot, store)
     assert all(call.kwargs == {"chat_id": -42, "user_id": bot.id} for call in bot.get_chat_member.await_args_list)
     bot.delete_messages.assert_awaited_once_with(chat_id=-42, message_ids=[31, 800, 810])
@@ -92,6 +102,7 @@ async def test_partial_batch_isolates_rejected_ids_and_stops_on_lost_rights(sett
     for i in range(31, 34):
         await handle_update(event(i, None), settings, store)
     await handle_update(event(34, "/clearchat"), settings, store)
+    await confirm_cleanup(store, bot, 34)
 
     async def delete(chat_id, message_ids):
         method = DeleteMessages(chat_id=chat_id, message_ids=message_ids)
@@ -105,7 +116,7 @@ async def test_partial_batch_isolates_rejected_ids_and_stops_on_lost_rights(sett
     await finish(bot, store)
     calls = [call.kwargs["message_ids"] for call in bot.delete_messages.await_args_list]
     assert calls == [[31, 32, 33, 34], [31], [32], [33], [34]]
-    assert tracked(db_path) == [(-42, 10, 32), (-42, 10, 34)]
+    assert tracked(db_path) == [(-42, 10, 32), (-42, 10, 34), (-42, 10, 800)]
     await deliver_one(bot, store)
     assert "Partial" in bot.send_message.await_args.kwargs["text"]
     assert "can_delete_messages" in bot.send_message.await_args.kwargs["text"]
@@ -122,6 +133,8 @@ async def test_restart_replay_cutoff_and_partial_result(settings, store, open_st
     await handle_update(event(5002, None, thread_id=11, message_id=307), settings, store)
     clear = event(5010, "/clearchat", message_id=310)
     await handle_update(clear, settings, store)
+    bot.send_message.return_value = event(800).message
+    await confirm_cleanup(store, bot, 5010)
     assert not await deliver_one(bot, store)
 
     # Telegram's batch API skips absent messages and returns success.
@@ -150,7 +163,7 @@ async def test_restart_replay_cutoff_and_partial_result(settings, store, open_st
     with patch("harn.storage.time", return_value=now + 30):
         await finish(bot, store)
     assert present == {303, 311}
-    assert tracked(db_path) == [(-42, 10, 303), (-42, 10, 311), (-42, 11, 307)]
+    assert tracked(db_path) == [(-42, 10, 303), (-42, 10, 311), (-42, 10, 800), (-42, 11, 307)]
     batches = [call.kwargs["message_ids"] for call in bot.delete_messages.await_args_list]
     assert max(map(len, batches)) == 100
     assert all(min(batch) >= 301 for batch in batches[1:])
@@ -172,6 +185,7 @@ async def test_batch_rechecks_age_after_retry(settings, store, bot):
     with patch("harn.storage.time", return_value=now):
         await handle_update(event(1, None, message_id=99, date=now - MESSAGE_LIFETIME + 10), settings, store)
         await handle_update(event(2, "/clearchat", message_id=100), settings, store)
+        await confirm_cleanup(store, bot, 2)
         method = DeleteMessages(chat_id=-42, message_ids=[99, 100])
         bot.delete_messages.side_effect = TelegramNetworkError(method, "offline")
         assert await cleanup_one(bot, store)
@@ -180,3 +194,5 @@ async def test_batch_rechecks_age_after_retry(settings, store, bot):
     with patch("harn.storage.time", return_value=now + 30):
         await finish(bot, store)
     bot.delete_messages.assert_awaited_with(chat_id=-42, message_ids=[100])
+    assert await deliver_one(bot, store)
+    assert "uncertain outcome" in bot.send_message.await_args.kwargs["text"]

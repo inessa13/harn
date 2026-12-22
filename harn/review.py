@@ -1,5 +1,7 @@
 """Render saved revisions for Telegram."""
 
+import re
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .commands import TEXT_LIMIT
@@ -42,6 +44,38 @@ def card(revision) -> tuple[str, InlineKeyboardMarkup | None]:
     return text, InlineKeyboardMarkup(inline_keyboard=[buttons])
 
 
+def paginate(contents: str, budget: int) -> list[str]:
+    """Keep paragraphs whole when possible, with lossless fallback splits."""
+    paragraphs = re.split(r"(\r?\n[ \t]*\r?\n(?:[ \t]*\r?\n)*)", contents)
+    pages = []
+    current = ""
+    def units(value):
+        return len(value.encode("utf-16-le")) // 2
+    for paragraph in filter(None, paragraphs):
+        if current and units(current + paragraph) > budget:
+            pages.append(current)
+            current = ""
+        while units(paragraph) > budget:
+            used = 0
+            end = 0
+            last_space = 0
+            for index, char in enumerate(paragraph):
+                size = 2 if ord(char) > 0xffff else 1
+                if used + size > budget:
+                    break
+                used += size
+                end = index + 1
+                if char.isspace():
+                    last_space = end
+            cut = last_space or end
+            pages.append(paragraph[:cut])
+            paragraph = paragraph[cut:]
+        current += paragraph
+    if current or not pages:
+        pages.append(current)
+    return pages
+
+
 def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
     files = snapshot_files(revision.archive, revision.sha256)
     paths = list(files)
@@ -75,13 +109,14 @@ def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMar
             contents = "This file is unreadable as UTF-8."
         elif not contents:
             contents = "This file is empty."
-        # 1,600 Unicode code points fit with the header even if every character
-        # uses two UTF-16 units. Slicing never splits a UTF-8 sequence.
-        page_size = 1600
-        count = (len(contents) + page_size - 1) // page_size
+        # Reserve space for heading, page counters and the displayed path.
+        path_text = shorten(path, 650)
+        budget = TEXT_LIMIT - len((heading(revision) + " · 999999/999999\n\n" + path_text + "\n\n").encode("utf-16-le")) // 2
+        pages = paginate(contents, budget)
+        count = len(pages)
         if not 0 <= page < count:
             raise RevisionError("This review page is unavailable.")
-        text = shorten(path, 650) + "\n\n" + contents[page * page_size:(page + 1) * page_size]
+        text = path_text + "\n\n" + pages[page]
         list_page = next(i for i, entries in enumerate(file_pages) if any(index == file_index for index, _ in entries))
         rows.append([action("Files", -1, list_page)])
     else:

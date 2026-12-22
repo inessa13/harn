@@ -145,7 +145,8 @@ async def test_upgrade_and_review_redelivery(settings, store, open_store, db_pat
     while await deliver_one(bot, store):
         pass
     assert any("Updated the rules" in call.kwargs["text"] for call in bot.send_message.await_args_list)
-    second_card = bot.send_message.await_args.kwargs
+    second_card = next(call.kwargs for call in reversed(bot.send_message.await_args_list)
+                       if call.kwargs.get("reply_markup") and "SHA-256:" in call.kwargs["text"])
     assert second_card["reply_markup"].inline_keyboard[0][1].text == "Approve v2"
     retired = bot.edit_message_reply_markup.await_args.kwargs
     assert retired["message_id"] == 801 and retired["reply_markup"].inline_keyboard == [[read_v1]]
@@ -160,6 +161,10 @@ async def test_upgrade_and_review_redelivery(settings, store, open_store, db_pat
         pass
 
     await handle_update(event(900, "/clearchat", thread_id=55), settings, store)
+    bot.send_message.return_value = event(901).message
+    await deliver_one(bot, store)
+    confirm = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    await handle_update(approval_event(901, confirm.callback_data, message_id=901), settings, store, bot)
     while await cleanup_one(bot, store):
         pass
     assert "waiting for delivery" in task_details(await store.task(-42, 55))

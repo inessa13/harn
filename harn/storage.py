@@ -187,6 +187,19 @@ class Store:
                     CREATE INDEX IF NOT EXISTS topic_message_age ON topic_messages(sent_at)
                 """)
                 await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS topic_modes (
+                        chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+                        notes INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, thread_id)
+                    )
+                """)
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS cleanup_prompts (
+                        update_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL, thread_id INTEGER NOT NULL,
+                        user_id INTEGER NOT NULL, cutoff INTEGER NOT NULL, expires INTEGER NOT NULL,
+                        state TEXT NOT NULL DEFAULT 'active', message_id INTEGER, edit_pending INTEGER NOT NULL DEFAULT 0
+                    )
+                """)
+                await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS cleanups (
                         update_id INTEGER PRIMARY KEY REFERENCES processed_updates(update_id),
                         cutoff INTEGER NOT NULL, cursor INTEGER NOT NULL DEFAULT 0,
@@ -597,6 +610,10 @@ class Store:
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, e.kind, e.next_attempt_at, NULL
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
+                      AND (e.kind != 'context' OR NOT EXISTS (
+                          SELECT 1 FROM draft_events outcome WHERE outcome.run_id = r.run_id
+                          AND outcome.kind IN ('question','summary','card','implementation','failure')
+                          AND outcome.next_attempt_at IS NOT NULL))
                       AND (e.kind != 'card' OR EXISTS (
                           SELECT 1 FROM draft_events summary WHERE summary.run_id = r.run_id
                           AND summary.kind = 'summary' AND summary.message_id IS NOT NULL))
@@ -643,7 +660,7 @@ class Store:
     async def _track(
         conn: AsyncConnection, chat_id: int, thread_id: int, message_id: int, sent_at: int
     ) -> None:
-        if thread_id > 1 and sent_at > int(time()) - MESSAGE_LIFETIME:
+        if thread_id >= 1 and sent_at > int(time()) - MESSAGE_LIFETIME:
             await conn.exec_driver_sql(
                 """INSERT INTO topic_messages (chat_id, thread_id, message_id, sent_at)
                    VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING""",
@@ -666,6 +683,10 @@ class Store:
                 await conn.exec_driver_sql("""
                     UPDATE artifact_prompts SET message_id=?, expires=? WHERE update_id=? AND message_id IS NULL
                 """, (message_id, sent_at + 600, reply.id))
+                await conn.exec_driver_sql("""
+                    UPDATE cleanup_prompts SET message_id=?, edit_pending=CASE WHEN state != 'active' THEN 1 ELSE 0 END
+                    WHERE update_id=? AND message_id IS NULL
+                """, (message_id, reply.id))
             elif reply.source not in {"preparation", "command", "rollback", "artifact", "release"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
@@ -673,17 +694,77 @@ class Store:
                 )
             await self._schedule_reply(conn, reply, None)
 
+    async def notes_mode(self, chat_id: int, thread_id: int) -> bool:
+        async with self.engine.connect() as conn:
+            return bool((await conn.exec_driver_sql(
+                "SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?", (chat_id, thread_id)
+            )).scalar())
+
+    async def ignore_note(self, message: IncomingMessage) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,next_attempt_at) VALUES(?,?,?,'',NULL) ON CONFLICT DO NOTHING", (message.update_id, message.chat_id, message.thread_id))
+
+    async def toggle_notes(self, message: IncomingMessage) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            inserted = await conn.exec_driver_sql("""
+                INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,next_attempt_at)
+                VALUES(?,?,?,'',NULL) ON CONFLICT DO NOTHING
+            """, (message.update_id, message.chat_id, message.thread_id))
+            if not inserted.rowcount:
+                return
+            await conn.exec_driver_sql("""
+                INSERT INTO topic_modes(chat_id,thread_id,notes) VALUES(?,?,1)
+                ON CONFLICT(chat_id,thread_id) DO UPDATE SET notes=1-notes
+            """, (message.chat_id, message.thread_id))
+            enabled = (await conn.exec_driver_sql("SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                                  (message.chat_id, message.thread_id))).scalar_one()
+            await conn.exec_driver_sql("UPDATE processed_updates SET reply=?,next_attempt_at=0 WHERE update_id=?",
+                                       ("Notes mode is on." if enabled else "Task mode is on.", message.update_id))
+
     async def start_cleanup(self, message: IncomingMessage, cutoff: int) -> None:
         async with self.engine.begin() as conn:
-            result = await conn.exec_driver_sql(
-                """INSERT INTO processed_updates (update_id, chat_id, thread_id, reply, next_attempt_at)
-                   VALUES (?, ?, ?, '', NULL) ON CONFLICT(update_id) DO NOTHING""",
-                (message.update_id, message.chat_id, message.thread_id),
-            )
-            if result.rowcount:
-                await conn.exec_driver_sql(
-                    "INSERT INTO cleanups (update_id, cutoff) VALUES (?, ?)", (message.update_id, cutoff)
-                )
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?", (message.update_id,))).first():
+                return
+            now = int(time())
+            await conn.exec_driver_sql("UPDATE cleanup_prompts SET state='expired',edit_pending=1 WHERE state='active' AND expires<=?", (now,))
+            active = (await conn.exec_driver_sql("SELECT 1 FROM cleanup_prompts WHERE chat_id=? AND thread_id=? AND state='active'", (message.chat_id, message.thread_id))).first()
+            if active:
+                text, markup = "Resolve the existing cleanup confirmation first.", None
+            else:
+                text = "Permanently delete tracked messages under 48 hours old through this command?"
+                markup = json.dumps({"inline_keyboard": [[{"text": "Confirm", "callback_data": f"clear:{message.update_id}:yes"}, {"text": "Cancel", "callback_data": f"clear:{message.update_id}:no"}]]})
+                await conn.exec_driver_sql("INSERT INTO cleanup_prompts(update_id,chat_id,thread_id,user_id,cutoff,expires) VALUES(?,?,?,?,?,?)", (message.update_id, message.chat_id, message.thread_id, message.user_id, cutoff, now + 600))
+            await conn.exec_driver_sql("INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,markup) VALUES(?,?,?,?,?)", (message.update_id, message.chat_id, message.thread_id, text, markup))
+
+    async def resolve_cleanup(self, message: IncomingMessage, prompt_id: int, action: str, message_id: int) -> str:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            row = (await conn.exec_driver_sql("SELECT * FROM cleanup_prompts WHERE update_id=?", (prompt_id,))).first()
+            if (not row or row.state != 'active' or row.chat_id != message.chat_id or row.thread_id != message.thread_id
+                    or row.user_id != message.user_id or row.message_id != message_id or action not in ('yes', 'no')):
+                return "This confirmation is unavailable."
+            if row.expires <= int(time()):
+                await conn.exec_driver_sql("UPDATE cleanup_prompts SET state='expired',edit_pending=1 WHERE update_id=?", (prompt_id,))
+                return "This confirmation expired."
+            inserted = await conn.exec_driver_sql("INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,next_attempt_at) VALUES(?,?,?,'',NULL) ON CONFLICT DO NOTHING", (message.update_id, message.chat_id, message.thread_id))
+            if not inserted.rowcount:
+                return "This confirmation is unavailable."
+            await conn.exec_driver_sql("UPDATE cleanup_prompts SET state=?,edit_pending=1 WHERE update_id=?", ('confirmed' if action == 'yes' else 'cancelled', prompt_id))
+            if action == 'yes':
+                await conn.exec_driver_sql("INSERT INTO cleanups(update_id,cutoff) VALUES(?,?)", (prompt_id, row.cutoff))
+                return "Cleanup confirmed."
+            return "Cleanup cancelled."
+
+    async def next_cleanup_prompt_edit(self):
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE cleanup_prompts SET state='expired',edit_pending=1 WHERE state='active' AND expires<=?", (int(time()),))
+            return (await conn.exec_driver_sql("SELECT update_id,chat_id,message_id,state FROM cleanup_prompts WHERE edit_pending=1 AND message_id IS NOT NULL ORDER BY update_id LIMIT 1")).first()
+
+    async def finish_cleanup_prompt_edit(self, update_id: int) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE cleanup_prompts SET edit_pending=0 WHERE update_id=?", (update_id,))
 
     async def next_cleanup(self) -> Cleanup | None:
         async with self.engine.connect() as conn:
@@ -744,7 +825,7 @@ class Store:
     async def retry_cleanup(self, job: Cleanup, delay: int) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
-                "UPDATE cleanups SET retry_at = ? WHERE update_id = ?", (int(time()) + delay, job.update_id)
+                "UPDATE cleanups SET retry_at = ?, partial = 1 WHERE update_id = ?", (int(time()) + delay, job.update_id)
             )
 
     async def finish_cleanup(self, job: Cleanup, reply: str) -> None:
@@ -752,6 +833,6 @@ class Store:
             result = await conn.exec_driver_sql("DELETE FROM cleanups WHERE update_id = ?", (job.update_id,))
             if result.rowcount:
                 await conn.exec_driver_sql(
-                    "UPDATE processed_updates SET reply = ?, next_attempt_at = 0 WHERE update_id = ?",
+                    "UPDATE processed_updates SET reply = ?, markup = NULL, next_attempt_at = 0 WHERE update_id = ?",
                     (reply, job.update_id),
                 )

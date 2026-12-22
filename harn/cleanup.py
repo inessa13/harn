@@ -32,14 +32,14 @@ async def process_batch(bot: Bot, store: Store, job: Cleanup) -> None:
     except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound):
         allowed = False
     if not allowed:
-        prefix = "Partial cleanup. " if job.cursor else ""
+        prefix = "Partial cleanup or uncertain outcome. " if job.cursor or job.partial else ""
         await store.finish_cleanup(job, prefix + PERMISSION)
         return
 
     ids = await store.cleanup_batch(job)
     if not ids:
         reply = (
-            "Partial cleanup. Telegram rejected some eligible tracked messages."
+            "Partial cleanup or uncertain outcome. Some eligible tracked messages may remain."
             if job.partial else "Cleanup complete for eligible tracked messages in this topic."
         )
         await store.finish_cleanup(job, reply)
@@ -47,7 +47,7 @@ async def process_batch(bot: Bot, store: Store, job: Cleanup) -> None:
     try:
         await bot.delete_messages(chat_id=job.chat_id, message_ids=ids)
     except TelegramForbiddenError:
-        prefix = "Partial cleanup. " if job.cursor else ""
+        prefix = "Partial cleanup or uncertain outcome. " if job.cursor or job.partial else ""
         await store.finish_cleanup(job, prefix + PERMISSION)
     except (TelegramBadRequest, TelegramNotFound):
         if len(ids) == 1:
@@ -59,6 +59,17 @@ async def process_batch(bot: Bot, store: Store, job: Cleanup) -> None:
 
 
 async def cleanup_one(bot: Bot, store: Store) -> bool:
+    prompt = await store.next_cleanup_prompt_edit()
+    if prompt:
+        try:
+            await bot.edit_message_text(chat_id=prompt.chat_id, message_id=prompt.message_id,
+                                        text=f"Cleanup {prompt.state}.", reply_markup=None)
+        except (TelegramBadRequest, TelegramNotFound):
+            pass
+        except TelegramAPIError:
+            return False
+        await store.finish_cleanup_prompt_edit(prompt.update_id)
+        return True
     job = await store.next_cleanup()
     if job is None:
         return False

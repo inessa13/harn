@@ -14,7 +14,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
-| `/clearchat` | Any dedicated topic | Clear eligible tracked messages through the command and post the result in that topic |
+| `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
+| `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/delete` | Task's dedicated topic | Confirm removal of the task workspace and its recorded OpenSpec change from saved meta-repository branch tips. Takes no arguments. |
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
@@ -165,5 +166,7 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 1. Open the command menu in General, check the description of `/repos`, and select `/help`. Type `/repos+` to see the settings for the listed repositories.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
-4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic. Check the cleanup result and send `/status` to verify the original ID and state.
+4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check the cleanup result and send `/status` to verify the original ID and state.
 5. From a personal account outside the allowlist, send `/help` and confirm the bot stays silent.
+
+After each drafting or implementation Codex run, the task topic receives the occupied context-window percentage when reliable measurements are available, or an explicit unavailable notice.

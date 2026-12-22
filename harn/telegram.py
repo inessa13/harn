@@ -103,13 +103,16 @@ async def handle_command(
             markup = keyboard.model_dump_json(exclude_none=True)
         await store.queue_reply(incoming, f"Forum model: {model}", markup=markup)
         return
-    elif incoming.thread_id == 1:
-        reply = (f"Open a dedicated topic to use /{command}." if command in {"clearchat", "delete"} else TOPIC_HINT)
-    elif command == "retry":
-        await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
-        return
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)
+        return
+    elif incoming.thread_id == 1:
+        reply = (f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
+    elif command == "notes":
+        await store.toggle_notes(incoming)
+        return
+    elif command == "retry":
+        await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
         return
     elif command == "delete":
         await artifact_runs.request(store.engine, incoming)
@@ -177,7 +180,15 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
         if (isinstance(message, Message) and message.chat.is_forum and message.chat.id == settings.chat_id
                 and not query.from_user.is_bot and query.from_user.id in settings.allowed_user_ids):
             dedicated = message.is_topic_message and (message.message_thread_id or 0) > 1
-            if data.startswith("rel:"):
+            if data.startswith("clear:"):
+                try:
+                    _, prompt_id, action = data.split(":")
+                    incoming = IncomingMessage(update.update_id, message.chat.id,
+                                               message.message_thread_id if dedicated else 1, query.from_user.id, "")
+                    response = await store.resolve_cleanup(incoming, int(prompt_id), action, message.message_id)
+                except (ValueError, TypeError):
+                    pass
+            elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
                 response = await releases.callback(settings, store, incoming, data)
@@ -242,11 +253,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
     if reason is None and await store.was_processed(incoming.update_id):
         reason = "update already processed"
     elif (
-        dedicated and message.chat.is_forum and incoming.chat_id == settings.chat_id
+        message.chat.is_forum and incoming.chat_id == settings.chat_id
         and message.forum_topic_created is None
     ):
         await store.track_message(
-            incoming.chat_id, incoming.thread_id, message.message_id, int(message.date.timestamp())
+            incoming.chat_id, incoming.thread_id if dedicated else 1, message.message_id, int(message.date.timestamp())
         )
     if reason is not None:
         log.info("Skipped message update_id=%s — %s", incoming.update_id, reason)
@@ -257,6 +268,9 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             if not dedicated:
                 incoming = replace(incoming, thread_id=1)
             await handle_command(incoming, settings, store, bot or update.bot, message.message_id)
+            return
+        if await store.notes_mode(incoming.chat_id, incoming.thread_id):
+            await store.ignore_note(incoming)
             return
         if message.reply_to_message and await store.answer_prompt(incoming, message.reply_to_message.message_id):
             return
