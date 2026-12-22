@@ -12,12 +12,15 @@ async def responses(request):
         raise web.HTTPUnauthorized()
     body = await request.json()
     inputs = json.dumps(body["input"])
-    if "Read two projects" not in inputs:
+    rebase = "Resolve Git replay conflicts for task #11" in inputs
+    if not rebase and "Read two projects" not in inputs:
         raise web.HTTPBadRequest()
     models = json.loads(os.environ["DRAFT_MODELS"])
     if body.get("model") != models["Use the release branch" in inputs]:
         raise web.HTTPBadRequest(text="Unexpected model for the reservation")
     result = {"questions": ["Which branch?"]}
+    if rebase:
+        result = {"summary": "Both changes retained", "files": {"report": "approved and new master\n"}}
     if "Use the release branch" in inputs:
         result = {"summary": "Drafted for release"}
     item = {"type": "message", "role": "assistant", "id": "msg_test", "status": "completed",

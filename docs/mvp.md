@@ -61,4 +61,6 @@ The orchestrator uses standard Git to clone, commit and push. The `GitProvider` 
 
 Development ends at `DONE`. Each changed, verified project with a confirmed PR starts at `PENDING`. A member can review one service from the publication summary or `/details` and confirm a protected merge into master and deployment of the exact merge SHA. A proven manual merge offers current master. Deployment retries use the prior candidate after fresh confirmation.
 
+Before merging, harn verifies that the effective task head includes the current master tip. A confirmed standalone Rebase stops at the updated PR. Release continues after a clean replay and requires a fresh confirmation after conflict resolution. The only post-publication rewrite uses an exact lease on the verified task branch after a fresh isolated check. Each attempt, accepted decision and check remains separate from the original publication.
+
 Follow `MERGING`, `MERGED`, `DEPLOYING` and `RELEASED` independently per service. A definite failure is `FAILED`. An uncertain write remains `UNKNOWN` until reconciled and blocks duplicate releases and rollbacks. The original topic receives the run link, result and progress over published changes. See [Telegram controls](telegram.md#release-a-service) and [deployment recovery](releases.md#recover-a-task-release).

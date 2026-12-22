@@ -30,6 +30,8 @@ async def test_upgrade(store, settings, tmp_path, open_store, db_path):
         db.execute("ALTER TABLE publication_events DROP COLUMN markup")
         db.execute("ALTER TABLE rollbacks DROP COLUMN service")
         db.execute("DROP TABLE service_claims")
+        for table in ("rebase_checks", "rebase_turns", "rebases"):
+            db.execute(f"DROP TABLE {table}")
         for i, state in enumerate(("pending", "running", "unknown", "dispatching")):
             db.execute("INSERT INTO rollbacks VALUES (?,-42,10,7,'app',?,'1',?,'1','success',?,?,NULL,NULL,NULL,NULL)",
                        (str(i), f"https://github.com/team/app{i}", A, B, state))
@@ -53,7 +55,8 @@ async def test_upgrade(store, settings, tmp_path, open_store, db_path):
 async def test_shared_claim(store, settings, tmp_path, open_store):
     p, other = await publish(settings, store, tmp_path)
     data = dict(action="merge", candidate=None, merge=None)
-    tokens = [await journal.preview(store, actor, p, 0, data) for _ in range(2)]
+    tokens = [await journal.preview(store, actor, p, 0, dict(data, action=action, master=A, head=p.sha))
+              for action in ("merge", "rebase", "update")]
     rollback = await rollback_runs.propose(store, actor, "alias", Repository.parse("git@github.com:Example/API.git"),
                                            release(2, A), release(2, A), B)
     results = await asyncio.gather(*(journal.consume(store, actor, token, True) for token in tokens),
@@ -66,3 +69,33 @@ async def test_shared_claim(store, settings, tmp_path, open_store):
     for token in tokens:
         assert not await journal.consume(store, actor, token, True)
     assert not await rollback_runs.claim(store, rollback, "dispatching")
+
+
+async def test_verified_chain(store, settings, tmp_path, open_store):
+    p, other = await publish(settings, store, tmp_path)
+    original = p.sha
+    for i, candidate in enumerate(("a"*40, "b"*40, "c"*40)):
+        data = dict(action="rebase", head=p.sha, master="d"*40, task=3, alias=p.alias,
+                    repository=p.repository, source=p.source, number=p.pr_number, url=p.pr_url, approval=p.approval)
+        key = await journal.preview(store, actor, p, i, data)
+        assert await journal.consume(store, actor, key, True)
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("""
+                UPDATE rebases SET candidate=?,remote_tip=?,pr_tip=?,phase=?,confirmed=? WHERE token=?
+            """, (candidate, candidate, candidate, "FAILED" if i==2 else "DONE", i!=2, key))
+            await conn.exec_driver_sql("""
+                INSERT INTO rebase_checks(run_id,token,sha,image,command,state,exit_code,cleaned)
+                VALUES (?,?,?,'image','command',?,?,1)
+            """, (key, key, candidate, "failed" if i==2 else "passed", int(i==2)))
+            await journal.free(conn,key)
+            p, second = await journal.published(conn,3)
+            assert p.original == original and not p.broken and second == other
+            assert p.sha == ("a" if i==0 else "b")*40
+    key = await journal.preview(store, actor, other, 0, dict(action="merge", candidate=None, merge=None))
+    assert await journal.consume(store, actor, key, True)
+    store = await open_store()
+    assert (await journal.active(store, -42))[0].token == key
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE rebase_checks SET exit_code=1")
+        first, second = await journal.published(conn,3)
+        assert first.broken and not second.broken and journal.progress([first,second]).endswith("0/2")

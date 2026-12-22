@@ -3,7 +3,7 @@
 import json
 from secrets import token_hex
 
-from . import verification_runs
+from . import rebase_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
 
@@ -50,6 +50,7 @@ async def migrate(conn):
     """)
     for r in await conn.exec_driver_sql("SELECT token,url FROM rollbacks WHERE service IS NULL"):
         await conn.exec_driver_sql("UPDATE rollbacks SET service=? WHERE token=?", (service(r.url), r.token))
+    await rebase_runs.migrate(conn)
     # Legacy aliases can share a repository. free() transfers ownership to the next active token.
     await conn.exec_driver_sql("""
         INSERT OR IGNORE INTO service_claims(service,owner)
@@ -129,7 +130,12 @@ async def published(conn, task_id):
                 return []
         except (KeyError, ValueError, TypeError):
             return []
-    return rows
+    projects = []
+    for row in rows:
+        project = await rebase_runs.project(conn, row, batch.implementation_id)
+        project.busy = await generation(conn, service(row.repository)) is None
+        projects.append(project)
+    return projects
 
 
 def progress(rows):
@@ -139,20 +145,32 @@ def progress(rows):
 def markup(rows, url=None):
     buttons = [[dict(text="View deployment", url=url)]] if url else []
     for p in rows:
-        if p.state in ("PENDING", "FAILED"):
+        if p.broken:
+            continue
+        if p.rebase and p.rebase.phase not in ("FAILED", "CANCELLED", "DONE"):
+            if p.rebase.phase == "WAITING":
+                buttons.append([dict(text=f"Cancel rebase {p.alias}", callback_data=f"rel:k:{p.rebase.token}")])
+            continue
+        if not p.busy and p.state in ("PENDING", "FAILED"):
             label = "Retry deployment" if p.candidate else "Release"
-            buttons.append([dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
+            actions = [] if p.candidate or p.merge_sha else [
+                dict(text=f"🔄 Rebase {p.alias}", callback_data=f"rel:b:{p.selection}")]
+            buttons.append(actions + [dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
     return json.dumps(dict(inline_keyboard=buttons)) if buttons else None
 
 
 async def preview(store, message, project, version, snapshot):
-    token = token_hex(16)
     async with store.engine.begin() as conn:
-        await conn.exec_driver_sql("""
-            INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot)
-            VALUES (?,?,?,?,?,?,?,?,?)
-        """, (token, project.task_id, project.alias, message.chat_id, message.thread_id, message.user_id,
-              service(project.repository), version, json.dumps(snapshot)))
+        return await save_preview(conn, message, project, version, snapshot)
+
+
+async def save_preview(conn, message, project, version, snapshot):
+    token = token_hex(16)
+    await conn.exec_driver_sql("""
+        INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot)
+        VALUES (?,?,?,?,?,?,?,?,?)
+    """, (token, project.task_id, project.alias, message.chat_id, message.thread_id, message.user_id,
+          service(project.repository), version, json.dumps(snapshot)))
     return token
 
 
@@ -167,12 +185,16 @@ async def consume(store, message, token, confirm):
             return row
         projects = await published(conn, row.task_id)
         project = next((p for p in projects if p.alias == row.alias), None)
-        if (not project or project.state not in ("PENDING", "FAILED")
+        data = json.loads(row.snapshot)
+        if (not project or project.broken or data.get("head", project.sha) != project.sha
+                or project.state not in ("PENDING", "FAILED")
                 or (project.chat_id, project.thread_id) != (row.chat_id, row.thread_id)
                 or service(project.repository) != row.service
                 or not await reserve(conn, row.service, token, row.generation)):
             return None
-        data = json.loads(row.snapshot)
+        if data["action"] in ("rebase", "update"):
+            await rebase_runs.begin(conn, row, project, data)
+            return row
         state = "MERGING" if data["action"] == "merge" else "MERGED"
         phase = "CONFIRMED" if state == "MERGING" else state
         await conn.exec_driver_sql("""
@@ -192,9 +214,9 @@ async def pending(store, message, token):
 async def active(store, chat_id, token=None):
     async with store.engine.connect() as conn:
         return (await conn.exec_driver_sql("""
-            SELECT a.*,p.snapshot,p.chat_id,p.thread_id,p.user_id,
+            SELECT a.*,COALESCE(r.merge_snapshot,p.snapshot) AS snapshot,p.chat_id,p.thread_id,p.user_id,
                    unixepoch()-unixepoch(a.created_at) AS age FROM release_attempts a
-            JOIN release_previews p USING(token)
+            JOIN release_previews p USING(token) LEFT JOIN rebases r USING(token)
             WHERE p.chat_id=? AND a.state NOT IN ('FAILED','RELEASED') AND (? IS NULL OR a.token=?)
         """, (chat_id, token, token))).all()
 
@@ -217,8 +239,10 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             await free(conn, row.token)
         if run or state in ("RELEASED", "FAILED", "UNKNOWN"):
             services = await published(conn, row.task_id)
-            info = json.loads((await conn.exec_driver_sql(
-                "SELECT snapshot FROM release_previews WHERE token=?", (row.token,))).scalar_one())
+            info = json.loads((await conn.exec_driver_sql("""
+                SELECT COALESCE(r.merge_snapshot,p.snapshot) FROM release_previews p
+                LEFT JOIN rebases r USING(token) WHERE p.token=?
+            """, (row.token,))).scalar_one())
             title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown",
                      "DEPLOYING": "🚀 Deployment started"}[state]
             text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"

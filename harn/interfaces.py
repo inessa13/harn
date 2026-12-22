@@ -39,6 +39,8 @@ class Inspection:
     master: str
     merge: str | None
     ready: bool
+    draft: bool = False
+    current_base: bool = True
 
 
 class Failure(StrEnum):

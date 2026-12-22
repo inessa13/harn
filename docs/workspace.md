@@ -112,3 +112,7 @@ git ls-remote --refs -- "$REMOTE" "refs/heads/ai/task-$TASK_ID"
 ```
 
 A successful empty result means the ref is absent. A failed lookup means its state is unknown. Compare the entire returned SHA with `/details`. A match skips the write. Any other tip, even an ancestor, stops publication. Ordinary Git push cannot exclude an external writer racing the last check, so enforce exclusive branch ownership. Do not force-push, delete the branch or recreate a confirmed PR to resolve a conflict. Inspect both SHAs and the PR with the repository owner. Once the remote and saved evidence agree, send `/retry` in the original topic. A missing or replaced confirmed PR requires investigation.
+
+### Rebase storage
+
+Each confirmed update uses its own persistent directory under the workspace root at `.rebases/<attempt-token>` (with the token from SQLite). It has a separate checkout, read-only conflict inputs and Codex session. The original task directory can be absent. On interruption harn can reconstruct replay from pinned commits and accepted resolutions. Keep the volume and database together across restarts. Cleanup removes only the finished attempt after its workers and verification resources are released. Leave waiting or uncertain attempts intact.

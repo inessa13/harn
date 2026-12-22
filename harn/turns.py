@@ -90,7 +90,7 @@ def reported_thread(output: bytes, expected: str | None) -> str | None:
     return None
 
 
-def draft_result(output: bytes, *, implementing: bool = False, asking: bool = False) -> dict:
+def draft_result(output: bytes, *, implementing: bool = False, asking: bool = False, parser=None) -> dict:
     message = None
     completed = False
     for event in events(output):
@@ -104,7 +104,7 @@ def draft_result(output: bytes, *, implementing: bool = False, asking: bool = Fa
     parse = parse_answer if asking else parse_implementation if implementing else parse_result
     if not completed:
         raise DraftError("Codex exited before completing its turn. Check the worker logs and available memory.")
-    return parse(message if isinstance(message, str) else None)
+    return (parser or parse)(message if isinstance(message, str) else None)
 
 
 def question_snapshot(root: Path, run: Run) -> Path:

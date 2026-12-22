@@ -7,7 +7,7 @@ from hashlib import sha256
 from aiogram.types import InlineKeyboardButton as Button
 from aiogram.types import InlineKeyboardMarkup
 
-from . import rollback_runs, task_releases
+from . import rebases, rollback_runs, task_releases
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .commands import available_aliases
 from .deployments import Deployments, current
@@ -188,7 +188,9 @@ async def callback(settings, store, message, data):
         return UNAVAILABLE
     _, action, *args = data.split(":")
     try:
-        if action in ("s", "c", "x") and len(args) == 1:
+        if action == "k" and len(args)==1 and message.is_allowed(settings.chat_id, settings.allowed_user_ids):
+            return await rebases.cancel(store, message, args[0])
+        if action in ("s", "b", "c", "x") and len(args) == 1:
             return await task_releases.callback(settings, store, message, action, args[0])
         if action in ("y", "n") and len(args) == 1:
             return await decide(settings, store, message, args[0], action == "y")

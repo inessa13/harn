@@ -15,6 +15,8 @@ from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
 from .config import Settings
+from .interfaces import Blocked
+from .rebase_git import directory
 from .verification_runs import Check, Result, VerificationQueue
 from .workspace import WorkspaceError, checkout_path
 
@@ -70,7 +72,8 @@ class VerificationRuntime:
         mounts = [Mount("/checkout", volume.name, type="volume", no_copy=True)]
         if helper:
             root = self.settings.workspace_root.absolute()
-            source = checkout_path(root / str(check.task_id), check.alias)
+            source = (directory(root, check.rebase) / "checkout" if check.rebase
+                      else checkout_path(root / str(check.task_id), check.alias))
             relative = source.relative_to(root)
             host = self.settings.host_workspace_root or root
             if not host.is_absolute() or source.resolve(strict=True) != root.resolve() / relative:
@@ -193,7 +196,7 @@ async def reconcile(queue: VerificationQueue, runtime: VerificationRuntime, chec
         result = Result(None, "", "Docker could not set up or run the verification check.")
     except RequestException:
         raise
-    except (WorkspaceError, OSError, RuntimeError):
+    except (Blocked, WorkspaceError, OSError, RuntimeError):
         result = Result(None, "", "Unable to prepare the saved checkout.")
     if result is not None:
         await queue.finish(check, result)

@@ -33,6 +33,8 @@ HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
     "Use /releases [project [page]] or /rollback project [SHA] in any topic. "
     "Task history covers registered projects only. Standalone rollback works across projects. "
     "Only the requester can confirm a rollback. In a DONE task use /details to select and confirm a release. "
+    "Rebase updates a PR after verification. Release rebases when needed and asks again after conflicts. "
+    "Reply to the latest rebase question or use Cancel rebase. Retry from /details. "
     "In a dedicated topic, register a task with a message like this:\n"
     f"{EXAMPLE}\n\nUse /status and /details in the task's topic. "
     "Newly prepared tasks start drafting automatically. For tasks prepared before the upgrade, "
