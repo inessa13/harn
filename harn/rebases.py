@@ -16,10 +16,9 @@ from . import rebase_agent, rebase_git
 from . import rebase_runs as journal
 from . import release_runs as releases
 from . import task_releases as release
-from .catalog import CatalogUnavailable
 from .git_transport import PushRejected, WorkspaceError, push_verified
 from .git_urls import Repository
-from .interfaces import Blocked, ProviderError, PullState
+from .interfaces import Blocked, PullState
 from .revisions import RevisionError, approved_files
 
 log = logging.getLogger(__name__)
@@ -89,7 +88,20 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None):
             message += f"\nVerification: {check.state}"
             if check.exit_code is not None:
                 message += f" (exit {check.exit_code})"
-        if result.conflicted:
+        if phase == "FAILED":
+            action = "Rebase" if info["action"] == "rebase" else "Release"
+            stage = "Preparing replay"
+            if result.confirmed:
+                stage = "Checking merge readiness"
+            elif check and check.state == "failed":
+                stage = "Running saved tests"
+            elif check:
+                stage = "Checking and pushing the verified branch"
+            elif result.conflicted:
+                stage = "Resolving conflicts"
+            effect = "Branch updated." if result.confirmed else "No branch update completed."
+            message += f"\n{action} failed · Stage: {stage}\n{effect} No merge or deployment started."
+        if result.conflicted and phase == "DONE":
             for turn in await conn.exec_driver_sql(
                 "SELECT result FROM rebase_turns WHERE token=? AND result IS NOT NULL ORDER BY rowid", (row.token,)
             ):
@@ -152,8 +164,7 @@ async def validate(settings, store, row):
     )
     if row.confirmed:
         data.update(head=row.candidate, action="merge", current=True)
-    if fresh != data:
-        raise Blocked(release.STALE)
+    release.compare(data, fresh)
     return p, api, live
 
 
@@ -236,7 +247,7 @@ async def send(settings, store, row):
                 """,
                     (str(exc), row.token),
                 )
-        except (WorkspaceError, OSError, subprocess.SubprocessError):
+        except Exception:
             # The server might have received the update. Only the reader below can advance.
             pass
 
@@ -278,6 +289,7 @@ async def updated(settings, store, row):
         if (
             row.conflicted
             and data["action"] == "update"
+            and live.current_base
             and live.ready
             and live.master == row.master
             and live.pr.state == PullState.OPEN
@@ -289,8 +301,10 @@ async def updated(settings, store, row):
         await stop(store, row, text, "DONE", preview=preview)
         return
     _, _, live = await validate(settings, store, row)
-    if not live.ready:
+    if not live.current_base or not live.ready:
         if time() - row.updated > 1800:
+            if not live.current_base:
+                raise Blocked(f"PR destination {live.destination} has not refreshed to master {live.master}. Wait for refresh.")
             raise Blocked("Provider checks still block merge. Review checks and confirm again.")
         return
     data.update(head=row.candidate, action="merge", current=True)
@@ -313,16 +327,9 @@ async def drive(settings, store, row):
             await reconcile(settings, store, row)
         elif row.phase == "UPDATED":
             await updated(settings, store, row)
-    except (
-        Blocked,
-        ProviderError,
-        CatalogUnavailable,
-        RevisionError,
-        WorkspaceError,
-        OSError,
-        subprocess.SubprocessError,
-        ValueError,
-    ) as exc:
+    except OperationalError:
+        raise
+    except Exception as exc:
         if row.phase in TERMINAL:
             log.warning("Rebase cleanup pending for task %s", row.task_id)
         elif row.phase in ("PUSHING", "UNKNOWN"):
@@ -330,18 +337,21 @@ async def drive(settings, store, row):
                 async with store.engine.begin() as conn:
                     result = await journal.move(conn, row, "UNKNOWN", reason=UNKNOWN)
                     if result:
+                        info = json.loads(row.snapshot)
+                        action = "Rebase" if info["action"] == "rebase" else "Release"
                         await journal.notice(
                             conn,
                             result,
-                            f"{UNKNOWN}\n{json.loads(row.snapshot)['url']}\n"
+                            f"{action} · PR #{info['number']} · Stage: Checking push outcome\n"
+                            f"{UNKNOWN} No merge or deployment started.\n"
                             f"Expected: {row.head}\nCandidate: {row.candidate}",
                         )
         else:
-            reason = (
-                str(exc)
-                if isinstance(exc, (Blocked, ProviderError, RevisionError))
-                else "Rebase inputs unavailable."
-            )
+            reason = release.diagnostic(exc)
+            if isinstance(exc, RevisionError):
+                reason = "Cannot verify the approved specification. Check the saved revision."
+            elif isinstance(exc, (WorkspaceError, OSError, subprocess.SubprocessError)):
+                reason = "Rebase inputs unavailable. Check Git access and the workspace."
             await stop(store, row, reason + " Review /details for a fresh attempt.")
 
 

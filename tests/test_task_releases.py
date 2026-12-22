@@ -18,7 +18,7 @@ from harn.git_providers import provider_for
 from harn.git_urls import Repository
 from harn.interfaces import Blocked, ProviderError
 from harn.telegram import handle_update
-from tests.fixtures import CATALOG, approval_event, event
+from tests.fixtures import CATALOG, event, release_event
 from tests.test_publication import Remotes, verified
 from tests.test_recording import TOPIC
 from tests.test_release_providers import Remote
@@ -219,15 +219,16 @@ async def test_both_open(store, settings, services, db_path):
         assert db.execute("SELECT count(*) FROM release_events WHERE event_key='full:8'").fetchone() == (1,)
 
 
-async def test_access_stale_cancel(store, settings, services, db_path, monkeypatch):
+async def test_access_stale_cancel(store, settings, services, db_path, monkeypatch, bot):
     gh, bb = services
     gh.current = B
     text, key = await preview(store, settings, gh)
     assert "remove changes" in text and B in text
+    keyboard = json.loads(releases.confirmation(key))["inline_keyboard"]
     for i, kwargs in enumerate((dict(topic=12), dict(actor=8), dict(is_bot=True)), 100):
-        await handle_update(approval_event(i, "rel:x:"+key, **dict({"topic":TOPIC}, **kwargs)), settings, store)
+        await handle_update(release_event(i, "rel:x:"+key, keyboard, **dict({"topic":TOPIC}, **kwargs)), settings, store, bot)
     assert await release_runs.pending(store, actor, key)
-    await handle_update(approval_event(600, "rel:x:"+key, topic=TOPIC), settings, store)
+    await handle_update(release_event(600, "rel:x:"+key, keyboard, topic=TOPIC), settings, store, bot)
     assert not await release_runs.pending(store, actor, key)
     _, key = await preview(store, settings, gh, 501)
     gh.current = A
@@ -262,6 +263,12 @@ async def test_uncertain(store, settings, services, open_store):
     await start(store, settings, bb, 501)
     store = await open_store()
     await releases.check_releases(settings, store)
+    async with store.engine.connect() as conn:
+        reports = (await conn.exec_driver_sql("SELECT reply FROM release_events WHERE reply LIKE '%Outcome unknown%'")).scalars().all()
+    assert len(reports) == 2
+    assert any("Merge outcome uncertain" in r and "Deployment did not start" in r for r in reports)
+    assert any("Deployment outcome uncertain" in r and "PR merged" in r for r in reports)
+    assert all("Do not retry" in r and "secret" not in r and "/details" not in r for r in reports)
     gh.merged, gh.tip = True, C
     await releases.check_releases(settings, store)
     gh.report = "in_progress"
@@ -404,3 +411,37 @@ async def test_rebase_preflight(store, settings, services, index, monkeypatch):
     monkeypatch.setattr(releases,"source_tip",unknown)
     with pytest.raises(Blocked):
         await releases.proposal(settings,svc.p,standalone=True)
+
+
+@pytest.mark.parametrize("standalone", [True, False])
+async def test_destination_evidence(services, settings, monkeypatch, standalone):
+    for svc in services:
+        async def propose():
+            return await releases.proposal(settings, svc.p, standalone=standalone)
+
+        svc.base = D
+        if standalone:
+            data, _, live = await propose()
+            assert data["current"] and live.destination == D and not live.ready
+        else:
+            with pytest.raises(Blocked, match="refresh"):
+                await propose()
+        svc.base = B
+        with pytest.raises(Blocked, match="not an ancestor"):
+            await propose()
+        for svc.base in (None, "not-a-sha"):
+            with pytest.raises(ProviderError, match="destination"):
+                await propose()
+        svc.base = A
+        with monkeypatch.context() as patch:
+            original = svc.pull
+            patch.setattr(svc, "pull", lambda: dict(original(), draft=True))
+            with pytest.raises(Blocked, match="draft"):
+                await propose()
+        with monkeypatch.context() as patch:
+            async def moved(api, branch):
+                return A if branch == "master" else D
+            patch.setattr(releases, "source_tip", moved)
+            with pytest.raises(Blocked, match="PR and verified head"):
+                await propose()
+        assert not svc.writes and not svc.dispatches

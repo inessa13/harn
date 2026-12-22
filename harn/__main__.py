@@ -13,6 +13,7 @@ from .drafting import run_drafting
 from .preparation import run_preparations
 from .publisher import run_publications
 from .rebases import run_rebases
+from .release_controls import recover as recover_controls
 from .recording import run_recordings
 from .rollback_runs import recover_rollbacks, run_rollbacks
 from .spec_recordings import RecordingQueue
@@ -37,6 +38,7 @@ async def main() -> None:
         store = await Store.open(settings.database_path, legacy_model=settings.draft_model)
         try:
             await recover_rollbacks(store)
+            await recover_controls(store)
             async with asyncio.TaskGroup() as group:
                 group.create_task(poll_updates(bot, settings, store))
                 group.create_task(run_rollbacks(settings, store))

@@ -8,7 +8,7 @@ from harn.git_urls import Host
 from harn.interfaces import Failure, ProviderError
 from harn.rollback_runs import check_rollbacks, recover_rollbacks
 from harn.telegram import deliver_one, handle_update
-from tests.fixtures import approval_event, event
+from tests.fixtures import approval_event, event, release_event
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]
 A, B, C = "a" * 40, "b" * 40, "c" * 40
@@ -53,12 +53,13 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     await handle_update(event(2, "/releases api"), settings, store, bot)
     text, rows = await reply(bot, store)
     assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 10
-    assert rows[-1][0].text == "Next"
+    assert rows[-2][0].text == "Next"
     assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
-    await handle_update(approval_event(3, rows[-1][0].callback_data, topic=10), settings, store, bot)
+    bot.send_message.return_value = event(802).message
+    await handle_update(release_event(3, rows[-2][0].callback_data, rows, topic=10), settings, store, bot)
     text, page = await reply(bot, store)
-    assert "Page 2" in text and page[-1][0].text == "Previous"
-    await handle_update(approval_event(4, rows[0][0].callback_data, topic=10), settings, store, bot)
+    assert "Page 2" in text and page[-2][0].text == "Previous"
+    await handle_update(release_event(4, rows[0][0].callback_data, rows, topic=10), settings, store, bot)
     assert "Confirm rollback" in (await reply(bot, store))[0]
     api.dispatch.assert_not_awaited()
 
@@ -145,11 +146,84 @@ async def test_scope_before_api(settings, store, bot, api, catalog):
     assert "registered" in (await reply(bot, store))[0]
     key = project_key("ui", CATALOG["ui"]["url"])
     for n, data in enumerate((f"rel:p:{key}:2", f"rel:t:{key}:{B}"), 43):
-        await handle_update(approval_event(n, data, topic=10), settings, store, bot)
-        assert "registered" in bot.answer_callback_query.await_args.kwargs["text"]
+        legacy = [[dict(text="Old action", callback_data=data)]]
+        await handle_update(release_event(n, data, legacy, message_id=n, topic=10), settings, store, bot)
+        assert "registered" in (await reply(bot, store))[0]
     catalog.return_value = {"api": {"url": "https://github.com/other/app"}, "ui": CATALOG["ui"]}
     await handle_update(event(45, "/releases"), settings, store, bot)
     assert "unavailable" in (await reply(bot, store))[0]
     api.history.assert_not_awaited()
     await handle_update(event(46, "/rollback ui"), settings, store, bot)
     assert "Confirm rollback" in (await reply(bot, store))[0]
+
+
+@pytest.mark.parametrize("topic,page", [(None, 1), (10, 2)])
+@pytest.mark.parametrize("outcome", ["deleted", "gone", "fallback", "blocked", "transient"])
+async def test_dismiss_history(settings, store, bot, api, monkeypatch, open_store, topic, page, outcome):
+    from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+    from aiogram.methods import DeleteMessage
+
+    method = DeleteMessage(chat_id=-42, message_id=800)
+    settings.allowed_user_ids = frozenset({7, 8})
+    api.history.return_value += [release(n, A) for n in range(5, 12)]
+    await handle_update(event(100, f"/releases api {page}", thread_id=topic), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    if page == 2:
+        assert len(keyboard) == 2 and keyboard[0][0].text == "Previous"
+    cancel, = keyboard[-1]
+    assert cancel.text == "Cancel" and cancel.callback_data.startswith("rel:h:")
+    assert all(len(b.callback_data.encode()) <= 64 for row in keyboard for b in row)
+
+    def click(n, data=cancel.callback_data, **kwargs):
+        return release_event(n, data, keyboard, **{"topic": topic, "actor": 8, **kwargs})
+
+    api.history.reset_mock()
+    monkeypatch.setattr("harn.releases.load_catalog", lambda *_: pytest.fail("offline"))
+    for invalid in (click(101, actor=9), click(102, message_id=799), click(103, topic=11), click(104, "rel:h:fake")):
+        await handle_update(invalid, settings, store, bot)
+    bot.delete_message.assert_not_awaited()
+    if outcome == "transient":
+        bot.delete_message.side_effect = TelegramNetworkError(method=method, message="offline")
+    elif outcome != "deleted":
+        reason = "message to delete not found" if outcome == "gone" else "can't delete"
+        bot.delete_message.side_effect = TelegramBadRequest(method=method, message=reason)
+        if outcome == "blocked":
+            bot.edit_message_text.side_effect = TelegramBadRequest(method=method, message="can't edit")
+    await handle_update(click(105), settings, store, bot)
+    bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=800)
+    store = await open_store()
+    for n, row in enumerate(keyboard, 106):
+        await handle_update(click(n, row[0].callback_data), settings, store, bot)
+    bot.delete_message.assert_awaited_once()
+    if outcome == "transient":
+        bot.delete_message.side_effect = None
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE release_messages SET edit_at=0")
+        assert await deliver_one(bot, store)
+        assert bot.delete_message.await_count == 2
+    if outcome in ("fallback", "blocked"):
+        bot.edit_message_text.assert_awaited_once_with(
+            chat_id=-42, message_id=800, text="Release list closed.", reply_markup=None
+        )
+    else:
+        bot.edit_message_text.assert_not_awaited()
+    if outcome == "blocked":
+        assert "inactive" in (await reply(bot, store))[0]
+    assert not await deliver_one(bot, store)
+    api.history.assert_not_awaited()
+    api.dispatch.assert_not_awaited()
+
+
+async def test_dismiss_keeps_rollback_and_other_pages(settings, store, bot, api):
+    yes, _ = await request(settings, store, bot)
+    for n in (2, 3):
+        bot.send_message.return_value = event(800+n).message
+        await handle_update(event(n, "/releases api"), settings, store, bot)
+        _, keyboard = await reply(bot, store)
+        if n == 2:
+            first = keyboard
+    assert first[-1] != keyboard[-1]
+    await handle_update(release_event(4, first[-1][0].callback_data, first, message_id=802, topic=10), settings, store, bot)
+    bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=802)
+    await handle_update(approval_event(5, yes, topic=10), settings, store, bot)
+    api.dispatch.assert_awaited_once_with(B)

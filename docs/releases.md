@@ -125,3 +125,27 @@ docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
 - During `PUSHING` or `UNKNOWN`, inspect the exact PR by number and use `git ls-remote --refs origin refs/heads/ai/task-11 refs/heads/master` in the registered repository, substituting the actual task ID. The coordinator keeps the service reserved and repeats only reads. Both the PR and task ref must show the tested candidate. Restore read access if needed. The previous SHA alone cannot rule out an in-flight push. Leave the claim in place while evidence is inconclusive.
 - After a definite refusal or failed test, fix permissions or the check environment and confirm a new attempt from `/details`. After a successful push, a newer master stops automatic merge. Never undo the confirmed rewrite. Review the updated PR and start a fresh release preview.
 - A clean Release waits up to 30 minutes for readiness on the new head. A conflicted replay always requires another release confirmation. Neither a resolution nor a successful check permits bypassing protected merge requirements.
+
+### When a PR reports an older destination
+
+For example, task #11 on PR #8 has a verified head of `cba1b3c`. If Git and the branch API both report master at `97ef66c`, the PR can still show its parent `dc3bd3e`. On GitHub and Bitbucket Cloud, harn verifies ancestry and checks Git, the PR source and the saved head before offering replay onto `97ef66c`. The previews use full revisions. A refresh to that same tip preserves consent. A different live tip requires a new preview.
+
+A current head needs no replay. Merge requires the current PR destination and passing provider checks. After a clean update harn waits up to 30 minutes for readiness. After a conflict review the result and confirm Release again. If Git and the branch API disagree, wait for them to converge and use `/details`. If the destination is unrelated or ahead, check the repository and master history with an operator.
+
+### Read action reports
+
+An operator can distinguish a preflight refusal from a submitted write by the stage and effects in the topic. For example, `Stage: Preview · Checking remote branches` with `No branch update, merge or deployment started from this click.` means that it is safe to check the reported Git and API revisions and request fresh controls after they agree.
+
+An interrupted push during Release can produce the following report, with the revisions abbreviated here.
+
+```text
+Task #11 · DONE · harn
+Release · PR #8 · Stage: Checking push outcome
+Push outcome unknown. Check the task branch and PR with an operator. No automatic retry. No merge or deployment started.
+Expected: cba1b3c
+Candidate: 5ae23df
+```
+
+Compare both full revisions with the remote branch and PR. Leave the reservation intact during reconciliation. For an uncertain merge, inspect the PR and merge parents. For an uncertain deployment, follow [release recovery](#recover-a-task-release) and identify the existing run before taking any other action.
+
+Before a downgrade, drain pending edits and topic responses. Keep the additive `release_messages` and `release_clicks` tables with the operation journals. Older builds cannot enforce retired buttons or dismiss new pages.

@@ -96,16 +96,18 @@ class HostedRepository(ABC):
                     raise ValueError
             if github:
                 ready = item.get("mergeable") is True and item.get("mergeable_state") == "clean"
-                base = item["base"]["sha"]
+                base = item["base"].get("sha")
             else:
                 ready = not item.get("conflicted") and item.get("mergeable", True) is True
-                base = item["destination"]["commit"]["hash"]
+                base = (item["destination"].get("commit") or {}).get("hash")
+            if not full_sha(base):
+                raise ProviderError(host, "missing or invalid PR destination revision", Failure.MALFORMED)
             master = await self._read("branches/master" if github else "refs/branches/master")
             tip = master["commit"]["sha"] if github else master["target"]["hash"]
-            if master["name"] != "master" or not full_sha(tip) or not full_sha(base):
+            if master["name"] != "master" or not full_sha(tip):
                 raise ValueError
             draft = bool(item.get("draft"))
-            return Inspection(pr, tip, merge, ready and not draft and base == tip, draft, base == tip)
+            return Inspection(pr, tip, merge, ready and not draft and base == tip, base, draft)
         except (ValueError, TypeError, AttributeError, KeyError):
             raise ProviderError(host, "PR identity or merge evidence", Failure.MALFORMED) from None
 
@@ -140,7 +142,7 @@ class HostedRepository(ABC):
         host = self.repository.host
         pr = expected.pr
         if (pr.repository != self.repository or pr.target != "master" or pr.state != PullState.OPEN
-                or not expected.ready or await self.inspect_pull(pr.number) != expected):
+                or not expected.current_base or not expected.ready or await self.inspect_pull(pr.number) != expected):
             raise ProviderError(host, "PR changed or blocked", Failure.CONFLICT)
         path = f"{self.collection}/{pr.number}/merge"
         if host == Host.GITHUB:

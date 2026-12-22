@@ -34,6 +34,7 @@ class Host:
         self.repo = Repository.parse(p.repository)
         self.remote = remote
         self.master = master
+        self.destination = master
         self.pr = PullRequest(self.repo, p.source, "master", 8, p.pr_url, PullState.OPEN, p.sha, p.approval)
         self.ready = True
         self.merges = []
@@ -48,8 +49,8 @@ class Host:
         tip = self.reported or self.resolve_branch(self.pr.source).sha
         pr = replace(self.pr, sha=tip)
         if self.merges:
-            return Inspection(replace(pr, state=PullState.MERGED), "f" * 40, "f" * 40, False)
-        return Inspection(pr, self.master, None, self.ready)
+            return Inspection(replace(pr, state=PullState.MERGED), "f" * 40, "f" * 40, False, self.master)
+        return Inspection(pr, self.master, None, self.ready and self.destination == self.master, self.destination)
 
     async def ancestor(self, base, tip):
         return base == tip or git(self.remote, "merge-base", base, tip) == base
@@ -130,6 +131,8 @@ async def begin(store, settings, host, mode="b", update=8000):
     token = button["callback_data"].split(":")[-1]
     if mode == "b":
         assert "No merge" in text and button["text"] == "Confirm rebase"
+    if host.destination != host.master:
+        assert "older destination" in text and host.master in text and host.destination in text
     assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), "c", token)
     assert "requested" in await task_releases.callback(settings, store, actor, "c", token)
     assert "unavailable" in await task_releases.callback(settings, store, actor, "c", token)
@@ -192,6 +195,7 @@ question = {
 async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store, alias, mode, conflict):
     host = await setup(store, settings, tmp_path, monkeypatch, alias, conflict)
     host.ready = not conflict
+    host.destination = git(host.remote, "rev-parse", "master^")
     key = await begin(store, settings, host, mode)
     await rebases.poll(settings, store)
     if conflict:
@@ -209,6 +213,11 @@ async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store
     await rebases.poll(settings, store)
     assert not host.merges
     host.ready = True
+    await rebases.poll(settings, store)
+    assert not host.merges
+    if mode == "s" and not conflict:
+        assert (await status(store, key)).phase == "UPDATED"
+    host.destination = host.master
     await rebases.poll(settings, store)
     assert (await status(store, key)).phase == "DONE"
     assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
@@ -300,6 +309,10 @@ async def test_failed_checks_retry(store, settings, tmp_path, monkeypatch, alias
     await rebases.poll(settings, store)
     assert (await status(store, key)).phase == "FAILED"
     assert not host.pushes and not host.merges and not host.deployments
+    with sqlite3.connect(settings.database_path) as db:
+        report, = db.execute("SELECT reply FROM release_events WHERE event_key LIKE '%:FAILED'").fetchone()
+    assert "Stage: Running saved tests" in report and "exit 1" in report
+    assert "No merge or deployment" in report and "sanitized" not in report
     key = await begin(store, settings, host, "b", 8001)
     await rebases.poll(settings, store)
     assert (await verify(store)).run_id != failed.run_id
@@ -362,6 +375,10 @@ async def test_stop_or_reconcile(store, settings, tmp_path, monkeypatch, open_st
     row = await status(store, key)
     if failure == "before":
         assert row.phase == "UNKNOWN"
+        with sqlite3.connect(settings.database_path) as db:
+            report, = db.execute("SELECT reply FROM release_events WHERE event_key LIKE '%:UNKNOWN'").fetchone()
+        assert "Release · PR #8 · Stage: Checking push outcome" in report and row.candidate in report
+        assert "No automatic retry" in report and "Lost response" not in report and "/details" not in report
         with pytest.raises(Blocked):
             await begin(store, settings, host, "b", 8001)
     elif failure == "lost":
@@ -508,7 +525,7 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     from aiogram.exceptions import TelegramNetworkError
     from aiogram.methods import SendMessage
 
-    from tests.fixtures import approval_event
+    from tests.fixtures import release_event
 
     host = await setup(store, settings, tmp_path, monkeypatch)
     with sqlite3.connect(settings.database_path) as db:
@@ -522,14 +539,17 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     details = bot.send_message.await_args.kwargs
     assert "Verified commit: " + host.p.sha in details["text"]
     rebase = details["reply_markup"].inline_keyboard[0][0]
-    await handle_update(approval_event(1901, rebase.callback_data), settings, store, bot)
+    await handle_update(release_event(1901, rebase.callback_data, details["reply_markup"].inline_keyboard), settings, store, bot)
+    bot.send_message.return_value = event(801).message
     await deliver_one(bot, store)
     confirm, cancel = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0]
-    await handle_update(approval_event(1902, confirm.callback_data, topic=TOPIC + 1), settings, store, bot)
-    await handle_update(approval_event(1903, cancel.callback_data), settings, store, bot)
-    await handle_update(approval_event(1904, confirm.callback_data), settings, store, bot)
+    await handle_update(release_event(1902, confirm.callback_data, [[confirm, cancel]], message_id=801, topic=TOPIC + 1), settings, store, bot)
+    await handle_update(release_event(1903, cancel.callback_data, [[confirm, cancel]], message_id=801), settings, store, bot)
+    await handle_update(release_event(1904, confirm.callback_data, [[confirm, cancel]], message_id=801), settings, store, bot)
     assert not await release_runs.pending(store, actor, confirm.callback_data[6:])
+    assert await deliver_one(bot, store)
     key = await begin(store, settings, host, "s")
+    bot.send_message.return_value = event(803).message
     await deliver_one(bot, store)
     await rebases.poll(settings, store)
     await turn(store, settings, resolution)
@@ -544,17 +564,18 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     bot.send_message.side_effect = None
     with sqlite3.connect(settings.database_path) as db:
         db.execute("UPDATE release_events SET next_attempt_at=0")
+    bot.send_message.return_value = event(802).message
     await deliver_one(bot, store)
     notice = bot.send_message.await_args.kwargs
     assert "Confirm release" in notice["text"] and checked.sha in notice["text"] and "Keep both" in notice["text"]
     confirm, cancel = notice["reply_markup"].inline_keyboard[0]
-    await handle_update(approval_event(2001, confirm.callback_data), settings, store, bot)
-    await handle_update(approval_event(2001, confirm.callback_data), settings, store, bot)
+    await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)
+    await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)
     await task_releases.check_releases(settings, store)
     assert host.merges == [checked.sha] and len(host.pushes) == 1
 
 
-@pytest.mark.parametrize("change", ["authorization", "staging", "checks"])
+@pytest.mark.parametrize("change", ["authorization", "staging", "checks", "destination"])
 async def test_handoff_changes(store, settings, tmp_path, monkeypatch, change):
     host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
     key = await begin(store, settings, host, "s")
@@ -571,10 +592,41 @@ async def test_handoff_changes(store, settings, tmp_path, monkeypatch, change):
 
         host.preflight = changed
     else:
-        host.ready = False
+        if change == "destination":
+            host.destination = git(host.remote, "rev-parse", "master^")
+        else:
+            host.ready = False
         with sqlite3.connect(settings.database_path) as db:
             db.execute("UPDATE rebases SET updated=0")
     await rebases.poll(settings, store)
     row = await status(store, key)
     assert row.confirmed and row.phase == "FAILED"
+    with sqlite3.connect(settings.database_path) as db:
+        report, = db.execute("SELECT reply FROM release_events WHERE event_key LIKE '%:FAILED'").fetchone()
+    assert "Checking merge readiness" in report and "Branch updated" in report and row.candidate in report
+    assert "No merge or deployment" in report and "/details" in report
     assert not host.merges and not host.deployments and len(host.pushes) == 1
+
+
+@pytest.mark.parametrize("mode", ["s", "b"])
+async def test_destination_refresh_and_rejection(store, settings, tmp_path, monkeypatch, mode, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    old = git(host.remote, "rev-parse", "master^")
+    for host.destination in (host.p.sha, git(host.remote, "commit-tree", "master^{tree}", "-p", "master", "-m", "ahead")):
+        with pytest.raises(Blocked, match="not an ancestor"):
+            await task_releases.proposal(settings, host.p, standalone=mode == "b")
+    host.destination = old
+    await task_releases.callback(settings, store, replace(actor, update_id=8000), mode, str(host.p.selection))
+    with sqlite3.connect(settings.database_path) as db:
+        token, = db.execute("SELECT token FROM release_previews").fetchone()
+    host.destination = host.master
+    store = await open_store()
+    assert "requested" in await task_releases.callback(settings, store, actor, "c", token)
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).master == host.master
+    await verify(store)
+    git(host.remote, "update-ref", "refs/heads/master", old)
+    host.master = old
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "FAILED"
+    assert not host.pushes and not host.merges and not host.deployments
