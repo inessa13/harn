@@ -91,7 +91,8 @@ async def test_forum_model_and_run_reservation(settings, store, open_store, db_p
     await handle_update(event(8, "/model", thread_id=55), settings, store, bot)
     while await deliver_one(bot, store):
         pass
-    sent = bot.send_message.await_args.kwargs
+    sent = next(call.kwargs for call in reversed(bot.send_message.await_args_list)
+                if call.kwargs.get("text") == f"Forum model: {ALTERNATE}")
     assert sent == {"chat_id": -42, "message_thread_id": 55, "text": f"Forum model: {ALTERNATE}"}
 
     await handle_update(approval_event(9, default.callback_data, topic=1), settings, store, bot)

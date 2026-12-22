@@ -54,7 +54,7 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
     for name, definition in (
         ("stage", "TEXT NOT NULL DEFAULT 'SPEC_DRAFTING'"),
         ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
-        ("initialized", "INTEGER NOT NULL DEFAULT 0"),
+        ("initialized", "INTEGER NOT NULL DEFAULT 0"), ("context_percent", "INTEGER"),
     ):
         if name not in columns:
             await conn.exec_driver_sql(f"ALTER TABLE draft_runs ADD COLUMN {name} {definition}")
@@ -340,6 +340,12 @@ class DraftQueue:
                     "UPDATE draft_sessions SET thread_id = ? WHERE task_id = ?", (thread_id, run.task_id)
                 )
 
+    async def observe_context(self, run: Run, percent: int | None) -> None:
+        if percent is None:
+            return
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE draft_runs SET context_percent=? WHERE run_id=? AND state IN ('reserved','launched')", (percent, run.run_id))
+
     async def pending_review(self):
         """Older releases cleaned completed runs before they could publish a revision."""
         async with self.engine.connect() as conn:
@@ -372,10 +378,9 @@ class DraftQueue:
                 return
             if error:
                 await record_failure(conn, run_id, task_id, error, stage)
+            elif stage == "IMPLEMENTING" and "requirement" in result:
+                await ask_questions(conn, run_id, task_id, [clarification(result)])
             elif stage == "IMPLEMENTING":
-                if "requirement" in result:
-                    await ask_questions(conn, run_id, task_id, [clarification(result)])
-                    return
                 await conn.exec_driver_sql(
                     "INSERT INTO implementation_heads(run_id, alias, sha) VALUES (?, ?, ?)",
                     [(run_id, alias, sha) for alias, sha in heads.items()],
@@ -404,6 +409,11 @@ class DraftQueue:
                     [(run_id, "summary", f"Task #{task_id} · revision v{revision}\n{summary}"),
                      (run_id, "card", "")],
                 )
+
+            if not legacy:
+                context = (await conn.exec_driver_sql("SELECT context_percent FROM draft_runs WHERE run_id=?", (run_id,))).scalar()
+                report_text = f"Context window occupied: {context}%." if context is not None else "Context window occupancy: unavailable."
+                await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply) VALUES(?, 'context', ?) ON CONFLICT(run_id,kind) DO NOTHING", (run_id, report_text))
 
     async def cleaned(self, run: Run) -> None:
         async with self.engine.begin() as conn:
