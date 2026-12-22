@@ -5,7 +5,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 
 | Command | Where | Reply or action |
 | --- | --- | --- |
-| `/help` | Any topic, including General | List commands and show the registration format |
+| `/help` | Any topic, including General | List only the menu commands and their descriptions |
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/releases` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
@@ -13,7 +13,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
-| `/model` | Any topic, including General | Show the effective forum model. In General, select from the configured models. The next drafting or implementation reservation uses the new choice. |
+| `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next drafting or implementation reservation uses the new choice. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
@@ -219,10 +219,11 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General, check the description of `/repos`, and select `/help`. Type `/repos+` to see the settings for the listed repositories.
+1. Open the command menu in General and select `/help`. Check that the reply lists the same commands and descriptions in order, with no footer. Repeat in a dedicated topic. Type `/repos+` to see the settings for the listed repositories.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check the cleanup result and send `/status` to verify the original ID and state.
 5. From a personal account outside the allowlist, send `/help` and confirm the bot stays silent.
+6. Send `/model` in General and select a model. Check that the same message confirms the selected model ID and no longer has buttons. Send `/model` again in General to reopen the picker, and in a dedicated topic to check that it shows the choice without buttons.
 
 After each drafting or implementation Codex run, the task topic receives the occupied context-window percentage when reliable measurements are available, or an explicit unavailable notice.

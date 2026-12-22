@@ -400,7 +400,9 @@ async def test_partial_publication(case, settings, store, tmp_path, db_path, bot
             elif command == "/details":
                 assert all(value in text for value in fields + [COMMIT[1], "api → main: confirmed", sha])
             else:
-                assert text == HELP and "resumes publication only" in text
+                assert text == HELP
+                retry_line = next(line for line in text.splitlines() if line.startswith("/retry — "))
+                assert "publication" in retry_line
         for n, kw in enumerate(({"user_id": 8}, {"thread_id": TOPIC + 1}, {"text": "/retry 3"}), 260):
             await handle_update(event(n, **{"thread_id": TOPIC, "text": "/retry", **kw}), settings, store)
         assert (await store.task(-42, TOPIC)).state == "FAILED"

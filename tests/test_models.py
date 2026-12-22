@@ -2,6 +2,8 @@ import sqlite3
 from time import time
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import EditMessageText
 from pydantic import ValidationError
 
 from harn.config import Settings
@@ -35,6 +37,55 @@ def test_optional_model_list(monkeypatch, settings):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("choose_alternate", [False, True])
+async def test_model_picker_confirms_selection_in_place(settings, store, bot, choose_alternate):
+    alternate = "model-" + "a" * 194
+    settings.draft_model = DEFAULT
+    settings.draft_models = (DEFAULT, alternate)
+    await handle_update(event(1, "/model", thread_id=None, is_topic=False), settings, store, bot)
+    assert await deliver_one(bot, store)
+    picker = bot.send_message.await_args.kwargs["reply_markup"]
+    choice = picker.inline_keyboard[int(choose_alternate)][0]
+    await handle_update(approval_event(2, choice.callback_data, message_id=800, topic=None), settings, store, bot)
+
+    bot.edit_message_text.assert_awaited_once_with(
+        chat_id=-42, message_id=800, text=f"Selected forum model: {choice.text}", reply_markup=None,
+    )
+    bot.answer_callback_query.assert_awaited_once()
+    assert await store.forum_model(-42, settings) == choice.text
+    assert not await deliver_one(bot, store)
+    assert bot.send_message.await_count == 1
+
+    await handle_update(event(3, "/model", thread_id=1), settings, store, bot)
+    assert await deliver_one(bot, store)
+    sent = bot.send_message.await_args.kwargs
+    assert sent["text"] == f"Forum model: {choice.text}"
+    assert sent["reply_markup"] == picker
+
+
+@pytest.mark.asyncio
+async def test_model_picker_edit_failure_keeps_saved_selection(settings, store, bot, caplog):
+    settings.draft_model = DEFAULT
+    settings.draft_models = (DEFAULT, ALTERNATE)
+    await handle_update(event(1, "/model", thread_id=1), settings, store, bot)
+    assert await deliver_one(bot, store)
+    choice = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[1][0]
+    bot.edit_message_text.side_effect = TelegramBadRequest(EditMessageText(text="test"), "Message not found")
+    with caplog.at_level("INFO", logger="harn.telegram"):
+        await handle_update(approval_event(2, choice.callback_data, message_id=800, topic=1), settings, store, bot)
+
+    assert "Could not update model picker update_id=2 (TelegramBadRequest)" in caplog.text
+    bot.answer_callback_query.assert_awaited_once_with("2", text=f"Forum model: {ALTERNATE}")
+    assert not await deliver_one(bot, store)
+    assert bot.send_message.await_count == 1
+    await handle_update(event(3, "/model", thread_id=55), settings, store, bot)
+    assert await deliver_one(bot, store)
+    assert bot.send_message.await_args.kwargs == {
+        "chat_id": -42, "message_thread_id": 55, "text": f"Forum model: {ALTERNATE}",
+    }
+
+
+@pytest.mark.asyncio
 async def test_forum_model_and_run_reservation(settings, store, open_store, db_path, bot):
     settings.draft_model = DEFAULT
     settings.draft_models = (DEFAULT, ALTERNATE)
@@ -49,6 +100,7 @@ async def test_forum_model_and_run_reservation(settings, store, open_store, db_p
         await handle_update(approval_event(2, alternate.callback_data, **args), settings, store, bot)
     assert not await store.was_processed(2)
     assert await store.forum_model(-42, settings) == DEFAULT
+    bot.edit_message_text.assert_not_awaited()
 
     for update_id, topic in ((3, 55), (4, 56)):
         await store.register(event_message(update_id, topic), "Read projects", {"api": "github"})
@@ -96,13 +148,17 @@ async def test_forum_model_and_run_reservation(settings, store, open_store, db_p
     assert sent == {"chat_id": -42, "message_thread_id": 55, "text": f"Forum model: {ALTERNATE}"}
 
     await handle_update(approval_event(9, default.callback_data, topic=1), settings, store, bot)
+    edit_count = bot.edit_message_text.await_count
     await handle_update(first, settings, store, bot)
+    assert bot.edit_message_text.await_count == edit_count
     assert await store.forum_model(-42, settings) == DEFAULT
     await handle_update(approval_event(10, alternate.callback_data, topic=1), settings, store, bot)
     settings.draft_models = None
     assert await store.forum_model(-42, settings) == DEFAULT
+    edit_count = bot.edit_message_text.await_count
     await handle_update(approval_event(11, alternate.callback_data, topic=1), settings, store, bot)
     assert not await store.was_processed(11)
+    assert bot.edit_message_text.await_count == edit_count
     assert (await queue.next_run(int(time()), 120)).model == ALTERNATE
     await queue.finish(continued, error="Worker failed.")
     await queue.cleaned(continued)

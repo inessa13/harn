@@ -84,14 +84,12 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "clearchat",
                                                "notes", "ask", "delete", "releases", "rollback"]
     assert "/repos+" in next(item.description for item in menu if item.command == "repos")
+    assert next(item.description for item in menu if item.command == "help") == "List available commands"
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
         await deliver_one(bot, store)
         help_text = bot.send_message.await_args.kwargs["text"]
-        for item in menu:
-            assert f"/{item.command} — {item.description}" in help_text
-        for phrase in [EXAMPLE, "dedicated topic", "General", "48 hours", "can_delete_messages", "untracked"]:
-            assert phrase in help_text
+        assert help_text == "\n".join(f"/{item.command} — {item.description}" for item in menu)
 
 
 async def test_catalog_pages_and_errors(settings, store, bot, catalog):
