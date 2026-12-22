@@ -458,8 +458,8 @@ for name in ("harn", "davo-tools"):
     repo = Repository.parse(f"https://github.com/inessa13/{name}")
     with TemporaryDirectory() as directory:
         bare = Path(directory)
-        git("clone", "--bare", "--template=", "--depth=1", "--branch=develop",
-            "--", repo.remote, ".", cwd=bare, failure="Cannot read develop.")
+        git("clone", "--bare", "--template=", "--depth=1", "--branch=master",
+            "--", repo.remote, ".", cwd=bare, failure="Cannot read master.")
         push_verified(bare, repo, "HEAD:refs/heads/harn-access-check", token_file, dry_run=True)
         print(name, "dry run passed")
 PY
