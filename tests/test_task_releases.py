@@ -200,16 +200,17 @@ async def test_optional_counts_and_full_rebase_revisions(store, settings, servic
 
 
 async def start(store, settings, svc, update=500):
-    _, key = await preview(store, settings, svc, update)
+    text, key = await preview(store, settings, svc, update)
     assert "requested" in await releases.callback(settings, store, actor, "c", key)
     assert "unavailable" in await releases.callback(settings, store, actor, "c", key)
+    return text
 
 
 async def test_restart_retry(store, settings, services, open_store, db_path):
     gh, bb = services
     gh.merged, gh.tip = True, D
     text, key = await preview(store, settings, gh)
-    assert D in text and "later changes" in text and "No merge" in text
+    assert text.endswith(f"Already merged. Deploy current master at {D[:7]}, including later changes. No merge will occur.")
     await releases.callback(settings, store, actor, "c", key)
     bb.status = 202
     await start(store, settings, bb, 501)
@@ -226,7 +227,9 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
         assert "1/2" in release_runs.progress(rows)
     bb.tip = D
     bb.report = bb.result = "success"
-    await start(store, settings, bb, 502)
+    text = await start(store, settings, bb, 502)
+    assert f"Current master: {D[:7]}\n" in text
+    assert text.endswith(f"Retry deployment of {C[:7]}. No merge will occur.")
     await releases.check_releases(settings, store)
     await releases.check_releases(settings, store)
     assert bb.dispatches == [C, C] and len(bb.writes) == 1
@@ -254,7 +257,13 @@ async def test_access_stale_cancel(store, settings, services, db_path, monkeypat
     gh, bb = services
     gh.current = B
     text, key = await preview(store, settings, gh)
-    assert "remove changes" in text and B in text
+    assert text == (
+        f"Confirm release\n\nTask: #8\nService: api\nEnvironment: staging\nPull request: #7 {gh.p.pr_url}\n"
+        f"Branch: ai/task-8 → master\nVerified commit: {gh.p.sha[:7]}\n"
+        f"Current master: {A[:7]}\nCurrent staging: {B[:7]}\n\n"
+        "Merge the pull request and deploy the resulting merge commit to staging.\n"
+        "⚠️ Deployment could remove changes from the current staging revision."
+    )
     keyboard = json.loads(releases.confirmation(key))["inline_keyboard"]
     for i, kwargs in enumerate((dict(topic=12), dict(actor=8), dict(is_bot=True)), 100):
         await handle_update(release_event(i, "rel:x:"+key, keyboard, **dict({"topic":TOPIC}, **kwargs)), settings, store, bot)
@@ -347,8 +356,10 @@ async def test_denied_empty_and_superseded(store, settings, services, monkeypatc
         assert await releases.callback(settings, store, actor, verb, token) == releases.STALE
     assert await release_runs.pending(store, actor, token)
     settings.allowed_user_ids = frozenset({7})
-    gh.base = gh.tip = D
-    with pytest.raises(Blocked):
+    saved = json.loads((await release_runs.pending(store, actor, token)).snapshot)
+    assert saved["head"] == gh.p.sha and saved["master"] == A and saved["staging"]["sha"] == A
+    gh.base = gh.tip = A[:7] + "d" * 33
+    with pytest.raises(Blocked, match="Master changed"):
         await releases.callback(settings, store, actor, "c", token)
     assert not await release_runs.pending(store, actor, token)
     _, token = await preview(store, settings, bb, 501)

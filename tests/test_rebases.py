@@ -144,7 +144,8 @@ async def begin(store, settings, host, mode="b", update=8000):
         if "Already current" in text:
             assert "0 behind / 2 ahead" in text
     elif host.destination != host.master:
-        assert "older destination" in text and host.master in text and host.destination in text
+        assert f"Current master: {host.master[:7]}\n" in text
+        assert f"PR reports an older destination: {host.destination[:7]}\n" in text
     assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), "c", token)
     assert "requested" in await task_releases.callback(settings, store, actor, "c", token)
     assert "unavailable" in await task_releases.callback(settings, store, actor, "c", token)
@@ -579,7 +580,10 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     bot.send_message.return_value = event(802).message
     await deliver_one(bot, store)
     notice = bot.send_message.await_args.kwargs
-    assert "Confirm release" in notice["text"] and checked.sha in notice["text"] and "Keep both" in notice["text"]
+    report, preview = notice["text"].split("\n\nConfirm release\n\n")
+    assert checked.sha in report and "Keep both" in report
+    assert f"Verified commit: {checked.sha[:7]}\n" in preview
+    assert f"Current master: {host.master[:7]}\nCurrent staging: {host.master[:7]}\n" in preview
     confirm, cancel = notice["reply_markup"].inline_keyboard[0]
     await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)
     await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)

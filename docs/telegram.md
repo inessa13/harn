@@ -131,7 +131,26 @@ If the report says **Push outcome unknown** or **Deployment outcome uncertain**,
 
 Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
 
-- **🚀 Release harn** shows the verified task head, current master, PR and staging commit. Review any warning about removing staging changes. If the verified head lacks master, confirmation includes rebase and tests. A clean replay continues automatically once the updated PR passes provider checks. After any conflict, review the resolution and choose **🚀 Release harn** again to confirm the new head. Only the resulting merge commit is deployed.
+Select **🚀 Release harn** to review the release.
+
+```text
+Confirm release
+
+Task: #11
+Service: harn
+Environment: staging
+Pull request: #8 https://github.com/inessa13/harn/pull/8
+Branch: ai/task-11 → master
+Verified commit: dcdd0ea
+Current master: c7570f0
+Current staging: c7570f0
+
+Merge the pull request and deploy the resulting merge commit to staging.
+```
+
+Every release preview shows the first seven characters of each SHA, including an older PR destination or a deployment candidate. Confirmation checks the full SHAs.
+
+- Review any warning about removing staging changes. If the verified head lacks master, confirmation includes rebase and tests. A clean replay continues automatically once the updated PR passes provider checks. After any conflict, review the resolution and select **Confirm release** in the fresh preview for the new head. Only the resulting merge commit is deployed.
 - After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
 - After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
 
