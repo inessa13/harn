@@ -398,7 +398,9 @@ async def test_partial_publication(case, settings, store, tmp_path, db_path, bot
             if command == "/status":
                 assert text == "Task #3 · FAILED"
             elif command == "/details":
-                assert all(value in text for value in fields + [COMMIT[1], "api → main: confirmed", sha])
+                assert all(value in text for value in fields + [COMMIT[0][:7], "api → main: confirmed", sha[:7]])
+                assert COMMIT[0] not in text
+                assert bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0].url == COMMIT[1]
             else:
                 assert text == HELP
                 retry_line = next(line for line in text.splitlines() if line.startswith("/retry — "))

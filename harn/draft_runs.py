@@ -147,9 +147,12 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         CREATE TABLE IF NOT EXISTS draft_events (
             id INTEGER PRIMARY KEY, run_id TEXT NOT NULL REFERENCES draft_runs(run_id),
             kind TEXT NOT NULL, reply TEXT NOT NULL, message_id INTEGER,
-            next_attempt_at INTEGER DEFAULT 0, UNIQUE(run_id, kind)
+            next_attempt_at INTEGER DEFAULT 0, markup TEXT, UNIQUE(run_id, kind)
         )
     """)
+    columns = await conn.exec_driver_sql("PRAGMA table_info(draft_events)")
+    if "markup" not in {column.name for column in columns}:
+        await conn.exec_driver_sql("ALTER TABLE draft_events ADD COLUMN markup TEXT")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS draft_revisions (
             task_id INTEGER NOT NULL REFERENCES tasks(id), revision INTEGER NOT NULL,
@@ -465,12 +468,13 @@ class DraftQueue:
             """)).first()
 
     async def finish(self, run: Run, *, result: dict | None = None, error: str | None = None,
-                     snapshot: Snapshot | None = None, heads: dict[str, str] | None = None) -> None:
+                     snapshot: Snapshot | None = None, heads: dict[str, str] | None = None,
+                     labels: dict[str, str] | None = None) -> None:
         if run.asking:
             await self.finish_question(run, result, error)
             return
         await self.save_result(run.run_id, run.task_id, result, error, snapshot, stage=run.stage,
-                               heads=heads, revision=run.revision)
+                               heads=heads, revision=run.revision, labels=labels)
 
     async def finish_question(self, run: Run, result: dict | None, error: str | None) -> None:
         async with self.engine.begin() as conn:
@@ -490,7 +494,8 @@ class DraftQueue:
 
     async def save_result(self, run_id: str, task_id: int, result: dict | None, error: str | None,
                           snapshot: Snapshot | None, *, legacy: bool = False, stage: str = "SPEC_DRAFTING",
-                          heads: dict[str, str] | None = None, revision: int | None = None) -> None:
+                          heads: dict[str, str] | None = None, revision: int | None = None,
+                          labels: dict[str, str] | None = None) -> None:
         async with self.engine.begin() as conn:
             changed = await conn.exec_driver_sql("""
                 UPDATE draft_runs SET failed_from = CASE WHEN ? IS NOT NULL THEN state END,
@@ -514,7 +519,7 @@ class DraftQueue:
                 )
                 await conn.exec_driver_sql("UPDATE tasks SET state = 'VERIFYING' WHERE id = ?", (task_id,))
                 await verification_runs.enqueue(conn, task_id)
-                notice = f"Task #{task_id} · VERIFYING · revision v{revision}\n{report(result, heads)}"
+                notice = f"Task #{task_id} · VERIFYING · revision v{revision}\n{report(result, heads, labels)}"
                 await conn.exec_driver_sql(
                     "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'implementation', ?)", (run_id, notice)
                 )

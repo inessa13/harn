@@ -16,6 +16,7 @@ from .git_providers import merge_token, provider_for
 from .git_transport import WorkspaceError
 from .git_urls import Host, Repository
 from .interfaces import Blocked, Failure, ProviderError, PullState, full_sha
+from .revision_labels import label, labels
 from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
@@ -159,10 +160,13 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
     return snapshot, api, live
 
 
-def describe(data, live=None):
+async def describe(data, settings, live=None):
     older = live and live.pr.state == PullState.OPEN and not live.current_base
+    staging = data["staging"]["sha"] if data["staging"] else None
+    shas = (data["head"], data["master"], staging, data["candidate"], live.destination if older else None)
+    revisions = await labels(settings, data["repository"], (sha for sha in shas if sha))
     if data["action"] == "rebase":
-        lag = f"Old dest: {live.destination[:7]}\n" if older else ""
+        lag = f"Old dest: {revisions[live.destination]}\n" if older else ""
         distance = "behind/ahead unavailable"
         if live and live.counts is not None:
             behind, ahead = live.counts
@@ -171,13 +175,13 @@ def describe(data, live=None):
                 "Replay onto master, resolve conflicts, run saved tests and update this PR on success.")
         return (f"Confirm rebase\n\nTask: #{data['task']}\nService: {data['alias']}\n"
                 f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-                f"Verified commit: {data['head'][:7]}\nCurrent master: {data['master'][:7]}\n{lag}{distance}\n\n"
+                f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n{lag}{distance}\n\n"
                 f"{plan} No merge or deployment will occur.")
-    lag = f"PR reports an older destination: {live.destination[:7]}\n" if older else ""
+    lag = f"PR reports an older destination: {revisions[live.destination]}\n" if older else ""
     text = (f"Confirm release\n\nTask: #{data['task']}\nService: {data['alias']}\nEnvironment: staging\n"
             f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-            f"Verified commit: {data['head'][:7]}\nCurrent master: {data['master'][:7]}\n"
-            f"{lag}Current staging: {data['staging']['sha'][:7]}\n\n")
+            f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n"
+            f"{lag}Current staging: {revisions[staging]}\n\n")
     if data["action"] == "merge":
         text += "Merge the pull request and deploy the resulting merge commit to staging."
     elif data["action"] == "update":
@@ -185,10 +189,10 @@ def describe(data, live=None):
                  "A clean replay continues automatically to merge and staging deployment. "
                  "Any conflict requires fresh release confirmation after resolution.")
     elif data["action"] == "retry":
-        text += f"Retry deployment of {data['candidate'][:7]}. No merge will occur."
+        text += f"Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
         later = ", including later changes" if data["candidate"] != data["merge"] else ""
-        text += f"Already merged. Deploy current master at {data['candidate'][:7]}{later}. No merge will occur."
+        text += f"Already merged. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
     if data["warning"]:
         text += "\n⚠️ Deployment could remove changes from the current staging revision."
     return text
@@ -240,12 +244,13 @@ async def callback(settings, store, message, action, key, *, click=None):
         if action in ("s", "b"):
             project, version = await lookup(store, message, selection=key)
             data, _, live = await proposal(settings, project, standalone=action == "b", preview=True)
+            text = await describe(data, settings, live)
             async with store.engine.begin() as conn:
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 if await journal.generation(conn, journal.service(project.repository)) != version:
                     raise Blocked("Service reservation changed during preview. Review the latest status.")
                 token = await journal.save_preview(conn, message, project, version, data)
-                text, markup = describe(data, live), confirmation(token, action == "b")
+                markup = confirmation(token, action == "b")
                 if click:
                     await controls.finish(conn, click, text, markup)
                 else:
@@ -298,13 +303,13 @@ async def callback(settings, store, message, action, key, *, click=None):
         return None
 
 
-async def refused(store, attempt, exc):
+async def refused(store, attempt, exc, revision):
     if exc.kind == Failure.UNCERTAIN:
         status = f" (HTTP {exc.status})" if exc.status else ""
-        await journal.advance(store, attempt, "UNKNOWN",
+        await journal.advance(store, attempt, "UNKNOWN", revision=revision,
                               reason=f"{exc.host} {exc.operation} outcome uncertain{status}. {UNKNOWN}")
     else:
-        await journal.advance(store, attempt, "FAILED", reason=f"{diagnostic(exc)} {RETRY}")
+        await journal.advance(store, attempt, "FAILED", revision=revision, reason=f"{diagnostic(exc)} {RETRY}")
 
 
 def new_deployment(repo, deployment, staging):
@@ -318,7 +323,7 @@ async def resume(settings, store, row):
     if row.phase == "DEPLOYING":
         if not row.run_id:
             if row.state != "UNKNOWN":
-                await journal.advance(store, row, "UNKNOWN", reason=UNKNOWN)
+                await journal.advance(store, row, "UNKNOWN", reason=UNKNOWN, settings=settings)
             return
         repo = Repository.parse(data["repository"])
         ci = Deployments(repo, settings)
@@ -330,10 +335,11 @@ async def resume(settings, store, row):
         if state or deployment:
             reason = {"FAILED": f"Deployment failed. {RETRY}", "UNKNOWN": UNKNOWN}.get(state)
             await journal.advance(store, row, state or row.state, deployment=deployment,
-                                  reason=reason if state else row.reason)
+                                  reason=reason if state else row.reason, settings=settings)
         return
     project, _ = await lookup(store, row, alias=row.alias, attempt=row.id)
     if row.phase == "CONFIRMED":
+        revision = await label(settings, data["repository"], row.candidate or data["head"])
         fresh, api, live = await proposal(settings, project)
         compare(data, fresh)
         intent = await journal.advance(store, row, "MERGING")
@@ -342,9 +348,9 @@ async def resume(settings, store, row):
         try:
             sha = await api.merge(live)
         except ProviderError as exc:
-            await refused(store, intent, exc)
+            await refused(store, intent, exc, revision)
         except Exception:
-            await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN)
+            await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN, revision=revision)
         else:
             if sha:
                 await journal.advance(store, intent, "MERGING", merge=sha)
@@ -359,7 +365,8 @@ async def resume(settings, store, row):
     if row.phase == "MERGING" and live.pr.state == PullState.OPEN and row.age < 90:
         return  # Allow provider propagation and asynchronous merges.
     if row.phase == "MERGING" and live.pr.state == PullState.CLOSED:
-        await journal.advance(store, row, "FAILED", reason=f"PR closed without merging. Review its status. {RETRY}")
+        await journal.advance(store, row, "FAILED", settings=settings,
+                              reason=f"PR closed without merging. Review its status. {RETRY}")
         return
     await prove(api, live, data["master"] if merging else None)
     if row.merge_sha and live.merge != row.merge_sha:
@@ -369,6 +376,7 @@ async def resume(settings, store, row):
         return
     if (not merging and live.master != data["master"]) or not await api.ancestor(row.candidate, live.master):
         raise Blocked(STALE)
+    revision = await label(settings, data["repository"], row.candidate)
     compare(data, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
     intent = await journal.advance(store, row, "DEPLOYING")
     if not intent:
@@ -376,11 +384,11 @@ async def resume(settings, store, row):
     try:
         run = await ci.dispatch(row.candidate, branch=data["staging"]["branch"])
     except ProviderError as exc:
-        await refused(store, intent, exc)
+        await refused(store, intent, exc, revision)
     except Exception:
-        await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN)
+        await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN, revision=revision)
     else:
-        await journal.advance(store, intent, "DEPLOYING", run=run)
+        await journal.advance(store, intent, "DEPLOYING", run=run, revision=revision)
 
 
 async def check(settings, store, row):
@@ -392,9 +400,9 @@ async def check(settings, store, row):
         raise
     except Exception as exc:
         if row.phase in ("CONFIRMED", "MERGED"):
-            await journal.advance(store, row, "FAILED", reason=f"{diagnostic(exc)} {RETRY}")
+            await journal.advance(store, row, "FAILED", settings=settings, reason=f"{diagnostic(exc)} {RETRY}")
         else:
-            await journal.advance(store, row, "UNKNOWN", reason=f"{diagnostic(exc)} {UNKNOWN}")
+            await journal.advance(store, row, "UNKNOWN", settings=settings, reason=f"{diagnostic(exc)} {UNKNOWN}")
 
 
 async def check_releases(settings, store):

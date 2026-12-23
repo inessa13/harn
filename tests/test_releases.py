@@ -5,6 +5,7 @@ import pytest
 
 from harn.deployments import Deployments, Release, Run
 from harn.git_urls import Host
+from harn.git_providers import GitHub
 from harn.interfaces import Failure, ProviderError
 from harn.rollback_runs import check_rollbacks, recover_rollbacks
 from harn.telegram import deliver_one, handle_update
@@ -62,6 +63,25 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     await handle_update(release_event(4, rows[0][0].callback_data, rows, topic=10), settings, store, bot)
     assert "Confirm rollback" in (await reply(bot, store))[0]
     api.dispatch.assert_not_awaited()
+
+
+async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, api, monkeypatch):
+    tags = AsyncMock(return_value={B: "v1.10.0"})
+    monkeypatch.setattr(GitHub, "version_tags", tags)
+    await handle_update(event(1, "/releases api"), settings, store, bot)
+    text, buttons = await reply(bot, store)
+    assert "v1.10.0 (bbbbbbb)" in text and "aaaaaaa" in text and B not in text
+    tags.assert_awaited_once_with({A, B, C})
+    button = buttons[0][0]
+    assert button.text == "Rollback to v1.10.0 (bbbbbbb)" and button.callback_data.endswith(B)
+    await handle_update(release_event(2, button.callback_data, buttons, topic=10), settings, store, bot)
+    text, confirm = await reply(bot, store)
+    assert "Target:  v1.10.0 (bbbbbbb)" in text and B not in text
+    tags.side_effect = ProviderError(Host.GITHUB, "version tags", Failure.DENIED)
+    await handle_update(approval_event(3, confirm[0][0].callback_data, topic=10), settings, store, bot)
+    text, _ = await reply(bot, store)
+    assert "Target: bbbbbbb" in text and B not in text
+    api.dispatch.assert_awaited_once_with(B)
 
 
 @pytest.mark.parametrize("args", [{"chat_id": -100}, {"user_id": 9}, {"is_forum": False}, {"is_bot": True}])

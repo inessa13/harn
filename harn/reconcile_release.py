@@ -37,7 +37,7 @@ async def reconcile(settings, store, attempt, run_id, build=None):
     state, deployment = await ci.evidence(run, row.candidate)
     if state not in ("FAILED", "RELEASED") or not deployment or not new_deployment(repo, deployment, data["staging"]):
         raise Blocked("No conclusive new staging deployment for this run and candidate.")
-    if not await release_runs.advance(store, row, "DEPLOYING", run=run, deployment=deployment):
+    if not await release_runs.advance(store, row, "DEPLOYING", run=run, deployment=deployment, settings=settings):
         raise Blocked("Attempt changed. Check /details.")
 
 

@@ -103,10 +103,10 @@ def task_details(task: Task) -> str:
         fields.append("Reply to the current question message to continue drafting." if task.prompt_sent
                       else "The clarification questions are waiting for delivery to this topic.")
     if task.spec_url:
-        fields.append(f"Recorded revision v{task.approved_revision}: {task.spec_commit}\n{task.spec_url}")
+        fields.append(f"Recorded revision v{task.approved_revision}: {task.spec_commit[:7]}")
     elif task.state == "RECORDING_SPEC":
         if task.recording_candidate:
-            fields.append(f"Recording revision v{task.approved_revision}. Checking commit {task.recording_candidate}.")
+            fields.append(f"Recording revision v{task.approved_revision}. Checking commit {task.recording_candidate[:7]}.")
         elif task.recording_scheduled:
             fields.append(f"Recording approved revision v{task.approved_revision} is queued.")
         else:

@@ -232,7 +232,9 @@ async def test_recording_deletion_resumes_uncertain_push(settings, store, open_s
     assert git(bare, "rev-parse", "explicit") == tip
     task = await reopened.task(settings.chat_id, TOPIC)
     assert recorded == task.spec_commit
-    assert f"{REPO}/commit/{tip.decode().strip()}" in task.artifact_details
+    sha = tip.decode().strip()
+    assert sha[:7] in task.artifact_details and sha not in task.artifact_details
+    assert task.artifact_links == [(f"View deletion commit {sha[:7]}", f"{REPO}/commit/{sha}")]
     assert not workspace.exists()
 
 

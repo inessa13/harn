@@ -90,7 +90,7 @@ def parse_implementation(message: str | None) -> dict:
     raise ImplementationError("Codex must report changes or existing coverage with tests, or request a requirement change.")
 
 
-def report(result: dict, heads: dict[str, str]) -> str:
+def report(result: dict, heads: dict[str, str], labels=None) -> str:
     summary = result.get("changes") or f"No changes required. {result['no_changes']}"
-    commits = "\n".join(f"{alias}: {sha}" for alias, sha in sorted(heads.items()))
+    commits = "\n".join(f"{alias}: {(labels or {}).get(alias, sha[:7])}" for alias, sha in sorted(heads.items()))
     return f"{summary}\nAgent tests: {result['tests']}\nLocal commits:\n{commits}"

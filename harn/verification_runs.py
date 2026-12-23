@@ -6,6 +6,8 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from .revision_labels import project_labels, short
+
 
 async def migrate(conn: AsyncConnection) -> None:
     await conn.exec_driver_sql("""
@@ -190,8 +192,9 @@ async def rebase_check(conn):
 
 
 class VerificationQueue:
-    def __init__(self, engine: AsyncEngine):
+    def __init__(self, engine: AsyncEngine, settings=None):
         self.engine = engine
+        self.settings = settings
 
     async def next_run(self, now: int, timeout: int) -> Check | None:
         async with self.engine.begin() as conn:
@@ -245,6 +248,13 @@ class VerificationQueue:
             """, (check.run_id,))
 
     async def finish(self, check: Check, result: Result) -> None:
+        labels = {}
+        if self.settings is not None and not check.rebase:
+            async with self.engine.connect() as conn:
+                rows = await progress(conn, check.implementation_id)
+                repos = (await conn.exec_driver_sql("SELECT projects FROM tasks WHERE id=?", (check.task_id,))).scalar()
+            if repos and (result.failure(check)[0] or all(p.state == "passed" or p.run_id == check.run_id for p in rows)):
+                labels = await project_labels(self.settings, json.loads(repos), {p.alias: p.sha for p in rows})
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             if check.rebase:
@@ -297,13 +307,13 @@ class VerificationQueue:
                   reason, check.run_id))
             if reason:
                 action = "resume implementation" if kind == "defect" else "resume verification"
-                message = (f"VERIFYING · {check.alias} · {check.sha}\nCheck: {check.command}\n"
+                message = (f"VERIFYING · {check.alias} · {labels.get(check.alias, short(check.sha))}\nCheck: {check.command}\n"
                            f"{reason} Use /retry to {action}.")
                 await notice(conn, check, "FAILED", message,
                              {"stage": "VERIFYING", "project": check.alias, "reason": reason})
             elif complete:
                 summary = "Independent checks passed." if changed else f"No changes required. {rationale}"
-                evidence = "\n".join(f"{p.alias}: {p.sha} passed (exit 0)" for p in projects)
+                evidence = "\n".join(f"{p.alias}: {labels.get(p.alias, short(p.sha))} passed (exit 0)" for p in projects)
                 await notice(conn, check, "PUBLISHING" if changed else "DONE", f"{summary}\n{evidence}")
 
 
@@ -364,19 +374,21 @@ async def retry(conn: AsyncConnection, task_id: int, failed: bool) -> str:
     return f"Task #{task_id} · {target} · Resuming {action} for {check.alias}."
 
 
-async def details(conn: AsyncConnection, implementation_id: str) -> str | None:
+async def details(conn: AsyncConnection, implementation_id: str, settings=None, repositories=None) -> str | None:
     request = (await conn.exec_driver_sql("""
         SELECT state FROM verification_requests WHERE implementation_id = ? AND state != 'superseded'
     """, (implementation_id,))).first()
     if not request:
         return None
     lines = ["Independent verification"]
-    for p in await progress(conn, implementation_id):
+    projects = await progress(conn, implementation_id)
+    labels = await project_labels(settings, repositories or {}, {p.alias: p.sha for p in projects})
+    for p in projects:
         state = p.state or "queued"
         if state == "failed" and request.state == "queued":
             state = "retry queued"
         code = f" (exit {p.exit_code})" if p.exit_code is not None and state != "retry queued" else ""
-        lines.append(f"{p.alias}: {p.sha} · {state}{code}")
+        lines.append(f"{p.alias}: {labels[p.alias]} · {state}{code}")
         if state == "failed":
             action = "implementation" if p.failure_kind == "defect" else "verification"
             lines.append(f"Check: {p.verification_command}\nUse /retry to resume {action}.")

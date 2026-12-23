@@ -280,7 +280,7 @@ async def test_pinned_commit_unavailable(settings, store, projects, tmp_path):
     await prepare_one(settings, store)
     task = await store.task(-42, 10)
     assert task.state == "FAILED" and task.failure.project == "api"
-    assert sha in task.failure.reason
+    assert sha[:7] in task.failure.reason and sha not in task.failure.reason
     assert (await store.project_bases(1))["api"].sha == sha
 
 

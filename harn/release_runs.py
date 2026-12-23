@@ -6,6 +6,7 @@ from secrets import token_hex
 from . import finalization_runs, rebase_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
+from .revision_labels import label, short
 
 
 def service(url):
@@ -144,7 +145,7 @@ def progress(rows):
     return f"Release progress: {sum(p.state == 'RELEASED' for p in rows)}/{len(rows)}"
 
 
-def markup(rows, url=None):
+def markup(rows, url=None, spec_url=None, artifact_links=()):
     buttons = [[dict(text="View deployment", url=url)]] if url else []
     for p in rows:
         if p.broken:
@@ -158,6 +159,9 @@ def markup(rows, url=None):
             actions = [] if p.candidate or p.merge_sha else [
                 dict(text=f"🔄 Rebase {p.alias}", callback_data=f"rel:b:{p.selection}")]
             buttons.append(actions + [dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
+    if spec_url:
+        buttons.append([dict(text="View specification commit", url=spec_url)])
+    buttons.extend([dict(text=text, url=link)] for text, link in artifact_links)
     return json.dumps(dict(inline_keyboard=buttons)) if buttons else None
 
 
@@ -237,8 +241,13 @@ async def active(store, chat_id, token=None):
         """, (chat_id, token, token))).all()
 
 
-async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None):
+async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None,
+                  settings=None, revision=None):
     """Compare the saved checkpoint before advancing it or granting the dispatch right."""
+    event = run or state in ("RELEASED", "FAILED", "UNKNOWN")
+    if event and revision is None and settings is not None:
+        info = json.loads(attempt.snapshot)
+        revision = await label(settings, info["repository"], candidate or attempt.candidate or info["head"])
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         row = (await conn.exec_driver_sql("""
@@ -253,7 +262,7 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             return None
         if state in ("RELEASED", "FAILED"):
             await free(conn, row.token)
-        if run or state in ("RELEASED", "FAILED", "UNKNOWN"):
+        if event:
             services = await published(conn, row.task_id)
             if state == "RELEASED":
                 await finalization_runs.schedule(conn, row.task_id, services)
@@ -264,7 +273,7 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown · Release",
                      "DEPLOYING": "🚀 Deployment started"}[state]
             text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
-                    f"Commit: {row.candidate or info['head']}\nPull request: {info['url']}")
+                    f"Commit: {revision or short(row.candidate or info['head'])}\nPull request: {info['url']}")
             if state in ("UNKNOWN", "FAILED"):
                 stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
                          "MERGED": "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]

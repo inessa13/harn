@@ -72,7 +72,7 @@ def verify_checkout(path: Path, base: ProjectBase, branch: str) -> None:
     if git("symbolic-ref", "-q", "HEAD", cwd=path, failure=f"Detached HEAD at {path}.") != f"refs/heads/{branch}":
         raise WorkspaceError(f"Expected local branch {branch} at {path}.")
     if git("rev-parse", "HEAD", cwd=path, failure=reason) != base.sha:
-        raise WorkspaceError(f"Expected saved commit {base.sha} at {path}.")
+        raise WorkspaceError(f"Expected saved commit {base.sha[:7]} at {path}.")
     if git("status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none",
            cwd=path, failure=reason):
         raise WorkspaceError(f"Checkout at {path} has local changes.")
@@ -87,7 +87,7 @@ def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> 
     # The single worker owns this scratch path. A hard stop can leave a partial clone.
     staging = directory(root / ".harn-staging")
     clone = directory(staging / "repos") / alias
-    checkout_error = f"Could not check out saved commit {base.sha}."
+    checkout_error = f"Could not check out saved commit {base.sha[:7]}."
     if clone.is_symlink():
         raise WorkspaceError(f"Unexpected symbolic link at {clone}.")
     if clone.exists():
@@ -99,14 +99,14 @@ def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> 
         except WorkspaceError:
             shutil.rmtree(clone)
     if not clone.exists():
-        reason = f"Could not clone the repository for saved commit {base.sha}. Check repository read access."
+        reason = f"Could not clone the repository for saved commit {base.sha[:7]}. Check repository read access."
         url = repository_identity(base.url).remote
         git("clone", "--no-checkout", "--origin", "origin", "--", url, str(clone), failure=reason)
         try:
             git("cat-file", "-e", f"{base.sha}^{{commit}}", cwd=clone, failure="Object absent.")
         except WorkspaceError:
             git("fetch", "--no-tags", "--", url, base.sha, cwd=clone,
-                failure=f"Could not fetch saved commit {base.sha}. Restore it on the remote and retry.")
+                failure=f"Could not fetch saved commit {base.sha[:7]}. Restore it on the remote and retry.")
         git("checkout", "-B", branch, base.sha, cwd=clone, failure=checkout_error)
     verify_checkout(clone, base, branch)
     if path.exists() or path.is_symlink():

@@ -27,7 +27,8 @@ async def test_upgrade(store, settings, tmp_path, open_store, db_path):
     assert journal.progress(rows) == "Release progress: 0/2"
     await store.engine.dispose()
     with sqlite3.connect(db_path) as db:
-        db.execute("ALTER TABLE publication_events DROP COLUMN markup")
+        for table in ("publication_events", "draft_events", "artifact_events"):
+            db.execute(f"ALTER TABLE {table} DROP COLUMN markup")
         db.execute("ALTER TABLE rollbacks DROP COLUMN service")
         db.execute("DROP TABLE service_claims")
         for table in ("rebase_checks", "rebase_turns", "rebases"):
@@ -39,6 +40,8 @@ async def test_upgrade(store, settings, tmp_path, open_store, db_path):
         store = await open_store()
         async with store.engine.connect() as conn:
             assert await journal.published(conn, 3) == rows
+            for table in ("publication_events", "draft_events", "artifact_events"):
+                await conn.exec_driver_sql(f"SELECT markup FROM {table} LIMIT 1")
             assert [await journal.generation(conn, f"github.com/team/app{i}/staging")
                     for i in range(4)] == [0, None, None, None]
         await store.engine.dispose()

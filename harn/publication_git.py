@@ -69,7 +69,7 @@ class PublicationGit:
                 if result["origin"] != p.repository.remote:
                     raise PublicationError(alias, "preflight", "Unexpected repository origin.")
                 if result["sha"] != p.sha:
-                    raise PublicationError(alias, "preflight", f"HEAD differs from verified commit {p.sha}.")
+                    raise PublicationError(alias, "preflight", f"HEAD differs from verified commit {p.sha[:7]}.")
         except (WorkspaceError, DockerException, RequestException, OSError, ValueError, TypeError, KeyError):
             raise PublicationError(alias, "preflight", "Cannot validate the saved checkout offline.") from None
 

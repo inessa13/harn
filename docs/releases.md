@@ -6,6 +6,15 @@ Protect `master` in `inessa13/harn` with an active branch ruleset. Target only `
 
 Open new task PRs from `ai/task-<id>` directly into `master`. Earlier tasks retain their saved targets. If an unpublished task still targets a retired branch, restore that branch at its last verified tip before retrying publication. Enforce required provider checks with no bypass on both hosts. Wait for checks, review the diff, then choose **Create a merge commit** on GitHub or run `gh pr merge <number> --merge`. This preserves the separate merge commit required by `git merge --no-ff`. Direct pushes to `master` are prohibited. Deploy the resulting merge commit through Actions when ready.
 
+## Version a harn release
+
+1. For a planned versioned release, choose an unused, increasing `MAJOR.MINOR.PATCH` version. Bump `[project].version` in `pyproject.toml`, run `uv lock`, and include both files in the release PR. Ordinary PRs need no bump.
+2. After the workflow lands, require **Check release version** and require branches to be up to date in the `master` ruleset. The check reads the PR's test merge and verifies that the package and lockfile agree and the proposed tag is unused. Refresh a stale PR against `master` and rerun checks before merging.
+3. Merge the release PR with a merge commit. The **Release version** workflow creates `v<version>` on that exact merge, even if another PR lands first. The tag job uses the repository workflow token to create refs. Ensure repository settings permit it to create release tags; it does not deploy, update or delete tags.
+4. Confirm the job succeeded. Compare `git ls-remote origin refs/tags/v1.2.3 'refs/tags/v1.2.3^{}'` with the PR's merge SHA (use the peeled `^{}` entry if present). Then dispatch **Deploy** with `version` set to the verified tag or the exact merge SHA. Explicit deployments of other trusted revisions remain available.
+
+If the tag job fails, inspect it and rerun the failed job for the original `master` update, not for the current tip. An existing tag resolving to the same merge is accepted. Do not move or delete a conflicting tag; resolve the conflict by choosing a new version in a new release PR. No existing tags are backfilled by this workflow.
+
 ## Deploy harn
 
 1. Check [waiting publications](staging.md#upgrade-to-automatic-publication) on the server. Startup can push branches and open pull requests for earlier verified tasks. The operator checks this before deploying, including before a Telegram rollback.

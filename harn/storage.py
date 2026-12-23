@@ -62,6 +62,7 @@ class Task:
     publication: str | None = None
     artifact_state: str | None = None
     artifact_details: str | None = None
+    artifact_links: list[tuple[str, str]] | None = None
 
 
 @dataclass(frozen=True)
@@ -275,7 +276,7 @@ class Store:
             )
             return task_id
 
-    async def task(self, chat_id: int, thread_id: int) -> Task | None:
+    async def task(self, chat_id: int, thread_id: int, *, settings: Settings | None = None) -> Task | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
                 """SELECT tasks.id, tasks.state, description, projects, created_at, latest_failure,
@@ -306,11 +307,14 @@ class Store:
             if row is None:
                 return None
             failure = ExecutionFailure(**json.loads(row.latest_failure)) if row.latest_failure else None
-            return Task(row.id, row.state, row.description, json.loads(row.projects), row.created_at,
+            projects = json.loads(row.projects)
+            verification = (await verification_runs.details(conn, row.implementation_id, settings, projects)
+                            if row.implementation_id else None)
+            return Task(row.id, row.state, row.description, projects, row.created_at,
                         failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
                         row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
-                        await verification_runs.details(conn, row.implementation_id) if row.implementation_id else None,
+                        verification,
                         await publication_runs.details(conn, row.id), *await artifact_runs.describe(conn, row.id))
 
     async def history(self, task_id: int) -> list[str]:
@@ -638,7 +642,7 @@ class Store:
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
-                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, NULL, NULL
+                    SELECT e.id, t.chat_id, t.thread_id, e.reply, 'artifact', e.next_attempt_at, e.markup, NULL
                     FROM artifact_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'publication', e.next_attempt_at, e.markup, NULL
@@ -652,7 +656,7 @@ class Store:
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply,
-                           CASE WHEN r.stage = 'ASK' THEN 'ask' ELSE e.kind END, e.next_attempt_at, NULL, r.reply_to
+                           CASE WHEN r.stage = 'ASK' THEN 'ask' ELSE e.kind END, e.next_attempt_at, e.markup, r.reply_to
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
                       AND (r.stage != 'ASK' OR NOT EXISTS (

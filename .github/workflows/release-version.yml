@@ -1,0 +1,54 @@
+name: Release version
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions: {}
+
+jobs:
+  check:
+    name: Check release version
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check effective merge version
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          MERGE: ${{ github.sha }}
+        run: |
+          # The PR introducing this workflow has no trusted checker on master yet.
+          if ! git cat-file -e "$BASE:.github/workflows/release-version.yml" 2>/dev/null; then
+            git diff --exit-code "$BASE" "$MERGE" -- pyproject.toml uv.lock
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/release-check/harn"
+          git show "$BASE:scripts/release_version.py" > "$RUNNER_TEMP/release-check/check.py"
+          git show "$BASE:harn/versions.py" > "$RUNNER_TEMP/release-check/harn/versions.py"
+          touch "$RUNNER_TEMP/release-check/harn/__init__.py"
+          python3 "$RUNNER_TEMP/release-check/check.py" check "$BASE" "$MERGE"
+
+  tag:
+    name: Tag version-bumping merges
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Create immutable release tags
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.release_version tag "$BEFORE" "$AFTER"

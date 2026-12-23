@@ -10,6 +10,7 @@ from . import release_runs
 from .deployments import Deployments, Run
 from .git_urls import Repository
 from .interfaces import Failure, ProviderError
+from .revision_labels import label, short
 from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
@@ -67,13 +68,13 @@ async def claim(store, token, state):
         return True
 
 
-async def notice(conn, row, text, markup=None):
+async def notice(conn, row, text, markup=None, revision=None):
     await conn.exec_driver_sql("""
         INSERT INTO rollback_events(token,reply,markup) VALUES (?,?,?)
-    """, (row.token, f"{text}\n\nProject: {row.alias}\nEnvironment: staging\nTarget: {row.target[:7]}", markup))
+    """, (row.token, f"{text}\n\nProject: {row.alias}\nEnvironment: staging\nTarget: {revision or short(row.target)}", markup))
 
 
-async def dispatched(store, row, state, text, run: Run | None = None, markup=None):
+async def dispatched(store, row, state, text, run: Run | None = None, markup=None, *, revision=None):
     async with store.engine.begin() as conn:
         result = await conn.exec_driver_sql("""
             UPDATE rollbacks SET state=?,run_id=?,run_url=? WHERE token=? AND state='dispatching'
@@ -81,17 +82,23 @@ async def dispatched(store, row, state, text, run: Run | None = None, markup=Non
         if result.rowcount:
             if state == "rejected":
                 await release_runs.free(conn, row.token)
-            await notice(conn, row, text, markup)
+            await notice(conn, row, text, markup, revision)
 
 
-async def recover_rollbacks(store):
+async def recover_rollbacks(store, settings=None):
     # Called once before polling. The provider may have accepted an interrupted POST.
+    async with store.engine.connect() as conn:
+        unresolved = (await conn.exec_driver_sql(
+            "SELECT token,url,target FROM rollbacks WHERE state='dispatching'"
+        )).all()
+    labels = await asyncio.gather(*(label(settings, row.url, row.target) for row in unresolved))
+    revisions = dict(zip((row.token for row in unresolved), labels))
     async with store.engine.begin() as conn:
         rows = await conn.exec_driver_sql("""
             UPDATE rollbacks SET state='unknown' WHERE state='dispatching' RETURNING *
         """)
         for row in rows:
-            await notice(conn, row, UNKNOWN)
+            await notice(conn, row, UNKNOWN, revision=revisions.get(row.token))
 
 
 async def check_rollbacks(settings, store):
@@ -105,11 +112,13 @@ async def check_rollbacks(settings, store):
             state = await api.result(row.run_id)
         except ProviderError as exc:
             if exc.kind in (Failure.CREDENTIALS, Failure.DENIED) and row.warning != str(exc):
+                revision = await label(settings, row.url, row.target)
                 async with store.engine.begin() as conn:
                     await conn.exec_driver_sql("UPDATE rollbacks SET warning=? WHERE token=?", (str(exc), row.token))
-                    await notice(conn, row, f"Cannot check rollback yet. {exc}")
+                    await notice(conn, row, f"Cannot check rollback yet. {exc}", revision=revision)
             continue
         if state:
+            revision = await label(settings, row.url, row.target)
             async with store.engine.begin() as conn:
                 result = await conn.exec_driver_sql(
                     "UPDATE rollbacks SET state=? WHERE token=? AND state='running'", (state, row.token)
@@ -117,7 +126,7 @@ async def check_rollbacks(settings, store):
                 if result.rowcount:
                     await release_runs.free(conn, row.token)
                     outcome = "✅ Rollback succeeded" if state == "success" else "❌ Rollback failed"
-                    await notice(conn, row, f"{outcome}\n{row.run_url}")
+                    await notice(conn, row, f"{outcome}\n{row.run_url}", revision=revision)
 
 
 async def run_rollbacks(settings, store):
