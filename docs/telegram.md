@@ -10,7 +10,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/releases` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
-| `/status` | Task's dedicated topic | Show the ID and current state, for example `Task #1 · NEW` |
+| `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next drafting or implementation reservation uses the new choice. |
@@ -36,6 +36,12 @@ Verify the API response
 
 For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
 
+## Read task titles and forum status
+
+After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
+
+In General, `/status` counts in-progress tasks, including those waiting for clarification or approval. Completed tasks are excluded, and failed tasks and unresolved title edits are reported separately. `Healthy` means the required loops recently made progress; `Degraded` identifies a stalled or failing loop; `Unknown` means health has not been established or status data is unavailable. This is an in-chat report, not an external uptime check: a stopped service cannot reply.
+
 ## Delete task artifacts
 
 Released tasks normally clean up automatically. Use `/delete` to inspect or retry [release cleanup](releases.md#finalize-a-task-release), including for a task fully released before the upgrade. A partially released task retains its shared change and workspace until every published change is released. Active or unresolved releases cannot be discarded.
@@ -54,7 +60,7 @@ Any allowlisted member can tap **Approve vN** on the current eligible card. harn
 
 ### Ask about the draft without requesting edits
 
-Send `/ask` after the review card is posted, then type questions directly in the topic. The agent can use earlier answers when you ask a follow-up or later request a revision. Answers do not change the draft. Send `/ask` again to stop sending ordinary text to the agent, then reply to the review card or summary if you want an edit. If questions are still pending, wait for them to finish before retrying an edit or approval. `/notes` and `/ask` cannot be on together.
+Send `/ask` after the review card is posted, then type questions directly in the topic. The agent can use earlier answers when you ask a follow-up or later request a revision. Answers do not change the draft. Each answer or terminal question failure ends with the percentage of the model's context window occupied for that turn, or an unavailable notice when there is no measurement. This is not cumulative token usage. Send `/ask` again to stop sending ordinary text to the agent, then reply to the review card or summary if you want an edit. If questions are still pending, wait for them to finish before retrying an edit or approval. `/notes` and `/ask` cannot be on together.
 
 ## Follow implementation
 

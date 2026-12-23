@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
-from harn.draft_runs import ASK_PENDING, DraftQueue
+from harn.draft_runs import ASK_PENDING, DraftQueue, session_rollout
 from harn.drafting import adopt_review, codex_command, worker_mounts
 from harn.interfaces import RunEvent
 from harn.telegram import deliver_one, handle_update
@@ -79,7 +79,7 @@ async def test_toggle_scope_and_text_routing(reviewed, settings, store, db_path,
     await handle_update(topic(32, "/ask"), settings, store)
     await handle_update(topic(33, "/notes"), settings, store)
     await handle_update(topic(34, "/status"), settings, store)
-    await handle_update(topic(35, "repos: api\nKeep registration"), settings, store)
+    await handle_update(topic(35, "REPOS: api\nKeep registration"), settings, store)
     await handle_update(topic(36, "   "), settings, store)
     await handle_update(topic(37, "Question in a different topic.", chat_id=-43), settings, store)
     question = topic(38, "Could this be narrower?", reply_to_message=event(801).message)
@@ -102,6 +102,20 @@ async def test_toggle_scope_and_text_routing(reviewed, settings, store, db_path,
 
 async def test_questions_resume_in_order_and_deliver_saved_answers(reviewed, settings, store, open_store, bot):
     thread, change, _ = reviewed
+    rollout = session_rollout(settings.workspace_root, 2, thread)
+    started_at = int(time())
+
+    def rollout_turn(tokens):
+        payloads = [
+            {"type": "task_started", "started_at": started_at},
+            {"type": "token_count", "info": {"last_token_usage": {"total_tokens": tokens},
+                                             "model_context_window": 1000}},
+        ]
+        with rollout.open("a", encoding="utf-8") as stream:
+            for payload in payloads:
+                stream.write(json.dumps({"type": "event_msg", "payload": payload}) + "\n")
+
+    rollout_turn(900)
     expected = (change / "proposal.md").read_bytes()
     (change / "proposal.md").write_text("Different working copy")
     await handle_update(topic(40, "/ask"), settings, store)
@@ -130,6 +144,8 @@ async def test_questions_resume_in_order_and_deliver_saved_answers(reviewed, set
     queue = DraftQueue(store.engine, settings)
     resumed = await queue.next_run(now, 600)
     assert resumed.run_id == first.run_id and resumed.state == "launched"
+    assert resumed.rollout_offset == rollout.stat().st_size
+    rollout_turn(200)
     long_answer = "a" * 4095 + "🌍" + "b" * 4097
     runtime.observe.return_value = RunEvent("finished", output(thread, json.dumps({"answer": long_answer})))
     await process_turn(queue, runtime, resumed, settings)
@@ -142,13 +158,19 @@ async def test_questions_resume_in_order_and_deliver_saved_answers(reviewed, set
 
     second = await queue.next_run(now, 600)
     assert second.input == "What did your first answer mean?" and second.resume_thread == thread
-    await queue.launched(second)
-    await queue.finish(second, result={"answer": "Follow-up answer."})
+    runtime.observe.return_value = RunEvent("missing")
+    await process_turn(queue, runtime, second, settings)
+    runtime.observe.return_value = RunEvent("finished", output(thread, '{"answer":"Follow-up answer."}'))
+    await process_turn(queue, runtime, await queue.next_run(now, 600), settings)
     await drain(bot, store)
     linked = [(call.kwargs["reply_parameters"].message_id, call.kwargs["text"])
               for call in bot.send_message.await_args_list if "reply_parameters" in call.kwargs]
-    assert len(linked) == 4 and linked[-1] == (42, "Follow-up answer.")
-    assert "".join(text for message_id, text in linked if message_id == 41) == long_answer
+    assert len(linked) == 6 and linked[-3:] == [
+        (41, "Context window occupied: 20%."),
+        (42, "Follow-up answer."),
+        (42, "Context window occupancy: unavailable."),
+    ]
+    assert "".join(text for message_id, text in linked[:3]) == long_answer
     assert all(len(text.encode("utf-16-le")) <= 8192 for _, text in linked)
     task = await store.task(-42, 55)
     assert task.state == "WAITING_APPROVAL" and task.card_sent and task.revision == 1
@@ -185,6 +207,8 @@ async def test_pending_question_blocks_review_actions_until_failure(reviewed, se
     texts = await drain(bot, store)
     assert texts.count(ASK_PENDING) == 3
     assert any("did not return a valid answer" in text and "Resend" in text for text in texts)
+    failure = next(index for index, text in enumerate(texts) if "Question failed" in text)
+    assert texts[failure + 1] == "Context window occupancy: unavailable."
     assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"
     await handle_update(approval_event(53, key), settings, store, bot)
     assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"

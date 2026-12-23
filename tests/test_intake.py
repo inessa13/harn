@@ -7,7 +7,7 @@ from tests.fixtures import CATALOG
 @pytest.mark.parametrize(("header", "aliases"), [("api", ["api"]), (" api , ui ", ["api", "ui"])])
 def test_selected_projects_and_original_description(header, aliases):
     description = "  First line\n\nSecond line  \n"
-    request = TaskRequest.parse(f"repos: {header}\n{description}")
+    request = TaskRequest.parse(f"RePoS: {header}\n{description}")
     assert request.description == description
     assert request.projects(CATALOG) == {alias: CATALOG[alias]["url"] for alias in aliases}
 
@@ -28,7 +28,8 @@ def test_incomplete_requests(text, reason):
 
 @pytest.mark.parametrize(
     ("alias", "reason"),
-    [("missing", "Unknown project alias 'missing'"), ("local", "'local' has no URL")],
+    [("missing", "Unknown project alias 'missing'"), ("API", "Unknown project alias 'API'"),
+     ("local", "'local' has no URL")],
 )
 def test_invalid_second_project(alias, reason):
     with pytest.raises(InvalidRequest, match=reason):

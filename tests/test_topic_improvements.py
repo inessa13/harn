@@ -44,7 +44,7 @@ async def test_confirmation_general_cancel_expiry_and_restart(settings, store, o
 
 async def test_confirm_cutoff_and_notes_toggle(settings, store, bot, catalog):
     await handle_update(event(1, '/notes'), settings, store, bot)
-    await handle_update(event(2, 'repos: api\nIgnored'), settings, store, bot)
+    await handle_update(event(2, 'rEpOs: api\nIgnored'), settings, store, bot)
     assert await store.task(-42, 10) is None
     await handle_update(event(1, '/notes'), settings, store, bot)
     assert await store.notes_mode(-42, 10)

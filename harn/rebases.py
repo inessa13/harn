@@ -20,6 +20,7 @@ from .git_transport import PushRejected, WorkspaceError, push_verified
 from .git_urls import Repository
 from .interfaces import Blocked, PullState
 from .revisions import RevisionError, approved_files
+from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
 UNKNOWN = "Push outcome unknown. Check the task branch and PR with an operator. No automatic retry."
@@ -384,5 +385,8 @@ async def run_rebases(settings, store):
             try:
                 await poll(settings, store)
             except OperationalError:
+                retrying(5)
                 log.warning("SQLite temporarily unavailable for rebase tracking")
+            else:
+                checkpoint()
             await asyncio.sleep(5)

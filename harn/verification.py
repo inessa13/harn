@@ -17,6 +17,7 @@ from sqlalchemy.exc import OperationalError
 from .config import Settings
 from .interfaces import Blocked
 from .rebase_git import directory
+from .status import checkpoint, retrying
 from .verification_runs import Check, Result, VerificationQueue
 from .workspace import WorkspaceError, checkout_path
 
@@ -221,8 +222,11 @@ async def run_verification(settings: Settings, queue: VerificationQueue) -> None
                             client = await asyncio.to_thread(docker.from_env)
                         await reconcile(queue, VerificationRuntime(client, settings), check)
                 except (OperationalError, DockerException, RequestException) as exc:
+                    retrying(5)
                     log.warning("Verification scheduler will retry after %s.", type(exc).__name__)
                     await asyncio.sleep(4)
+                else:
+                    checkpoint()
                 await asyncio.sleep(1)
         finally:
             if client:

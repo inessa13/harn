@@ -15,6 +15,7 @@ from .git_providers import provider_for
 from .git_urls import Repository
 from .interfaces import ProviderError, PullState
 from .recording import RecordingError, RecordingRepository
+from .status import checkpoint, retrying
 
 
 log = logging.getLogger(__name__)
@@ -245,8 +246,11 @@ async def run_artifact_deletions(settings, store):
                     finalized = False
                 else:
                     finalized = await finalize_one(settings, store)
-            if not await cleanup_one(settings, store) and not finalized:
+            cleaned = await cleanup_one(settings, store)
+            checkpoint()
+            if not cleaned and not finalized:
                 await asyncio.sleep(1)
         except OperationalError:
+            retrying(3)
             log.warning("SQLite temporarily unavailable for artifact deletion")
             await asyncio.sleep(3)

@@ -24,6 +24,7 @@ from .interfaces import RunEvent
 from .turns import draft_result as draft_result
 from .turns import process_turn, publish_review, question_snapshot
 from .implementation import implementation_prompt
+from .status import checkpoint, retrying
 from .storage import Store
 from .workspace import WorkspaceError, checkout_path, repository_identity
 
@@ -279,10 +280,12 @@ async def schedule(settings: Settings, queue: DraftQueue) -> None:
                     source = "Docker API" if client is not None else "Docker connection"
                     reason = exc
                 delay = min(2 * delay, 30)
+                retrying(delay)
                 log.warning("Codex scheduler %s error (%s): %s: %s. Retrying in %ss.",
                             source, context, type(reason).__name__, reason, delay)
             else:
                 delay = 1
+                checkpoint()
             await asyncio.sleep(delay)
     finally:
         if client:

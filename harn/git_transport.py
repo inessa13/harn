@@ -10,6 +10,10 @@ from typing import NamedTuple
 
 from .git_urls import Host, Repository
 from .interfaces import full_sha
+from .status import working
+
+
+GIT_TIMEOUT = 300
 
 
 class WorkspaceError(Exception):
@@ -31,10 +35,11 @@ def git_environment(**extra: str) -> dict[str, str]:
 
 
 def _run_git(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
+    working(GIT_TIMEOUT + 10)
     result = subprocess.run(
         ["git", "--no-optional-locks", *args], cwd=cwd,
         env=env if env is not None else git_environment(LC_ALL="C"), capture_output=True,
-        timeout=300, check=True,
+        timeout=GIT_TIMEOUT, check=True,
     )
     return result.stdout.decode(errors="replace").rstrip("\n")
 

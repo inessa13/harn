@@ -13,6 +13,7 @@ from aiogram.exceptions import (
 from sqlalchemy.exc import OperationalError
 
 from .storage import Cleanup, Store
+from .status import checkpoint, retrying
 
 
 log = logging.getLogger(__name__)
@@ -89,8 +90,11 @@ async def run_cleanups(bot: Bot, store: Store) -> None:
             if monotonic() >= next_expiry:
                 await store.expire_messages()
                 next_expiry = monotonic() + 3600
-            if not await cleanup_one(bot, store):
+            cleaned = await cleanup_one(bot, store)
+            checkpoint()
+            if not cleaned:
                 await asyncio.sleep(1)
         except OperationalError:
+            retrying(3)
             log.warning("SQLite temporarily unavailable for topic cleanup")
             await asyncio.sleep(3)

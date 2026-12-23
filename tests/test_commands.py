@@ -140,10 +140,10 @@ async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_
     assert not await deliver_one(bot, store)
     for number, (command, thread, expected) in enumerate([
         ("тест", 10, CHAT_HINT), ("тест", 11, "Start the first line"),
-        ("repos: api", 10, "Add a task description"), ("repos:\nTest", 10, "Enter a project alias"),
+        ("repos: api", 10, "Add a task description"), ("Repos:\nTest", 10, "Enter a project alias"),
         ("/status", 10, "Task #1 · NEW"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
         ("/status", 11, EXAMPLE), ("/details", 11, EXAMPLE),
-        ("/status", None, "dedicated topic"), ("/details", None, "dedicated topic"),
+        ("/status", None, "In-progress tasks: 1"), ("/details", None, "dedicated topic"),
     ], 4):
         await handle_update(event(number, command, thread_id=thread), settings, store, bot)
         await deliver_one(bot, store)

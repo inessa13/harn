@@ -3,6 +3,7 @@ import logging
 
 from sqlalchemy.exc import OperationalError
 
+from . import status
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .config import Settings
 from .storage import ExecutionFailure, ProjectBase, Store
@@ -78,8 +79,11 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
 async def run_preparations(settings: Settings, store: Store) -> None:
     while True:
         try:
-            if not await prepare_one(settings, store):
+            prepared = await prepare_one(settings, store)
+            status.checkpoint()
+            if not prepared:
                 await asyncio.sleep(1)
         except OperationalError:
+            status.retrying(3)
             log.warning("SQLite temporarily unavailable for workspace preparation")
             await asyncio.sleep(3)

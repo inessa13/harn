@@ -10,6 +10,7 @@ from . import release_runs
 from .deployments import Deployments, Run
 from .git_urls import Repository
 from .interfaces import Failure, ProviderError
+from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
 UNKNOWN = "Dispatch outcome unknown. Check CI before requesting another rollback. No automatic retry."
@@ -124,5 +125,8 @@ async def run_rollbacks(settings, store):
         try:
             await check_rollbacks(settings, store)
         except OperationalError:
+            retrying(15)
             log.warning("SQLite temporarily unavailable for rollback tracking")
+        else:
+            checkpoint()
         await asyncio.sleep(15)

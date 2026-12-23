@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from sqlalchemy.exc import OperationalError
 
+from . import status
 from .config import Settings
 from .git_providers import provider_for
 from .git_transport import git_environment
@@ -41,6 +42,7 @@ class RecordingRepository:
         env: dict[str, str] | None = None, absent: int | None = None,
         failure: str = "",
     ) -> bytes | None:
+        status.working(GIT_TIMEOUT + 10)
         process = await asyncio.create_subprocess_exec(
             "git", "--no-replace-objects", "--git-dir", str(self.root),
             "-c", f"core.hooksPath={self.root / 'hooks'}",
@@ -236,8 +238,11 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
 async def run_recordings(settings: Settings, queue: RecordingQueue) -> None:
     while True:
         try:
-            if not await record_one(settings, queue):
+            recorded = await record_one(settings, queue)
+            status.checkpoint()
+            if not recorded:
                 await asyncio.sleep(1)
         except OperationalError:
+            status.retrying(3)
             log.warning("SQLite temporarily unavailable for specification recording")
             await asyncio.sleep(3)
