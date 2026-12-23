@@ -3,7 +3,7 @@
 import json
 from secrets import token_hex
 
-from . import rebase_runs, verification_runs
+from . import finalization_runs, rebase_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
 
@@ -51,6 +51,7 @@ async def migrate(conn):
     for r in await conn.exec_driver_sql("SELECT token,url FROM rollbacks WHERE service IS NULL"):
         await conn.exec_driver_sql("UPDATE rollbacks SET service=? WHERE token=?", (service(r.url), r.token))
     await rebase_runs.migrate(conn)
+    await finalization_runs.migrate(conn)
     # Legacy aliases can share a repository. free() transfers ownership to the next active token.
     await conn.exec_driver_sql("""
         INSERT OR IGNORE INTO service_claims(service,owner)
@@ -188,6 +189,8 @@ async def consume_locked(conn, message, token, confirm):
     """, (token, message.chat_id, message.thread_id, message.user_id))).first()
     if not confirm or not row:
         return row
+    if await discard_accepted(conn, row.task_id):
+        return None
     projects = await published(conn, row.task_id)
     project = next((p for p in projects if p.alias == row.alias), None)
     data = json.loads(row.snapshot)
@@ -197,6 +200,7 @@ async def consume_locked(conn, message, token, confirm):
             or service(project.repository) != row.service
             or not await reserve(conn, row.service, token, row.generation)):
         return None
+    await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (row.task_id,))
     if data["action"] in ("rebase", "update"):
         await rebase_runs.begin(conn, row, project, data)
         return row
@@ -207,6 +211,13 @@ async def consume_locked(conn, message, token, confirm):
         VALUES (?,?,?,?,?,?,?)
     """, (token, row.task_id, row.alias, state, phase, data["merge"], data["candidate"]))
     return row
+
+
+async def discard_accepted(conn, task_id):
+    return (await conn.exec_driver_sql("""
+        SELECT 1 FROM artifact_jobs WHERE task_id=? AND state!='protected'
+          AND NOT EXISTS (SELECT 1 FROM release_attempts WHERE task_id=? AND merge_sha IS NOT NULL)
+    """, (task_id, task_id))).first()
 
 
 async def pending(store, message, token):
@@ -244,6 +255,8 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             await free(conn, row.token)
         if run or state in ("RELEASED", "FAILED", "UNKNOWN"):
             services = await published(conn, row.task_id)
+            if state == "RELEASED":
+                await finalization_runs.schedule(conn, row.task_id, services)
             info = json.loads((await conn.exec_driver_sql("""
                 SELECT COALESCE(r.merge_snapshot,p.snapshot) FROM release_previews p
                 LEFT JOIN rebases r USING(token) WHERE p.token=?
@@ -274,11 +287,14 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 text += "\n" + reason
             if services:
                 text += "\n\n" + progress(services)
+            if state == "RELEASED" and any(project.alias == row.alias for project in services):
+                text += "\nRelease cleanup: merged branch check queued."
             await conn.exec_driver_sql("""
                 INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
             """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url)))
             if state == "RELEASED" and services and all(p.state == "RELEASED" for p in services):
                 await conn.exec_driver_sql("""
                     INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
-                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} fully released to staging."))
+                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} fully released to staging.\n"
+                      "Release cleanup: spec sync, archive and workspace cleanup queued."))
         return row

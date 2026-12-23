@@ -135,6 +135,9 @@ class RecordingRepository:
         additions = b"".join(b"100644 " + blob + b"\t" + path + b"\0" for path, blob in self.blobs.items())
         await self.git("update-index", "-z", "--index-info", data=removals + additions)
         tree = (await self.git("write-tree")).decode().strip()
+        return await self.commit_tree(tree, parent, timestamp, message)
+
+    async def commit_tree(self, tree: str, parent: str, timestamp: str, message: str) -> str:
         author = {
             "GIT_AUTHOR_NAME": "harn", "GIT_AUTHOR_EMAIL": "harn@users.noreply.github.com",
             "GIT_COMMITTER_NAME": "harn", "GIT_COMMITTER_EMAIL": "harn@users.noreply.github.com",

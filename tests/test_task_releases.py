@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 from pydantic import SecretStr
 
-from harn import release_runs
+from harn import artifact_deletion, artifact_runs, release_runs
 from harn import task_releases as releases
 from harn.deployments import Deployments
 from harn.git_providers import provider_for
@@ -225,6 +225,7 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
         rows = await release_runs.published(conn, 8)
         assert [p.state for p in rows] == ["RELEASED", "FAILED"]
         assert "1/2" in release_runs.progress(rows)
+        assert (await conn.exec_driver_sql("SELECT step FROM finalization_steps")).scalars().all() == ["branch:api"]
     bb.tip = D
     bb.report = bb.result = "success"
     text = await start(store, settings, bb, 502)
@@ -238,6 +239,67 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
         assert db.execute("SELECT count(*) FROM release_events").fetchone() == (7,)
         assert db.execute("SELECT target FROM publications WHERE alias='api'").fetchone() == ("develop",)
         assert db.execute("SELECT count(*) FROM release_attempts WHERE state='RELEASED'").fetchone() == (2,)
+        assert db.execute("SELECT step FROM finalization_steps ORDER BY step").fetchall() == [
+            ("branch:api",), ("branch:ui",), ("spec",), ("workspace",),
+        ]
+
+
+async def test_delete_routes_active_partial_and_historical_releases(store, settings, services):
+    gh, bb = services
+    await handle_update(event(800, "/delete", thread_id=TOPIC), settings, store)
+    async with store.engine.begin() as conn:
+        token = (await conn.exec_driver_sql("""
+            UPDATE artifact_prompts SET message_id=901,expires=unixepoch()+600 RETURNING token
+        """)).scalar_one()
+    await start(store, settings, gh)
+    assert await artifact_runs.confirm(store.engine, replace(actor, update_id=801), 901, token, None) == (
+        artifact_runs.UNAVAILABLE)
+    await handle_update(event(802, "/delete", thread_id=TOPIC), settings, store)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    await handle_update(event(803, "/delete", thread_id=TOPIC), settings, store)
+    await start(store, settings, bb, 501)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("DELETE FROM finalization_steps")
+    await handle_update(event(804, "/delete", thread_id=TOPIC), settings, store)
+    await handle_update(event(804, "/delete", thread_id=TOPIC), settings, store)
+    async with store.engine.connect() as conn:
+        replies = (await conn.exec_driver_sql("""
+            SELECT reply,markup FROM processed_updates WHERE update_id IN (802,803,804) ORDER BY update_id
+        """)).all()
+        assert replies[0].reply == artifact_runs.PROTECTED
+        assert "until all changed projects are released" in replies[1].reply
+        assert "release cleanup: pending" in replies[2].reply
+        assert all(row.markup is None for row in replies)
+        assert (await conn.exec_driver_sql("SELECT count(*) FROM finalization_steps")).scalar_one() == 4
+
+
+async def test_discard_wins_admission_race(store, settings, services, monkeypatch):
+    service, _ = services
+    _, release_token = await preview(store, settings, service)
+    await handle_update(event(800, "/delete", thread_id=TOPIC), settings, store)
+    async with store.engine.begin() as conn:
+        discard_token = (await conn.exec_driver_sql("""
+            UPDATE artifact_prompts SET message_id=901,expires=unixepoch()+600 RETURNING token
+        """)).scalar_one()
+
+    async def idle(_):
+        return None
+
+    assert "queued" in await artifact_runs.confirm(store.engine, replace(actor, update_id=801), 901, discard_token, idle)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        assert await release_runs.consume_locked(conn, actor, release_token, True) is None
+        assert (await conn.exec_driver_sql("SELECT count(*) FROM release_attempts")).scalar_one() == 0
+    service.merged, service.tip = True, D
+    adapters = {svc.repo: svc.transport for svc in services}
+    monkeypatch.setattr(artifact_deletion, "provider_for", lambda r, s: provider_for(r, s, transport=adapters[r]))
+    assert await artifact_deletion.cleanup_one(settings, store)
+    async with store.engine.connect() as conn:
+        assert await artifact_runs.job_state(conn, 8) == "protected"
+        assert not await release_runs.discard_accepted(conn, 8)
 
 
 async def test_both_open(store, settings, services, db_path):
@@ -309,6 +371,10 @@ async def test_uncertain(store, settings, services, open_store):
     assert any("Merge outcome uncertain" in r and "Deployment did not start" in r for r in reports)
     assert any("Deployment outcome uncertain" in r and "PR merged" in r for r in reports)
     assert all("Do not retry" in r and "secret" not in r and "/details" not in r for r in reports)
+    await handle_update(event(899, "/delete", thread_id=TOPIC), settings, store)
+    async with store.engine.connect() as conn:
+        assert (await conn.exec_driver_sql("SELECT reply FROM processed_updates WHERE update_id=899")).scalar_one() == (
+            artifact_runs.PROTECTED)
     gh.merged, gh.tip = True, C
     await releases.check_releases(settings, store)
     gh.report = "in_progress"

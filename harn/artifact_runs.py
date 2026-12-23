@@ -3,12 +3,14 @@ from dataclasses import dataclass
 from time import time
 from uuid import uuid4
 
+from . import finalization_runs, release_runs
 from .draft_runs import ASK_PENDING, questions_pending
 from .git_urls import Repository
 
 
 UNAVAILABLE = "This deletion confirmation is unavailable. Use /delete for a new prompt."
 BUSY = "Artifact deletion requires a DONE or idle FAILED task."
+PROTECTED = "Plain deletion is unavailable while a release is active, unresolved, or only partially complete."
 
 
 @dataclass(frozen=True)
@@ -93,13 +95,27 @@ async def job_state(conn, task_id):
 async def request(engine, incoming):
     async with engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?",
+                                       (incoming.update_id,))).first():
+            return
         task_id = (await conn.exec_driver_sql("SELECT id FROM tasks WHERE chat_id=? AND thread_id=?",
                                              (incoming.chat_id, incoming.thread_id))).scalar_one_or_none()
         markup = token = packed = None
         if task_id is None:
             reply = "No task is registered in this topic."
+        elif await finalization_runs.protects_change(conn, task_id):
+            projects = await release_runs.published(conn, task_id)
+            if any(project.state == "RELEASED" for project in projects):
+                await finalization_runs.schedule(conn, task_id, projects)
+                reply = await finalization_runs.retry(conn, task_id)
+                if not all(project.state == "RELEASED" for project in projects):
+                    reply += " The shared change and workspace remain until all changed projects are released."
+            else:
+                reply = PROTECTED
         elif (state := await job_state(conn, task_id)) in {"queued", "running", "done"}:
             reply = f"Task #{task_id} artifact cleanup: {state if state != 'done' else 'complete'}."
+        elif state == "protected":
+            reply = PROTECTED
         elif await questions_pending(conn, task_id):
             reply = ASK_PENDING
         elif not await eligible(conn, task_id):
@@ -143,6 +159,8 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         pending = await prompt(conn, incoming, message_id, token)
         if pending is None:
             return UNAVAILABLE
+        if await finalization_runs.protects_change(conn, pending.task_id):
+            return PROTECTED
         if await questions_pending(conn, pending.task_id):
             return ASK_PENDING
         if not await eligible(conn, pending.task_id):
@@ -153,6 +171,8 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if await prompt(conn, incoming, message_id, token) != pending:
             return UNAVAILABLE
+        if await finalization_runs.protects_change(conn, pending.task_id):
+            return PROTECTED
         if await questions_pending(conn, pending.task_id):
             return ASK_PENDING
         if not await eligible(conn, pending.task_id):
@@ -190,6 +210,13 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
 
 
 async def describe(conn, task_id):
+    state, report = await finalization_runs.describe(conn, task_id)
+    if state:
+        return state, report
+    return await describe_discard(conn, task_id)
+
+
+async def describe_discard(conn, task_id):
     job = (await conn.exec_driver_sql("SELECT state,failure FROM artifact_jobs WHERE task_id=?", (task_id,))).first()
     if job is None:
         return None, None
@@ -204,14 +231,16 @@ async def describe(conn, task_id):
     if not targets:
         lines.append("Meta-repository: skipped (no saved recordings).")
     if job.failure:
-        lines.extend([job.failure, "Send and confirm /delete to retry incomplete cleanup."])
+        lines.append(job.failure)
+        if job.state != "protected":
+            lines.append("Send and confirm /delete to retry incomplete cleanup.")
     return state, "\n".join(lines)
 
 
-async def finish(engine, task_id, failure):
+async def finish(engine, task_id, failure, *, protected=False):
     async with engine.begin() as conn:
         await conn.exec_driver_sql("UPDATE artifact_jobs SET state=?,failure=? WHERE task_id=?",
-                                   ("failed" if failure else "done", failure, task_id))
-        _, details = await describe(conn, task_id)
+                                   ("protected" if protected else "failed" if failure else "done", failure, task_id))
+        _, details = await describe_discard(conn, task_id)
         await conn.exec_driver_sql("INSERT INTO artifact_events(task_id,reply) VALUES (?,?)",
                                    (task_id, f"Task #{task_id}\n{details}"))

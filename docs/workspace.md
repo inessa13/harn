@@ -4,7 +4,7 @@ At startup harn resumes interrupted preparation, then picks up the oldest regist
 
 ## Delete a task workspace and recorded change
 
-Use [`/delete`](telegram.md#delete-task-artifacts) from the original task topic. Harn removes only `openspec/changes/task-<id>/` from each saved meta-repository recording branch, using an ordinary commit. It does not follow changes to the configured repository or default branch, force-push, or erase Git history. If the task never had a recording target, Harn skips Git cleanup.
+For an eligible unreleased task, use [`/delete`](telegram.md#delete-task-artifacts) from the original task topic. Harn removes only `openspec/changes/task-<id>/` from each saved meta-repository recording branch, using an ordinary commit. It does not follow changes to the configured repository or default branch, update canonical specs, force-push, or erase Git history. If the task never had a recording target, Harn skips Git cleanup. If a published PR has already merged without a confirmed staging result, discard stops; use `/details` to handle the release instead.
 
 The service needs Git read and write access to the saved branches and permission to push under their branch protection rules. If a branch is inaccessible or the task tree has been edited outside Harn, resolve the reported access or content conflict before retrying. Harn will not overwrite manual changes. A remote failure leaves the workspace intact. Workspace removal starts only once all remote targets are clean, and it cannot follow symlinks or cross mounted directories. Preserve any unpublished work you need before confirming.
 
