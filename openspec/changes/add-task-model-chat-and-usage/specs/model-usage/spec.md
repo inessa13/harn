@@ -8,7 +8,12 @@ Account for Responses API token usage and show cumulative usage and an estimated
 
 ### Requirement: Record model response usage once
 
-The model proxy SHALL keep the upstream API key and persist usage in a separate SQLite database. It SHALL account for Responses API results from Codex and `/ask`, including normal JSON and final stream events. It SHALL account for an incomplete response when it contains usage, and deduplicate entries by provider response ID. Records SHALL retain the task association when available and the actual model and service tier reported by the provider.
+The model proxy SHALL keep the upstream API key and record Codex usage in a separate SQLite database, including `/ask` turns in the existing Codex session. It SHALL process JSON results and final stream events, including incomplete responses with usage, and deduplicate by provider response ID. It SHALL retain the task ID when available and the provider's actual model and service tier.
+
+#### Scenario: A question resumes the draft conversation
+
+- **WHEN** a member enables `/ask` during draft review and sends a question in the task topic
+- **THEN** the proxy counts each response from the resumed Codex session toward the same task and the service
 
 #### Scenario: A response is observed more than once
 
@@ -35,7 +40,7 @@ The report SHALL show input, cached input and output tokens and an estimated cos
 
 #### Scenario: Multiple models, tiers and cached tokens contribute to totals
 
-- **WHEN** Codex and `/ask` receive responses using different models or service tiers and some input tokens are cached
+- **WHEN** Codex receives responses using different models or service tiers and some input tokens are cached
 - **THEN** the task report includes its own entries and General includes all recorded entries
 - **AND** the estimated cost applies the corresponding rates once per response, with cached input counted at the cached rate
 

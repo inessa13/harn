@@ -14,6 +14,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next drafting or implementation reservation uses the new choice. |
+| `/usage` | Registered task topic or General | Show cumulative token usage and estimated cost for the task or the whole service. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
@@ -35,6 +36,12 @@ Verify the API response
 ```
 
 For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
+
+## Check model usage
+
+Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Questions asked with `/ask` enabled count toward the task through its existing Codex session. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
+
+The report counts requests without a task separately. Only General includes their tokens and costs. Available token counts still contribute when rates or other counts are missing. The report lists excluded requests and missing counts by category. A request may have several gaps. Requests still in progress can appear as gaps until the proxy receives their final metrics.
 
 ## Read task titles and forum status
 

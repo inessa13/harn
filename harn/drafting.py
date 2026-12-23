@@ -42,6 +42,7 @@ def codex_command(run: Run | rebase_agent.Turn) -> list[str]:
     command.extend(["--json", "--skip-git-repo-check", "--ignore-user-config", "-m", run.model,
                     "-c", 'model_provider="harn"', "-c", 'model_providers.harn.name="harn"',
                     "-c", 'model_providers.harn.base_url="http://model-proxy:8080/v1"',
+                    "-c", f'model_providers.harn.http_headers.X-Harn-Task-Id="{run.task_id}"',
                     "-c", 'model_providers.harn.wire_api="responses"'])
     if run.resume_thread:
         command.append(run.resume_thread)

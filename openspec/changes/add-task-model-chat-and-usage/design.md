@@ -2,23 +2,22 @@
 
 ## Context
 
-`draft-task-specification` provides durable task revisions, a forum model resolver, a queue for Telegram delivery and an internal Responses API proxy used by Codex. A task question needs a durable model request with its own context and delivery state.
+Codex uses the internal Responses API proxy for task work. Questions sent while `/ask` is enabled resume the draft's Codex session through the same worker queue. Only the proxy sees the provider's final usage for every request.
 
 ## Goals / Non-Goals
 
-- Answer member questions in their task topic using saved task context.
-- Continue delivery after a restart and give a clear outcome for an interrupted provider request.
-- Report cumulative token usage and estimated USD cost for a task and for the service.
+- Attribute responses to tasks across turns and restarts, including questions in an existing session.
+- Report cumulative token counts and estimated USD cost for a task and for the service.
+- Keep question handling unchanged. Accounting covers requests observed since the proxy began recording usage.
 
 ## Decisions
 
-1. **Capture context on acceptance.** In the transaction that accepts the Telegram update ID, save the question, task description, latest revision reference and up to five successful question–answer pairs available from that topic. Read files from the immutable SQLite snapshot, in stable relative-path order. Apply the 64 KiB file-text limit at UTF-8 character boundaries and disclose truncation. If a legacy file cannot be read, identify omitted context in the answer.
-2. **Reserve and deliver independently of drafting.** Save the effective forum model when reserving the question. Submit a non-streaming request through the internal proxy with the recorded model, task context and question. Save the answer and its pending Telegram messages together. Split long answers into ordered text messages that fit the Telegram limit. Recover unsent questions and pending answer delivery. Record a send phase before submitting to the provider so a restart with an uncertain outcome produces a durable retry notice.
-3. **Account at the proxy boundary.** Carry the internal task ID with both Codex and `/ask` requests and associate it with the response when available. Parse terminal events from the SSE stream and the ordinary JSON response for provider response ID, model, service tier and usage. Keep separate persistent SQLite storage for these records. Deduplicate by provider response ID across requests and restarts. Track missing usage when the request reached the upstream boundary but no usable terminal metrics were received. Include unattributed usage in the service totals and expose the attribution gap.
-4. **Persist the estimate at accounting time.** Use OpenAI tariffs for the actual model and service tier, including any applicable input-length bands. Apply the input rate to uncached input, the cache rate to cached input and the output rate to output. Store the estimate with the response so a model change leaves previous amounts intact. Retain available counts for records with missing metrics or rates and surface the gaps in `/usage`. [OpenAI Responses streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events/) [OpenAI API pricing](https://developers.openai.com/api/docs/pricing)
+1. **Attribute requests at the proxy.** Configure the Codex provider with an internal task ID header for every run, including resumed turns. Strip the header before forwarding. Counting at the Telegram or worker level would miss multiple provider calls within a turn.
+2. **Persist one record per response.** Use a separate SQLite volume so the proxy needs no access to the orchestrator database. Create a pending record before forwarding, then fill it from the JSON result or terminal stream event, including incomplete results with usage. A unique provider response ID prevents double counting across restarts. The orchestrator reads task or service totals through the proxy's internal `/usage` endpoint.
+3. **Save the estimate with the response.** Use the actual model, service tier and applicable input-length band. Charge cached input at its own rate, subtract it from total input before pricing uncached tokens and add the output cost. Saving the estimate keeps past costs stable when the selected model or tariffs change. See [OpenAI streaming events](https://developers.openai.com/api/reference/resources/responses/streaming-events/) and [API pricing](https://developers.openai.com/api/docs/pricing).
 
 ## Risks / Trade-offs
 
-- Telegram can accept a message just before its acknowledgement is lost. Resume from the durable delivery position and keep question execution deduplicated even if a reply is delivered twice.
-- An upstream request without a saved answer can still incur charges. The proxy records any observed usage, and harn asks the member to initiate a new request if the answer cannot be recovered.
-- A service estimate is scoped to responses seen by this proxy since accounting was enabled. Missing tariffs, incomplete metrics and missing task identifiers affect coverage.
+- If a stream ends early or rates are unknown, retain available counts and disclose gaps and exclusions in the report.
+- Workers running during an upgrade may omit the task ID. Include unattributed requests only in service totals and report their count.
+- Restoring inconsistent databases can misattribute usage. Preserve the usage volume alongside the orchestrator database and its original task IDs.

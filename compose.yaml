@@ -16,8 +16,11 @@ services:
     command: ["python", "-m", "harn.model_proxy"]
     restart: unless-stopped
     networks: [drafting, implementation, default]
+    volumes:
+      - model-usage:/var/lib/harn-usage
     environment:
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set the project API key}
+      MODEL_USAGE_PATH: /var/lib/harn-usage/usage.db
 
   harn:
     logging: *default-logging
@@ -80,6 +83,7 @@ services:
 
 volumes:
   harn-data:
+  model-usage:
 
 networks:
   drafting:

@@ -25,6 +25,7 @@ from aiogram.types import (
     ReplyParameters,
     Update,
 )
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
 from . import artifact_runs, release_controls, release_runs, releases, status, task_releases, topic_titles
@@ -97,6 +98,22 @@ async def handle_command(
         reply = repository_details(catalog)
     elif command == "help":
         reply = HELP
+    elif command == "usage":
+        params = {}
+        if incoming.thread_id != 1:
+            task = await store.task(incoming.chat_id, incoming.thread_id)
+            if task is None:
+                await store.queue_reply(incoming, "Use /usage in General or a registered task topic.")
+                return
+            params["task_id"] = task.id
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=5)) as session:
+                async with session.get(f"{settings.model_proxy_url}/usage", params=params,
+                                       allow_redirects=False) as response:
+                    response.raise_for_status()
+                    reply = await response.text()
+        except (ClientError, TimeoutError):
+            reply = "Usage is temporarily unavailable. Try /usage again later."
     elif command == "model":
         model = await store.forum_model(incoming.chat_id, settings)
         markup = None

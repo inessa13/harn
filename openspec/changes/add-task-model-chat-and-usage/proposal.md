@@ -2,21 +2,19 @@
 
 ## Why
 
-Members reviewing a draft in Telegram need to ask questions using the task's saved context. The team also needs cumulative model token usage and estimated costs for each task and for the service.
+The team needs to see how many tokens each task consumes and how much the service spends across tasks. A single Codex turn can make several requests, and the model and service tier can vary between responses.
 
 ## What Changes
 
-- Add `/ask <text>` in task topics. Use the registered description, the latest saved revision when the question was accepted and recent questions and answers from that topic.
-- Persist questions and answers across restarts. Recover pending delivery and report requests with an uncertain outcome.
-- Record Codex and `/ask` usage in the model proxy and add `/usage` for task and service totals.
+- Record token counts and estimated USD costs in the model proxy for each Responses API result, including questions in an existing Codex session.
+- Add `/usage` to the forum menu and help. Show task totals in a registered topic and service totals in General, with warnings for missing data.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `task-model-chat` covers scoped task questions, their durable history and answer delivery.
 - `model-usage` covers Responses API accounting and Telegram reports.
 
 ## Impact
 
-This change builds on `draft-task-specification` for saved revisions, forum-level model selection, model reservation and the internal Responses API proxy. It extends Telegram command discovery, the orchestrator database and proxy persistence. The upstream key stays in the proxy.
+Codex workers send the task ID to the internal proxy. The proxy keeps the upstream key, stores usage in a separate SQLite volume and serves totals to the orchestrator. The existing `/ask` workflow and orchestrator schema stay unchanged.

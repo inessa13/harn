@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     implementation_memory_mib: Annotated[int, Field(ge=6)] = 768
     verification_package_projects: frozenset[str] = frozenset()
     worker_image: str = "harn-drafting:local"
+    model_proxy_url: str = "http://model-proxy:8080"
     draft_model: ModelId = DEFAULT_DRAFT_MODEL
     draft_models: Annotated[tuple[ModelId, ...] | None, NoDecode, BeforeValidator(decode_models)] = None
     database_path: Path = Path("data/orchestrator.db")
