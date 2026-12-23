@@ -189,7 +189,11 @@ async def cleanup_one(settings, store):
             publications = (await conn.exec_driver_sql("""
                 SELECT alias,repository,source,pr_number,pr_url FROM publications
                 WHERE task_id=? AND phase='confirmed'
-            """, (job.task_id,))).all()
+                UNION
+                SELECT p.alias,p.repository,p.source,json_extract(v.snapshot,'$.number'),json_extract(v.snapshot,'$.url')
+                FROM publications p JOIN rebases r USING(task_id,alias) JOIN release_previews v USING(token)
+                WHERE p.task_id=? AND r.confirmed=1 AND json_extract(v.snapshot,'$.previous_pr') IS NOT NULL
+            """, (job.task_id, job.task_id))).all()
         if protected:
             await artifact_runs.finish(engine, job.task_id, artifact_runs.PROTECTED, protected=True)
             return True

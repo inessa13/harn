@@ -63,11 +63,16 @@ async def adapters(settings, project):
     raise Blocked("Restore the registered repository in the catalog.")
 
 
-async def inspect(api, project):
-    live = await api.inspect_pull(project.pr_number)
+async def inspect(api, project, *, discover=False):
+    """Only an explicitly discovered open PR can introduce a different head or number."""
+    selected = await api.find_pull_request(project.source, "master", open_only=True) if discover else None
+    number = selected.number if selected else project.pr_number
+    url = selected.url if selected else project.pr_url
+    live = await api.inspect_pull(number)
     pr = live.pr
-    if (pr.repository != Repository.parse(project.repository) or pr.url != project.pr_url
-            or pr.number != project.pr_number):
+    if discover and not selected and pr.state != PullState.MERGED:
+        raise Blocked(f"Open a pull request from {project.source} to master, then retry from /details.")
+    if pr.repository != Repository.parse(project.repository) or pr.url != url or pr.number != number:
         raise Blocked("The PR identity changed. Check the registered repository and PR.")
     if pr.source != project.source:
         raise Blocked("The PR source changed. Restore the registered task branch.")
@@ -75,7 +80,12 @@ async def inspect(api, project):
         raise Blocked("The PR no longer targets master. Restore the destination before retrying.")
     if not full_sha(pr.sha) or not full_sha(live.master):
         raise Blocked("Missing or invalid source or master revision.")
-    if pr.sha != project.sha:
+    if pr.number == project.pr_number and pr.url != project.pr_url:
+        raise Blocked("The recorded PR URL changed. Check the repository and PR.")
+    if selected:
+        if pr.state != PullState.OPEN or pr.sha != selected.sha:
+            raise Blocked("The selected PR changed during lookup. Open /details for a fresh preview.")
+    elif pr.sha != project.sha:
         raise Blocked(f"The PR source changed. Verified: {project.sha}\nPR: {pr.sha}\nReview the new head.")
     return live
 
@@ -98,40 +108,47 @@ async def source_tip(api, source):
 
 async def proposal(settings, project, *, standalone=False, waiting=False, preview=False):
     api, ci = await adapters(settings, project)
-    live = await inspect(api, project)
+    discover = not project.candidate and not project.merge_sha
+    live = await inspect(api, project, discover=discover)
     pr = live.pr
+    external = pr.sha != project.sha
+    replacement = pr.number != project.pr_number
     if pr.state == PullState.OPEN:
-        if project.candidate:
+        if not discover:
             raise Blocked("The saved deployment requires a merged PR. Check the previous deployment.")
         if live.draft:
             raise Blocked("This PR is a draft. Mark it ready for review.")
         if not full_sha(live.destination):
             raise Blocked("Missing or invalid PR destination revision. Check the provider.")
-        for branch, expected in (("master", live.master), (pr.source, project.sha)):
+        for branch, expected in (("master", live.master), (pr.source, pr.sha)):
             tip = await source_tip(api, branch)
             if not full_sha(tip):
                 raise Blocked(f"Git did not return a valid revision for {branch}. Check remote access.")
             if tip != expected:
                 provider = "GitHub" if pr.repository.host == Host.GITHUB else "Bitbucket"
-                label = f"{provider} API" if branch == "master" else "PR and verified head"
+                label = "PR" if external else "PR and verified head"
+                if branch == "master":
+                    label = f"{provider} API"
                 raise Blocked(f"The {branch} branch revisions disagree.\nGit: {tip}\n{label}: {expected}\n"
                               "Wait for the revisions to match.", stage="Checking remote branches")
         if not live.current_base and not await api.ancestor(live.destination, live.master):
             raise Blocked(f"PR destination {live.destination} is not an ancestor of master {live.master}. "
                           "Check for rewritten history.")
-        if standalone and preview:
+        if preview and (standalone or external):
             current, counts = await api.compare(live.master, pr.sha, counts=True)
             live = replace(live, counts=counts)
         else:
             current = await api.ancestor(live.master, pr.sha)
         if not standalone:
-            if current and not live.current_base and not waiting:
-                raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
-            if current and not live.ready and not waiting:
-                raise Blocked("PR is not ready. Check conflicts, branch protection and required checks.")
+            if current and not external and not waiting:
+                if not live.current_base:
+                    raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
+                if not live.ready:
+                    raise Blocked("PR is not ready. Check conflicts, branch protection and required checks.")
             if pr.repository.host == Host.GITHUB:
                 merge_token(settings)
-        action = "rebase" if standalone else ("merge" if current else "update")
+        needs_update = not current or external or replacement
+        action = "rebase" if standalone else ("update" if needs_update else "merge")
         candidate = None
     else:
         if standalone:
@@ -153,41 +170,70 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             included = await api.ancestor(staging["sha"], pr.sha)
     snapshot = dict(action=action, task=project.task_id, alias=project.alias, repository=project.repository,
                     url=pr.url, number=pr.number,
-                    source=pr.source, head=pr.sha, master=live.master, target=pr.target, merge=live.merge,
+                    source=pr.source, head=project.sha, master=live.master, target=pr.target, merge=live.merge,
                     candidate=candidate, staging=staging, warning=not included)
     if pr.state == PullState.OPEN:
         snapshot.update(approval=project.approval, current=current)
+        if external:
+            snapshot["external_head"] = pr.sha
+        if replacement:
+            snapshot["previous_pr"] = dict(number=project.pr_number, url=project.pr_url)
     return snapshot, api, live
 
 
 async def describe(data, settings, live=None):
     older = live and live.pr.state == PullState.OPEN and not live.current_base
     staging = data["staging"]["sha"] if data["staging"] else None
-    shas = (data["head"], data["master"], staging, data["candidate"], live.destination if older else None)
+    external = data.get("external_head")
+    previous = data.get("previous_pr")
+    standalone = data["action"] == "rebase"
+    shas = (data["head"], external, data["master"], staging, data["candidate"], live.destination if older else None)
     revisions = await labels(settings, data["repository"], (sha for sha in shas if sha))
-    if data["action"] == "rebase":
-        lag = f"Old dest: {revisions[live.destination]}\n" if older else ""
-        distance = "behind/ahead unavailable"
+    title = "Confirm rebase" if standalone else "Confirm release"
+    text = f"{title}\n\nTask: #{data['task']}\nService: {data['alias']}\n"
+    if not standalone:
+        text += "Environment: staging\n"
+    if previous:
+        text += f"Previous PR: #{previous['number']} {previous['url']}\n"
+    text += f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
+    if external:
+        text += ("\n⚠️ Branch updated outside harn\n\n"
+                 f"Previously verified: {revisions[data['head']]}\nCurrent branch: {revisions[external]}\n")
+    else:
+        text += f"Verified commit: {revisions[data['head']]}\n"
+    text += f"Current master: {revisions[data['master']]}\n"
+    if older:
+        prefix = "Old dest" if standalone else "PR reports an older destination"
+        text += f"{prefix}: {revisions[live.destination]}\n"
+    if staging:
+        text += f"Current staging: {revisions[staging]}\n"
+    if standalone or external:
         if live and live.counts is not None:
             behind, ahead = live.counts
-            distance = f"{behind} behind / {ahead} ahead"
-        plan = ("Already current. No update or tests needed." if data["current"] else
-                "Replay onto master, resolve conflicts, run saved tests and update this PR on success.")
-        return (f"Confirm rebase\n\nTask: #{data['task']}\nService: {data['alias']}\n"
-                f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-                f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n{lag}{distance}\n\n"
-                f"{plan} No merge or deployment will occur.")
-    lag = f"PR reports an older destination: {revisions[live.destination]}\n" if older else ""
-    text = (f"Confirm release\n\nTask: #{data['task']}\nService: {data['alias']}\nEnvironment: staging\n"
-            f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
-            f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n"
-            f"{lag}Current staging: {revisions[staging]}\n\n")
-    if data["action"] == "merge":
-        text += "Merge the pull request and deploy the resulting merge commit to staging."
-    elif data["action"] == "update":
-        text += ("Rebase onto master, run saved tests and update this PR on success. "
-                 "A clean replay continues automatically to merge and staging deployment. "
-                 "Any conflict requires fresh release confirmation after resolution.")
+            text += f"{behind} behind / {ahead} ahead\n"
+        elif standalone:
+            text += "behind/ahead unavailable\n"
+    text += "\n"
+    if data["action"] in ("rebase", "update", "merge"):
+        steps = []
+        if not data["current"]:
+            steps.extend(("Rebase onto master and resolve any conflicts", "Run saved tests",
+                          "Push the verified commit to the task branch"))
+        elif external:
+            text += "Branch is already up to date.\n\n"
+            steps.extend(("Run saved tests", f"Mark {revisions[external]} as verified"))
+        elif standalone:
+            text += "Already current. No branch update or tests needed.\n\n"
+        if previous:
+            steps.append(f"Use PR #{data['number']} for this task")
+        if not standalone:
+            steps.extend(("Merge into master after required checks pass", "Deploy the merge commit to staging"))
+        if steps:
+            text += "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
+        if standalone:
+            return text.rstrip() + "\n\nUse Release when ready to merge and deploy."
+        if not data["current"]:
+            text += "\n\nAny conflict requires fresh release confirmation after resolution."
     elif data["action"] == "retry":
         text += f"Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
@@ -205,7 +251,8 @@ def confirmation(token, standalone=False):
 
 
 def compare(expected, observed):
-    for field, label in (("master", "Master"), ("head", "Verified head"), ("staging", "Staging"),
+    for field, label in (("master", "Master"), ("head", "Verified head"),
+                         ("external_head", "Task branch"), ("number", "Pull request"), ("staging", "Staging"),
                          ("approval", "Approval"), ("action", "Release plan"), ("candidate", "Deployment commit")):
         before, after = expected.get(field), observed.get(field)
         if before == after:
@@ -228,6 +275,7 @@ def diagnostic(exc):
         return "The project catalog is unavailable. Check catalog access or wait for recovery."
     if isinstance(exc, ProviderError):
         remedy = {
+            Failure.AMBIGUOUS: "Keep only one open PR from the task branch to master.",
             Failure.CREDENTIALS: "Ask an operator to configure provider credentials.",
             Failure.DENIED: "Ask an operator to check repository access.",
             Failure.THROTTLED: "Wait for the rate limit to reset.",

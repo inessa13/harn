@@ -102,7 +102,10 @@ async def claim(store, msg, source, data):
             standalone = snapshot["action"] == "rebase"
         else:
             project = (await conn.exec_driver_sql("""
-                SELECT p.task_id,p.alias,p.pr_number FROM publications p JOIN tasks t ON t.id=p.task_id
+                SELECT p.task_id,p.alias,COALESCE((
+                    SELECT json_extract(v.snapshot,'$.number') FROM rebases r JOIN release_previews v USING(token)
+                    WHERE r.task_id=p.task_id AND r.alias=p.alias AND r.confirmed=1 ORDER BY r.rowid DESC LIMIT 1
+                ),p.pr_number) FROM publications p JOIN tasks t ON t.id=p.task_id
                 WHERE p.rowid=? AND t.chat_id=? AND t.thread_id=? AND p.phase='confirmed'
             """, (key, chat, thread))).first()
             if not project:

@@ -1,5 +1,6 @@
 import asyncio
 import fcntl
+import json
 import logging
 from dataclasses import replace
 from functools import partial
@@ -69,7 +70,8 @@ def model_callback(model: str) -> str:
 async def service_labels(settings, project):
     shas = {project.sha, project.candidate}
     if project.rebase and not project.broken:
-        shas.update((project.rebase.master, project.rebase.candidate))
+        shas.update((project.rebase.master, project.rebase.candidate,
+                     json.loads(project.rebase.snapshot).get("external_head")))
     return await labels(settings, project.repository, shas - {None})
 
 
@@ -174,13 +176,18 @@ async def handle_command(
                 if command == "details":
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
-                        reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number}\nVerified commit: {revision[p.sha]}"
+                        reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number} {p.pr_url}\nVerified commit: {revision[p.sha]}"
                         if p.candidate:
                             reply += f"\nDeployment commit: {revision[p.candidate]}"
                         if p.broken:
                             reply += "\nInconsistent verification history. Contact an operator."
                         elif p.rebase:
                             r = p.rebase
+                            info = json.loads(r.snapshot)
+                            if "previous_pr" in info and not r.confirmed:
+                                reply += f"\nSelected PR: #{info['number']} {info['url']}"
+                            if "external_head" in info:
+                                reply += f"\nBranch updated outside harn: {revision[info['external_head']]}"
                             reply += f"\nRebase: {r.phase} · master {revision[r.master]}"
                             if r.candidate and not r.confirmed:
                                 reply += f"\nCandidate: {revision[r.candidate]}"

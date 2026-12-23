@@ -81,6 +81,8 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
         services = await releases.published(conn, row.task_id)
         info = json.loads(row.snapshot)
         message = f"Rebase · {phase}\nPR #{info['number']} {info['url']}\nPrevious head: {row.head}"
+        if "external_head" in info:
+            message += f"\nExternal head: {info['external_head']}"
         if result.candidate:
             message += f"\n{'Verified commit' if result.confirmed else 'Candidate'}: {result.candidate}"
         check = (
@@ -92,16 +94,18 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
                 message += f" (exit {check.exit_code})"
         if phase == "FAILED":
             action = "Rebase" if info["action"] == "rebase" else "Release"
-            stage = "Preparing replay"
+            stage = "Checking task branch" if info["current"] else "Preparing replay"
             if result.confirmed:
                 stage = "Checking merge readiness"
             elif check and check.state == "failed":
                 stage = "Running saved tests"
             elif check:
-                stage = "Checking and pushing the verified branch"
+                stage = "Checking verified commit" if info["current"] else "Checking and pushing the verified branch"
             elif result.conflicted:
                 stage = "Resolving conflicts"
             effect = "Branch updated." if result.confirmed else "No branch update completed."
+            if info["current"]:
+                effect = "Verified commit accepted." if result.confirmed else "No new commit accepted."
             message += f"\n{action} failed · Stage: {stage}\n{effect} No merge or deployment started."
         if result.conflicted and phase == "DONE":
             for turn in await conn.exec_driver_sql(
@@ -156,6 +160,14 @@ async def checked_project(store, row):
         return p
 
 
+def merge_snapshot(data, candidate):
+    """After confirmation the projected publication already includes both changes."""
+    data.pop("external_head", None)
+    data.pop("previous_pr", None)
+    data.update(head=candidate, action="merge", current=True)
+    return data
+
+
 async def validate(settings, store, row):
     if row.user_id not in settings.allowed_user_ids:
         raise Blocked("Requester is no longer authorized.")
@@ -165,15 +177,21 @@ async def validate(settings, store, row):
         settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed
     )
     if row.confirmed:
-        data.update(head=row.candidate, action="merge", current=True)
+        merge_snapshot(data, row.candidate)
     release.compare(data, fresh)
     return p, api, live
 
 
 async def prepare(settings, store, row):
     p, _, _ = await validate(settings, store, row)
-    if json.loads(row.snapshot)["current"]:
-        await stop(store, row, "Already current with master. No update or check needed.", "DONE")
+    data = json.loads(row.snapshot)
+    source = data.get("external_head", row.head)
+    if data["current"] and source == row.head:
+        if "previous_pr" in data:
+            async with store.engine.begin() as conn:
+                await journal.move(conn, row, "UPDATED", confirmed=1, candidate=source, remote_tip=source, pr_tip=source)
+        else:
+            await stop(store, row, "Already current with master. No update or check needed.", "DONE")
         return
     async with store.engine.connect() as conn:
         saved = await inputs(conn, row, p)
@@ -192,16 +210,16 @@ async def prepare(settings, store, row):
         candidate = None
     else:
         candidate, context = await asyncio.to_thread(
-            rebase_git.replay, settings.workspace_root, row, Repository.parse(p.repository), solutions
+            rebase_git.replay, settings.workspace_root, row, Repository.parse(p.repository), solutions, source_sha=source
         )
+        if (candidate == source) != data["current"]:
+            raise Blocked("Git ancestry differs from the confirmed preview.")
     if context:
         await asyncio.to_thread(rebase_git.prepare_context, settings.workspace_root, row.token, context, files)
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if context:
             await rebase_agent.enqueue(conn, row, json.dumps(context), settings)
-        elif candidate == row.head:
-            raise Blocked("Git ancestry differs from the confirmed preview.")
         elif await journal.move(conn, row, "VERIFYING", candidate=candidate):
             await conn.exec_driver_sql(
                 """
@@ -212,9 +230,14 @@ async def prepare(settings, store, row):
 
 
 async def send(settings, store, row):
+    data = json.loads(row.snapshot)
+    source = data.get("external_head", row.head)
+    if (source == row.candidate) != data["current"]:
+        raise Blocked("Candidate differs from the confirmed update plan.")
     with TemporaryDirectory() as temp:
         bare = Path(temp) / "trusted.git"
-        await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare)
+        if not data["current"]:
+            await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare)
         p, _, _ = await validate(settings, store, row)
         async with store.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -230,6 +253,9 @@ async def send(settings, store, row):
                 )
             ).first():
                 raise Blocked("No matching successful rebase check.")
+            if data["current"]:
+                await journal.move(conn, row, "UPDATED", confirmed=1, remote_tip=source, pr_tip=source)
+                return
             if not await journal.move(conn, row, "PUSHING"):
                 return
         try:
@@ -239,7 +265,7 @@ async def send(settings, store, row):
                 Repository.parse(p.repository),
                 f"{row.candidate}:refs/heads/ai/task-{row.task_id}",
                 settings.github_git_token_path,
-                lease=(row.task_id, row.head),
+                lease=(row.task_id, source),
             )
         except PushRejected as exc:
             async with store.engine.begin() as conn:
@@ -282,11 +308,13 @@ async def updated(settings, store, row):
             if row.conflicted and data["action"] == "update"
             else "PR updated. Choose Release when ready."
         )
+        if data["current"]:
+            text = "Verified commit accepted. Choose Release when ready."
         p = await checked_project(store, row)
         api, _ = await release.adapters(settings, p)
         live = await release.inspect(api, p)
         if live.master != row.master or live.pr.state != PullState.OPEN:
-            text = "PR updated but master or PR state changed. Review /details before release."
+            text = "Master or PR state changed. Review /details before release."
         preview = None
         if (
             row.conflicted
@@ -309,8 +337,8 @@ async def updated(settings, store, row):
                 raise Blocked(f"PR destination {live.destination} has not refreshed to master {live.master}. Wait for refresh.")
             raise Blocked("Provider checks still block merge. Review checks and confirm again.")
         return
-    data.update(head=row.candidate, action="merge", current=True)
-    await stop(store, row, "Clean rebase verified. Continuing release.", "DONE", data)
+    reason = "Verified commit accepted." if data["current"] else "Clean rebase verified."
+    await stop(store, row, reason + " Continuing release.", "DONE", merge_snapshot(data, row.candidate))
 
 
 async def drive(settings, store, row):
@@ -346,7 +374,7 @@ async def drive(settings, store, row):
                             result,
                             f"{action} · PR #{info['number']} · Stage: Checking push outcome\n"
                             f"{UNKNOWN} No merge or deployment started.\n"
-                            f"Expected: {row.head}\nCandidate: {row.candidate}",
+                            f"Expected: {info.get('external_head', row.head)}\nCandidate: {row.candidate}",
                         )
         else:
             reason = release.diagnostic(exc)

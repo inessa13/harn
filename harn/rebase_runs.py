@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+from .git_urls import Host, Repository
 from .interfaces import full_sha
 
 
@@ -38,6 +39,35 @@ async def migrate(conn):
     """)
 
 
+def matches_pull(project, data):
+    """Link a replacement to the prior PR without rewriting publication evidence."""
+    prior = dict(number=project.pr_number, url=project.pr_url)
+    number, url = data.get("number"), data.get("url")
+    if "previous_pr" not in data:
+        return number == project.pr_number and url == project.pr_url
+    repo = Repository.parse(project.repository)
+    path = "pull" if repo.host == Host.GITHUB else "pull-requests"
+    return (
+        data["previous_pr"] == prior
+        and type(number) is int and number > 0
+        and number != project.pr_number
+        and isinstance(url, str) and url.lower() == f"https://{repo.host}/{repo.path}/{path}/{number}"
+        and data.get("target") == "master"
+    )
+
+
+def verified_update(row, data):
+    source = data.get("external_head", row.head)
+    if not full_sha(source) or ("external_head" in data and source == row.head):
+        return False
+    if "current" in data and (row.candidate == source) != data["current"]:
+        return False
+    if data.get("current") and source == row.head:
+        # A replacement PR can reuse the exact verified revision.
+        return "previous_pr" in data and row.checked is None and not row.conflicted
+    return row.tested == row.candidate and row.checked == "passed" and row.exit_code == 0 and not row.failure
+
+
 async def project(conn, publication, implementation):
     history = (
         await conn.exec_driver_sql(
@@ -67,18 +97,14 @@ async def project(conn, publication, implementation):
             or not full_sha(r.candidate)
             or r.candidate != r.remote_tip
             or r.candidate != r.pr_tip
-            or r.tested != r.candidate
-            or r.checked != "passed"
-            or r.exit_code != 0
-            or r.failure
+            or not matches_pull(p, data)
+            or not verified_update(r, data)
             or any(
                 data.get(k) != v
                 for k, v in (
                     ("task", p.task_id),
                     ("alias", p.alias),
                     ("repository", p.repository),
-                    ("number", p.pr_number),
-                    ("url", p.pr_url),
                     ("source", p.source),
                     ("approval", p.approval),
                     ("head", p.sha),
@@ -89,6 +115,7 @@ async def project(conn, publication, implementation):
             p.broken = True
             break
         p.sha = r.candidate
+        p.pr_number, p.pr_url = data["number"], data["url"]
     return p
 
 
