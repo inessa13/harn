@@ -134,7 +134,7 @@ async def details(conn, task_id):
     return "\n".join(["Publication", *lines]) if lines else None
 
 
-async def outcome(conn, task_id, attempt, error=None):
+async def outcome(conn, task_id, attempt, error=None, verification_summary=None):
     rows = (await conn.exec_driver_sql(
         "SELECT alias,phase,pr_url FROM publications WHERE task_id=? ORDER BY rowid", (task_id,))).all()
     if error:
@@ -150,7 +150,7 @@ async def outcome(conn, task_id, attempt, error=None):
         state, failure = "DONE", None
         run_id = (await conn.exec_driver_sql(
             "SELECT implementation_id FROM publication_batches WHERE task_id=?", (task_id,))).scalar_one()
-        summary = await verification_runs.details(conn, run_id)
+        summary = verification_summary or await verification_runs.details(conn, run_id)
     links = "".join(f"\n{r.alias}: {r.pr_url}" for r in rows if r.pr_url)
     await conn.exec_driver_sql("UPDATE tasks SET state=?,latest_failure=? WHERE id=?", (state, failure, task_id))
     await conn.exec_driver_sql("UPDATE publication_batches SET state=?,token=NULL WHERE task_id=?",
@@ -175,9 +175,10 @@ async def retry(conn, task_id):
 
 
 class PublicationQueue:
-    def __init__(self, engine: AsyncEngine, provider_for: Callable[[Repository], GitProvider]):
+    def __init__(self, engine: AsyncEngine, provider_for: Callable[[Repository], GitProvider], settings=None):
         self.engine = engine
         self.provider_for = provider_for
+        self.settings = settings
 
     async def recover(self):
         """Only the process holding the publisher lock may reclaim interrupted batches."""
@@ -223,6 +224,16 @@ class PublicationQueue:
                 raise PublicationError(project.alias, "journal", "Stale publication claim.")
 
     async def finish(self, batch, error=None):
+        summary = None
+        if not error and self.settings is not None:
+            async with self.engine.connect() as conn:
+                context = (await conn.exec_driver_sql("""
+                    SELECT b.implementation_id,t.projects FROM publication_batches b JOIN tasks t ON t.id=b.task_id
+                    WHERE b.task_id=? AND b.token=? AND b.state='active' AND t.state='PUBLISHING'
+                """, (batch.task_id, batch.token))).first()
+                if context:
+                    summary = await verification_runs.details(conn, context.implementation_id,
+                                                              self.settings, json.loads(context.projects))
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             current = (await conn.exec_driver_sql("""
@@ -236,4 +247,4 @@ class PublicationQueue:
                     await bind(conn, current, self.provider_for)
                 except PublicationError as exc:
                     error = exc
-            await outcome(conn, batch.task_id, current.attempt, error)
+            await outcome(conn, batch.task_id, current.attempt, error, summary)

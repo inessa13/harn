@@ -123,17 +123,19 @@ class RecordingQueue:
                     UPDATE spec_recordings SET commit_sha = ?, commit_url = ? WHERE task_id = ? AND revision = ?
                 """, (sha, url, *job.key))
                 state, failure, kind = "IMPLEMENTING", None, "recording_success"
-                reply = f"Task #{job.task_id} · IMPLEMENTING\nRevision v{job.revision} recorded.\n{sha}\n{url}"
+                reply = f"Task #{job.task_id} · IMPLEMENTING\nRevision v{job.revision} recorded.\n{sha[:7]}"
+                markup = json.dumps(dict(inline_keyboard=[[dict(text="View specification commit", url=url)]]))
             else:
                 state, kind = "FAILED", f"recording_failure:{job.attempt}"
                 failure = json.dumps({"stage": "RECORDING_SPEC", "reason": error})
                 reply = (f"Task #{job.task_id} failed during RECORDING_SPEC (v{job.revision}): {error}\n"
                          "Use /retry in this topic after correcting the cause.")
+                markup = None
             await conn.exec_driver_sql(
                 "UPDATE tasks SET state = ?, latest_failure = ? WHERE id = ?", (state, failure, job.task_id)
             )
             await conn.exec_driver_sql("""
-                INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)
-            """, (job.run_id, kind, reply))
+                INSERT INTO draft_events(run_id, kind, reply, markup) VALUES (?, ?, ?, ?)
+            """, (job.run_id, kind, reply, markup))
             if commit is not None and not await enqueue_implementation(conn, job.task_id):
                 raise RuntimeError("Could not schedule the confirmed approval.")

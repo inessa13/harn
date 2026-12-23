@@ -215,8 +215,10 @@ async def test_upgrade_zip_delivery(settings, store, open_store, db_path, bot, d
             (2, "ready", "Legacy review", data, digest, key),
         ])
         db.execute("INSERT INTO draft_approvals(task_id, revision, sha256, user_id) VALUES(2, 1, ?, 7)", (digest,))
-        db.execute("INSERT INTO draft_events VALUES (1, 'ready', 'summary', 'Legacy review', 800, NULL)")
-        db.execute("INSERT INTO draft_events VALUES (2, 'ready', 'snapshot', 'Legacy ZIP', ?, ?)",
+        db.execute("INSERT INTO draft_events(id,run_id,kind,reply,message_id,next_attempt_at) "
+                   "VALUES (1, 'ready', 'summary', 'Legacy review', 800, NULL)")
+        db.execute("INSERT INTO draft_events(id,run_id,kind,reply,message_id,next_attempt_at) "
+                   "VALUES (2, 'ready', 'snapshot', 'Legacy ZIP', ?, ?)",
                    (801, None) if delivered else (None, 0))
 
     for _ in range(2):

@@ -167,7 +167,7 @@ async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
     for alias, head in heads.items():
         assert head == git(root / "repos" / alias, "rev-parse", "HEAD").decode().strip()
         assert (head == run.bases[alias]["sha"]) == (alias not in changed)
-        assert head in task_details(task)
+        assert head[:7] in task_details(task) and head not in task_details(task)
 
 
 @pytest.mark.parametrize("failure, reason", [

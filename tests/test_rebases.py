@@ -6,7 +6,7 @@ import os
 import sqlite3
 from dataclasses import replace
 from time import time
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import docker
@@ -550,7 +550,7 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     await handle_update(event(1900, "/details", thread_id=TOPIC), settings, store)
     await deliver_one(bot, store)
     details = bot.send_message.await_args.kwargs
-    assert "Verified commit: " + host.p.sha in details["text"]
+    assert f"Verified commit: {host.p.sha[:7]}\n" in details["text"]
     rebase = details["reply_markup"].inline_keyboard[0][0]
     await handle_update(release_event(1901, rebase.callback_data, details["reply_markup"].inline_keyboard), settings, store, bot)
     bot.send_message.return_value = event(801).message
@@ -568,6 +568,8 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     await turn(store, settings, resolution)
     await rebases.poll(settings, store)
     checked = await verify(store)
+    tags = AsyncMock(return_value={checked.sha: "v2.0.0"})
+    monkeypatch.setattr("harn.git_providers.GitHub.version_tags", tags)
     for _ in range(3):
         await rebases.poll(settings, store)
     assert (await status(store, key)).phase == "DONE" and not host.merges
@@ -582,13 +584,31 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     notice = bot.send_message.await_args.kwargs
     report, preview = notice["text"].split("\n\nConfirm release\n\n")
     assert checked.sha in report and "Keep both" in report
-    assert f"Verified commit: {checked.sha[:7]}\n" in preview
+    assert f"Verified commit: v2.0.0 ({checked.sha[:7]})\n" in preview
     assert f"Current master: {host.master[:7]}\nCurrent staging: {host.master[:7]}\n" in preview
     confirm, cancel = notice["reply_markup"].inline_keyboard[0]
     await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)
     await handle_update(release_event(2001, confirm.callback_data, [[confirm, cancel]], message_id=802), settings, store, bot)
     await task_releases.check_releases(settings, store)
     assert host.merges == [checked.sha] and len(host.pushes) == 1
+
+
+async def test_failed_release_labels_verified_head_after_rebase(store, settings, tmp_path, monkeypatch):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    token = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    checked = await verify(store)
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "DONE"
+    tags = AsyncMock(return_value={host.p.sha: "v1.0.0", checked.sha: "v1.1.0"})
+    monkeypatch.setattr("harn.git_providers.GitHub.version_tags", tags)
+    settings.allowed_user_ids = frozenset()
+    await task_releases.check_releases(settings, store)
+    with sqlite3.connect(settings.database_path) as db:
+        report, = db.execute("SELECT reply FROM release_events WHERE reply LIKE '%Release failed%'").fetchone()
+    assert f"Commit: v1.1.0 ({checked.sha[:7]})" in report and "v1.0.0" not in report
+    assert "Branch updated" in report and not host.merges and not host.deployments
 
 
 @pytest.mark.parametrize("change", ["authorization", "staging", "checks", "destination"])

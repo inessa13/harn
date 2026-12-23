@@ -41,6 +41,7 @@ from .interfaces import Delivery, ProviderError
 from .intake import IncomingMessage, InvalidRequest, TaskRequest, has_repos_header
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
+from .revision_labels import labels
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -65,11 +66,19 @@ def model_callback(model: str) -> str:
     return "model:" + sha256(model.encode("utf-8")).hexdigest()[:32]
 
 
+async def service_labels(settings, project):
+    shas = {project.sha, project.candidate}
+    if project.rebase and not project.broken:
+        shas.update((project.rebase.master, project.rebase.candidate))
+    return await labels(settings, project.repository, shas - {None})
+
+
 async def handle_command(
     incoming: IncomingMessage, settings: Settings, store: Store, bot: Bot | None, message_id: int
 ) -> None:
     token, *arguments = incoming.text.split()
     command, addressed, username = token[1:].partition("@")
+    markup = None
     if addressed:
         bot_username = (await bot.me()).username if bot else None
         if not bot_username or username.casefold() != bot_username.casefold():
@@ -146,7 +155,8 @@ async def handle_command(
         await artifact_runs.request(store.engine, incoming)
         return
     else:
-        task = await store.task(incoming.chat_id, incoming.thread_id)
+        task = await store.task(incoming.chat_id, incoming.thread_id,
+                                settings=settings if command == "details" else None)
         if task is None:
             reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
         elif command == "status":
@@ -155,23 +165,25 @@ async def handle_command(
                 reply += f"\nArtifact cleanup: {task.artifact_state}."
         else:
             reply = task_details(task)
+            markup = release_runs.markup([], spec_url=task.spec_url, artifact_links=task.artifact_links or ())
         if task and task.state == "DONE":
             async with store.engine.connect() as conn:
                 services = await release_runs.published(conn, task.id)
             if services:
                 reply += "\n" + release_runs.progress(services)
                 if command == "details":
-                    for p in services:
-                        reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number}\nVerified commit: {p.sha}"
+                    revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
+                    for p, revision in zip(services, revisions):
+                        reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number}\nVerified commit: {revision[p.sha]}"
                         if p.candidate:
-                            reply += f"\nDeployment commit: {p.candidate}"
+                            reply += f"\nDeployment commit: {revision[p.candidate]}"
                         if p.broken:
                             reply += "\nInconsistent verification history. Contact an operator."
                         elif p.rebase:
                             r = p.rebase
-                            reply += f"\nRebase: {r.phase} · master {r.master}"
+                            reply += f"\nRebase: {r.phase} · master {revision[r.master]}"
                             if r.candidate and not r.confirmed:
-                                reply += f"\nCandidate: {r.candidate}"
+                                reply += f"\nCandidate: {revision[r.candidate]}"
                             if r.checked:
                                 reply += f"\nRebase check: {r.checked}"
                                 if r.exit_code is not None:
@@ -187,9 +199,8 @@ async def handle_command(
                             reply += f"\n{p.run_url}"
                         if p.reason:
                             reply += f"\n{p.reason}"
-                    await store.queue_reply(incoming, reply, markup=release_runs.markup(services))
-                    return
-    await store.queue_reply(incoming, reply)
+                    markup = release_runs.markup(services, spec_url=task.spec_url, artifact_links=task.artifact_links or ())
+    await store.queue_reply(incoming, reply, markup=markup)
 
 
 async def show_revision(client: Bot, store: Store, message: Message, data: str) -> None:

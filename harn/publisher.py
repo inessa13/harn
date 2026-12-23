@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 
 async def run_publications(settings, store):
     providers = partial(provider_for, settings=settings)
-    queue = PublicationQueue(store.engine, providers)
+    queue = PublicationQueue(store.engine, providers, settings)
     git = PublicationGit(settings)
     path = settings.database_path
     with path.with_name(path.name + ".publish.lock").open("a") as lock:

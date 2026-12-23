@@ -173,6 +173,8 @@ Follow **View deployment**. A success reports the deployed SHA and updated progr
 
 History pages show ten entries in UTC including manual deployments. **Current** marks the latest success. Page and rollback buttons from history respect the current topic scope. Standalone `/rollback project [SHA]` still works for any available project. Both operations share an exclusive staging reservation across tasks and aliases.
 
+Application revisions display a verified version tag alongside the seven-character commit ID, for example `v1.2.3 (abc1234)`. Untagged revisions and revisions whose tag cannot be verified display only `abc1234`. Publication conflicts show the full expected and observed SHAs for diagnosis. A rollback button selects the exact deployed commit. The standalone command accepts a commit SHA or a sufficiently long, unambiguous prefix.
+
 ## Verify approval in a test forum
 
 For the Compose commands, live proxy probe and controlled delivery restart on the test server, see the [test server guide](staging.md).

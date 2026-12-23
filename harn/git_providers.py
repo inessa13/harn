@@ -3,6 +3,7 @@
 import asyncio
 import re
 from abc import ABC, abstractmethod
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -11,6 +12,10 @@ from .git_transport import Branch, lookup_branch
 from .git_urls import Host, Repository
 from .interfaces import Failure, GitProvider, Inspection, ProviderError, PullRequest, PullState, full_sha
 from .provider_http import api_client, next_page, request
+from .versions import stable_version
+
+TAG_OPERATION = "version tags"
+TAG_PAGES = 10
 
 
 def merge_token(settings):
@@ -66,6 +71,75 @@ class HostedRepository(ABC):
     @property
     def root(self):
         return self.collection.rsplit("/", 1)[0]
+
+    async def version_tags(self, shas):
+        """Return the highest exact version tag for each matched SHA, or raise on incomplete evidence."""
+        host = self.repository.host
+        github = host == Host.GITHUB
+        path = f"{self.root}/{'tags' if github else 'refs/tags'}"
+        params = {"per_page" if github else "pagelen": 100}
+        found = {}
+        async with api_client(host, TAG_OPERATION, self.settings, self.transport) as client:
+            try:
+                for _ in range(TAG_PAGES):
+                    response = await request(client, host, TAG_OPERATION, path, params=params)
+                    data = response.json()
+                    entries = data if github else data["values"]
+                    if not isinstance(entries, list):
+                        raise ValueError
+                    for entry in entries:
+                        tag = entry["name"]
+                        if not isinstance(tag, str):
+                            raise ValueError
+                        version = stable_version(tag[1:]) if tag.startswith("v") else None
+                        if version is None:
+                            continue
+                        target = entry["commit"]["sha"] if github else entry["target"]["hash"]
+                        if not full_sha(target):
+                            raise ValueError
+                        if target not in shas or (target in found and found[target][0] >= version):
+                            continue
+                        if github:
+                            resolved = await self._github_tag_commit(client, tag)
+                            if resolved is None:
+                                continue
+                            if resolved != target:
+                                raise ValueError
+                        elif entry["target"]["type"] != "commit":
+                            continue
+                        found[target] = (version, tag)
+                    link = response.links.get("next", {}).get("url") if github else data.get("next")
+                    if link is None:
+                        return {sha: tag for sha, (_, tag) in found.items()}
+                    if github and re.fullmatch(r"/repositories/[0-9]+/tags", urlsplit(link).path):
+                        link = urlsplit(link)._replace(path=path).geturl()
+                    params["page"] = next_page(response, link)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                raise ProviderError(host, TAG_OPERATION, Failure.MALFORMED) from None
+        raise ProviderError(host, TAG_OPERATION, Failure.TRANSPORT)
+
+    async def _github_tag_commit(self, client, tag):
+        host = self.repository.host
+        path = f"{self.root}/git/ref/tags/{tag}"
+        data = (await request(client, host, TAG_OPERATION, path)).json()
+        if data["ref"] != f"refs/tags/{tag}":
+            raise ValueError
+        target = data["object"]
+        for _ in range(8):
+            sha, kind = target["sha"], target["type"]
+            if not full_sha(sha):
+                raise ValueError
+            if kind == "commit":
+                return sha
+            if kind in ("blob", "tree"):
+                return None
+            if kind != "tag":
+                raise ValueError
+            data = (await request(client, host, TAG_OPERATION, f"{self.root}/git/tags/{sha}")).json()
+            if data["sha"] != sha:
+                raise ValueError
+            target = data["object"]
+        raise ValueError
 
     async def _read(self, path):
         host = self.repository.host

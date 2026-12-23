@@ -12,6 +12,7 @@ from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_result, session_rollout
 from .implementation import ImplementationError, parse_implementation, restore_change
 from .interfaces import RuntimeRunner
+from .revision_labels import project_labels
 from .revisions import RevisionError, approved_files, capture
 
 
@@ -204,13 +205,15 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         result = draft_result(output, implementing=run.implementing, asking=run.asking)
         if run.implementing:
             heads = None
+            labels = None
             if "requirement" not in result:
                 heads = await asyncio.to_thread(runtime.inspect_heads, run)
                 changed = any(sha != run.bases[alias]["sha"] for alias, sha in heads.items())
                 if changed != ("changes" in result):
                     raise DraftError("The implementation report disagrees with the local commits. "
                                      "Explain existing coverage if all projects are unchanged.")
-            await queue.finish(run, result=result, heads=heads)
+                labels = await project_labels(settings, {alias: base["url"] for alias, base in run.bases.items()}, heads)
+            await queue.finish(run, result=result, heads=heads, labels=labels)
         elif "summary" in result:
             await publish_review(settings, queue, run.run_id, run.task_id, result)
         else:

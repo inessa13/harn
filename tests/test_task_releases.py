@@ -47,6 +47,7 @@ class Service(Remote):
         self.lose = False
         self.wrong_sha = False
         self.count_requests = 0
+        self.tags = {}
         self.transport = httpx.MockTransport(self)
 
     def pull(self):
@@ -60,6 +61,13 @@ class Service(Remote):
 
     def __call__(self, req):
         path = req.url.path
+        if path.endswith("/tags"):
+            entries = [dict(name=tag, commit=dict(sha=sha)) if self.github else
+                       dict(name=tag, target=dict(type="commit", hash=sha)) for tag, sha in self.tags.items()]
+            return httpx.Response(200, json=entries if self.github else dict(values=entries))
+        if "/git/ref/tags/" in path:
+            tag = path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=dict(ref=f"refs/tags/{tag}", object=dict(type="commit", sha=self.tags[tag])))
         if "/pulls/" in path or "/pullrequests/" in path or path.endswith("/branches/master") or path.endswith("/" + C):
             response = super().__call__(req)
             if req.method != "GET" and self.status in (200, 202):
@@ -160,6 +168,7 @@ async def services(store, settings, tmp_path, db_path, monkeypatch):
     monkeypatch.setattr(releases, "load_catalog", lambda _, fresh: CATALOG)
     transports = {s.repo: s.transport for s in hosts.values()}
     monkeypatch.setattr(releases, "provider_for", lambda r, s: provider_for(r, s, transport=transports[r]))
+    monkeypatch.setattr("harn.revision_labels.provider_for", lambda r, s: provider_for(r, s, transport=transports[r]))
     monkeypatch.setattr(releases, "Deployments", lambda r, s: Deployments(r, s, transports[r]))
     return hosts["api"], hosts["ui"]
 
@@ -184,7 +193,9 @@ async def test_identical_rebase_preview(store, settings, services, index):
 @pytest.mark.parametrize("index", [0, 1])
 async def test_optional_counts_and_full_rebase_revisions(store, settings, services, index):
     svc = services[index]
+    svc.tags["v2.0.0"] = A
     text, token = await preview(store, settings, svc, action="b")
+    assert f"Current master: v2.0.0 ({A[:7]})" in text and A not in text
     assert "behind/ahead unavailable" in text and "Old dest" not in text
     assert "Already current" in text
     saved = json.loads((await release_runs.pending(store, actor, token)).snapshot)
@@ -209,8 +220,11 @@ async def start(store, settings, svc, update=500):
 async def test_restart_retry(store, settings, services, open_store, db_path):
     gh, bb = services
     gh.merged, gh.tip = True, D
+    gh.tags["v1.2.3"] = D
     text, key = await preview(store, settings, gh)
-    assert text.endswith(f"Already merged. Deploy current master at {D[:7]}, including later changes. No merge will occur.")
+    assert text.endswith(f"Already merged. Deploy current master at v1.2.3 ({D[:7]}), including later changes. No merge will occur.")
+    assert D not in text
+    gh.tags["v1.2.4"] = D
     await releases.callback(settings, store, actor, "c", key)
     bb.status = 202
     await start(store, settings, bb, 501)
@@ -234,11 +248,14 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
     await releases.check_releases(settings, store)
     await releases.check_releases(settings, store)
     assert bb.dispatches == [C, C] and len(bb.writes) == 1
-    assert (await store.task(-42, TOPIC)).state == "DONE"
+    task = await store.task(-42, TOPIC)
+    assert task.state == "DONE" and task.artifact_state == "pending" and task.artifact_links == []
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT count(*) FROM release_events").fetchone() == (7,)
         assert db.execute("SELECT target FROM publications WHERE alias='api'").fetchone() == ("develop",)
         assert db.execute("SELECT count(*) FROM release_attempts WHERE state='RELEASED'").fetchone() == (2,)
+        [gh_notice] = db.execute("SELECT reply FROM release_events WHERE reply LIKE '%Released%Service: api%'").fetchone()
+        assert f"v1.2.4 ({D[:7]})" in gh_notice and D not in gh_notice
         assert db.execute("SELECT step FROM finalization_steps ORDER BY step").fetchall() == [
             ("branch:api",), ("branch:ui",), ("spec",), ("workspace",),
         ]

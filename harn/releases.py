@@ -14,6 +14,7 @@ from .commands import available_aliases
 from .deployments import Deployments, current
 from .git_urls import Repository
 from .interfaces import Blocked, Failure, ProviderError
+from .revision_labels import label, labels, short
 
 UNCONFIGURED = "Deployment is not configured"
 UNAVAILABLE = "This rollback is unavailable or already handled."
@@ -28,21 +29,23 @@ def project_key(alias, url):
     return sha256(f"{alias}\0{url}".encode()).hexdigest()[:16]
 
 
-def describe(release, active):
+def describe(release, active, revision=None):
     when = release.date.strftime("%b %d, %H:%M")
     icon = {"success": "✅", "failure": "❌", "error": "❌"}.get(release.state, "⏳")
     suffix = ""
     if release == active:
         icon, suffix = "🟢", " · Current"
-    return f"{icon} {release.sha[:7]} · {when}{suffix}"
+    return f"{icon} {revision or short(release.sha)} · {when}{suffix}"
 
 
 async def summary(alias, entry, settings):
     try:
-        api = Deployments(Repository.parse(project_url(entry)), settings)
+        repo = Repository.parse(project_url(entry))
+        api = Deployments(repo, settings)
         history = await api.history(limit=1)
         active = current(history)
-        status = describe(active, active) if active else ("No successful deployments" if history else UNCONFIGURED)
+        status = (describe(active, active, await label(settings, repo, active.sha)) if active
+                  else ("No successful deployments" if history else UNCONFIGURED))
     except ValueError:
         status = UNCONFIGURED
     except ProviderError as exc:
@@ -50,13 +53,14 @@ async def summary(alias, entry, settings):
     return f"{alias} · {status}"
 
 
-def page(alias, repo, history, number):
+async def page(alias, repo, history, number, settings=None):
     active = current(history)
     key = project_key(alias, repo.url)
     end = number * PAGE_SIZE
     entries = history[end - PAGE_SIZE:end]
     if not entries:
         return "No releases on this page.", None
+    revisions = await labels(settings, repo, (entry.sha for entry in entries))
     lines = [f"{alias} · staging · UTC · Page {number}"]
     buttons = []
     shown = set()
@@ -64,10 +68,11 @@ def page(alias, repo, history, number):
         title = entry.title.splitlines()[0][:110] if entry.title else ""
         if entry.state in ("failure", "error"):
             title = "Deployment failed"
-        lines.append(describe(entry, active) + (f"\n   {title}" if title else ""))
+        revision = revisions[entry.sha]
+        lines.append(describe(entry, active, revision) + (f"\n   {title}" if title else ""))
         if entry.state == "success" and entry.sha != active.sha and entry.sha not in shown:
             shown.add(entry.sha)
-            buttons.append([Button(text=f"Rollback to {entry.sha[:7]}", callback_data=f"rel:t:{key}:{entry.sha}")])
+            buttons.append([Button(text=f"Rollback to {revision}", callback_data=f"rel:t:{key}:{entry.sha}")])
     navigation = []
     if number > 1:
         navigation.append(Button(text="Previous", callback_data=f"rel:p:{key}:{number - 1}"))
@@ -79,7 +84,7 @@ def page(alias, repo, history, number):
     return "\n\n".join(lines), keyboard(buttons)
 
 
-async def propose(store, message, alias, repo, history, prefix):
+async def propose(store, message, alias, repo, history, prefix, settings=None):
     active = current(history)
     if not active:
         return "No successful deployments.", None
@@ -93,8 +98,9 @@ async def propose(store, message, alias, repo, history, prefix):
     token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target)
     if not token:
         return "A release or rollback is active or unresolved for this service.", None
+    revisions = await labels(settings, repo, (active.sha, target))
     text = (f"⚠️ Confirm rollback\n\nProject: {alias}\nEnvironment: staging\n\n"
-            f"Current: {active.sha[:7]}\nTarget:  {target[:7]}\n\n"
+            f"Current: {revisions[active.sha]}\nTarget:  {revisions[target]}\n\n"
             "The application will be redeployed.\nDatabase contents will be preserved.")
     return text, keyboard([[Button(text="Confirm rollback", callback_data=f"rel:y:{token}"),
                             Button(text="Cancel", callback_data=f"rel:n:{token}")]])
@@ -148,11 +154,11 @@ async def browse(settings, store, message, catalog, command, args):
     api = Deployments(repo, settings)
     if command == "releases":
         history = await api.history(limit=number * PAGE_SIZE + 1)
-        return page(alias, repo, history, number) if history else (UNCONFIGURED, None)
+        return await page(alias, repo, history, number, settings) if history else (UNCONFIGURED, None)
     history = await api.history(prefix=arg.lower())
     if not history:
         return UNCONFIGURED, None
-    return await propose(store, message, alias, repo, history, arg.lower())
+    return await propose(store, message, alias, repo, history, arg.lower(), settings)
 
 
 async def decide(settings, store, message, token, confirm):
@@ -164,6 +170,7 @@ async def decide(settings, store, message, token, confirm):
     catalog = await asyncio.to_thread(load_catalog, settings)
     valid = project_url(catalog.get(row.alias, {})) == row.url
     if valid:
+        revision = await label(settings, row.url, row.target)
         api = Deployments(Repository.parse(row.url), settings)
         history = await api.history(prefix=row.target)
         active = current(history)
@@ -180,10 +187,10 @@ async def decide(settings, store, message, token, confirm):
     except ProviderError as exc:
         unknown = exc.kind == Failure.UNCERTAIN
         text = rollback_runs.UNKNOWN if unknown else f"Rollback rejected. {exc}"
-        await rollback_runs.dispatched(store, row, "unknown" if unknown else "rejected", text)
+        await rollback_runs.dispatched(store, row, "unknown" if unknown else "rejected", text, revision=revision)
     else:
         markup = keyboard([[Button(text="View deployment", url=run.url)]])
-        await rollback_runs.dispatched(store, row, "running", "🚀 Rollback started", run, markup)
+        await rollback_runs.dispatched(store, row, "running", "🚀 Rollback started", run, markup, revision=revision)
     return None
 
 

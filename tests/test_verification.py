@@ -190,7 +190,7 @@ async def test_repair(clarify, settings, store, tmp_path, db_path):
     await queue.finish(second, Result(1, output))
     await queue.cleaned(second)
     details = task_details(await store.task(-42, TOPIC))
-    assert all(value in details for value in ("FAILED", "VERIFYING", "ui", "exit 1", first.sha,
+    assert all(value in details for value in ("FAILED", "VERIFYING", "ui", "exit 1", first.sha[:7],
                                                second.command, "resume implementation", "passed (exit 0)"))
     assert "Assertion failed" not in details
     await retry(store, settings)
@@ -263,7 +263,8 @@ async def test_outcome_delivery(changed, settings, store, tmp_path, db_path, bot
     args = bot.send_message.await_args.kwargs
     text = args["text"]
     assert args["message_thread_id"] == TOPIC
-    assert state in text and first.sha in text and second.sha in text and "private log" not in text
+    assert state in text and first.sha[:7] in text and second.sha[:7] in text and "private log" not in text
+    assert first.sha not in text and second.sha not in text
     if not changed:
         assert "No changes required. Existing report covers totals" in text
     await handle_update(event(401, "/status", thread_id=TOPIC), settings, store)

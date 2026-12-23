@@ -148,13 +148,14 @@ async def test_exact_separate_commits(settings, store, db_path, remote, url, con
     assert_tree(bare, sha, approved_files)
     assert git(bare, "rev-list", "--count", f"{original}..{branch}") == b"2\n"
     task = await store.task(-42, TOPIC)
-    assert task.state == "IMPLEMENTING" and commit_link in task_details(task)
+    assert task.state == "IMPLEMENTING" and second[:7] in task_details(task) and second not in task_details(task)
     await handle_update(event(70, "/status", thread_id=TOPIC), settings, store)
     await handle_update(event(71, "/details", thread_id=TOPIC), settings, store)
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT reply FROM processed_updates WHERE update_id = 70").fetchone() == (
             "Task #3 · IMPLEMENTING",)
-        assert commit_link in db.execute("SELECT reply FROM processed_updates WHERE update_id = 71").fetchone()[0]
+        text, markup = db.execute("SELECT reply,markup FROM processed_updates WHERE update_id = 71").fetchone()
+        assert second[:7] in text and second not in text and commit_link in markup
 
 
 @pytest.mark.parametrize("restart", [False, True])
@@ -201,7 +202,8 @@ async def test_push_accepted_with_lost_response(
     bot.send_message.side_effect = None
     assert await deliver_one(bot, store)
     sent = bot.send_message.await_args.kwargs
-    assert sent["message_thread_id"] == TOPIC and sha in sent["text"]
+    assert sent["message_thread_id"] == TOPIC and sha[:7] in sent["text"] and sha not in sent["text"]
+    assert sent["reply_markup"].inline_keyboard[0][0].url == prefix + sha
     assert not await deliver_one(bot, store)
     assert not await record_one(settings, RecordingQueue(store.engine))
 

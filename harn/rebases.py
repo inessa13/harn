@@ -51,7 +51,8 @@ async def inputs(conn, row, project):
     return saved
 
 
-async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None):
+async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, settings=None):
+    preview_text = await release.describe(preview, settings) if preview else None
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         result = await journal.move(
@@ -118,7 +119,7 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None):
             version = await releases.generation(conn, releases.service(project.repository))
             if version is not None:
                 token = await releases.save_preview(conn, row, project, version, preview)
-                message += "\n\n" + release.describe(preview)
+                message += "\n\n" + preview_text
                 markup = release.confirmation(token)
         await journal.notice(conn, result, message, markup)
 
@@ -299,7 +300,7 @@ async def updated(settings, store, row):
             preview, _, _ = await release.proposal(settings, p)
             if preview["action"] != "merge" or preview["master"] != row.master:
                 preview = None
-        await stop(store, row, text, "DONE", preview=preview)
+        await stop(store, row, text, "DONE", preview=preview, settings=settings)
         return
     _, _, live = await validate(settings, store, row)
     if not live.current_base or not live.ready:

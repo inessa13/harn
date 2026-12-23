@@ -37,7 +37,7 @@ async def main() -> None:
     async with Bot(settings.bot_token.get_secret_value()) as bot:
         store = await Store.open(settings.database_path, legacy_model=settings.draft_model)
         try:
-            await recover_rollbacks(store)
+            await recover_rollbacks(store, settings)
             await recover_controls(store)
             async with asyncio.TaskGroup() as group:
                 track = store.health.track
@@ -48,7 +48,7 @@ async def main() -> None:
                 track(group, "Workspace preparation", run_preparations, settings, store)
                 track(group, "Specification recording", run_recordings, settings, RecordingQueue(store.engine))
                 track(group, "Codex scheduler", run_drafting, settings, store)
-                track(group, "Verification", run_verification, settings, VerificationQueue(store.engine))
+                track(group, "Verification", run_verification, settings, VerificationQueue(store.engine, settings))
                 track(group, "Publication", run_publications, settings, store)
                 track(group, "Topic cleanup", run_cleanups, bot, store)
                 track(group, "Artifact deletion", run_artifact_deletions, settings, store)

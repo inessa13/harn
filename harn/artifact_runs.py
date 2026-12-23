@@ -6,6 +6,7 @@ from uuid import uuid4
 from . import finalization_runs, release_runs
 from .draft_runs import ASK_PENDING, questions_pending
 from .git_urls import Repository
+from .interfaces import full_sha
 
 
 UNAVAILABLE = "This deletion confirmation is unavailable. Use /delete for a new prompt."
@@ -49,9 +50,12 @@ async def migrate(conn):
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS artifact_events (
             id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks(id),
-            reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0
+            reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0, markup TEXT
         )
     """)
+    columns = await conn.exec_driver_sql("PRAGMA table_info(artifact_events)")
+    if "markup" not in {column.name for column in columns}:
+        await conn.exec_driver_sql("ALTER TABLE artifact_events ADD COLUMN markup TEXT")
 
 
 async def recording_targets(conn, task_id):
@@ -212,14 +216,14 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
 async def describe(conn, task_id):
     state, report = await finalization_runs.describe(conn, task_id)
     if state:
-        return state, report
+        return state, report, []
     return await describe_discard(conn, task_id)
 
 
 async def describe_discard(conn, task_id):
     job = (await conn.exec_driver_sql("SELECT state,failure FROM artifact_jobs WHERE task_id=?", (task_id,))).first()
     if job is None:
-        return None, None
+        return None, None, []
     state = "complete" if job.state == "done" else job.state
     targets = (await conn.exec_driver_sql("""
         SELECT repo_url,branch,outcome FROM artifact_targets WHERE task_id=? ORDER BY position
@@ -227,20 +231,31 @@ async def describe_discard(conn, task_id):
     local = ("deleted or already absent" if job.state == "done" else
              "not complete" if job.failure and job.failure.startswith("Workspace:") else "pending")
     lines = [f"Artifact cleanup: {state}", f"Workspace: {local}."]
-    lines.extend(f"Meta-repository {row.repo_url} · {row.branch}: {row.outcome or 'pending'}" for row in targets)
+    links = []
+    for row in targets:
+        outcome = row.outcome or "pending"
+        prefix = "deleted in "
+        if outcome.startswith(prefix):
+            url = outcome.removeprefix(prefix)
+            sha = url.rsplit("/", 1)[-1]
+            if full_sha(sha):
+                outcome = f"{prefix}{sha[:7]}"
+                links.append((f"View deletion commit {sha[:7]}", url))
+        lines.append(f"Meta-repository {row.repo_url} · {row.branch}: {outcome}")
     if not targets:
         lines.append("Meta-repository: skipped (no saved recordings).")
     if job.failure:
         lines.append(job.failure)
         if job.state != "protected":
             lines.append("Send and confirm /delete to retry incomplete cleanup.")
-    return state, "\n".join(lines)
+    return state, "\n".join(lines), links
 
 
 async def finish(engine, task_id, failure, *, protected=False):
     async with engine.begin() as conn:
         await conn.exec_driver_sql("UPDATE artifact_jobs SET state=?,failure=? WHERE task_id=?",
                                    ("protected" if protected else "failed" if failure else "done", failure, task_id))
-        _, details = await describe_discard(conn, task_id)
-        await conn.exec_driver_sql("INSERT INTO artifact_events(task_id,reply) VALUES (?,?)",
-                                   (task_id, f"Task #{task_id}\n{details}"))
+        _, details, links = await describe_discard(conn, task_id)
+        markup = json.dumps(dict(inline_keyboard=[[dict(text=text, url=url)] for text, url in links])) if links else None
+        await conn.exec_driver_sql("INSERT INTO artifact_events(task_id,reply,markup) VALUES (?,?,?)",
+                                   (task_id, f"Task #{task_id}\n{details}", markup))
