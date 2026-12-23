@@ -10,7 +10,10 @@ import docker
 from docker.errors import DockerException
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs
+from . import artifact_runs, finalization_runs
+from .git_providers import provider_for
+from .git_urls import Repository
+from .interfaces import ProviderError, PullState
 from .recording import RecordingError, RecordingRepository
 
 
@@ -171,15 +174,41 @@ async def cleanup_one(settings, store):
         except BlockingIOError:
             return False
         async with engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
             job = (await conn.exec_driver_sql("""
                 SELECT * FROM artifact_jobs WHERE state IN ('queued','running') ORDER BY task_id LIMIT 1
             """)).first()
             if job is None:
                 return False
+            protected = await finalization_runs.protects_change(conn, job.task_id)
             await conn.exec_driver_sql("UPDATE artifact_jobs SET state='running' WHERE task_id=?", (job.task_id,))
             targets = (await conn.exec_driver_sql("""
                 SELECT * FROM artifact_targets WHERE task_id=? AND outcome IS NULL ORDER BY position
             """, (job.task_id,))).all()
+            publications = (await conn.exec_driver_sql("""
+                SELECT alias,repository,source,pr_number,pr_url FROM publications
+                WHERE task_id=? AND phase='confirmed'
+            """, (job.task_id,))).all()
+        if protected:
+            await artifact_runs.finish(engine, job.task_id, artifact_runs.PROTECTED, protected=True)
+            return True
+        for project in publications:
+            try:
+                repo = Repository.parse(project.repository)
+                live = await provider_for(repo, settings).inspect_pull(project.pr_number)
+                if (live.pr.repository, live.pr.number, live.pr.url, live.pr.source) != (
+                    repo, project.pr_number, project.pr_url, project.source
+                ):
+                    raise ValueError
+            except (ProviderError, ValueError, OSError):
+                await artifact_runs.finish(engine, job.task_id,
+                                           f"{project.alias}: Could not rule out an external merge. Check PR access.")
+                return True
+            if live.pr.state == PullState.MERGED:
+                await artifact_runs.finish(engine, job.task_id,
+                                           f"{project.alias}: PR is merged. Confirm the staging release from /details.",
+                                           protected=True)
+                return True
         if reason := await runtime_blocker(settings, job.task_id):
             await artifact_runs.finish(engine, job.task_id, f"Workspace: {reason}")
             return True
@@ -205,9 +234,18 @@ async def cleanup_one(settings, store):
 
 
 async def run_artifact_deletions(settings, store):
+    from .finalization import finalize_one
+
     while True:
         try:
-            if not await cleanup_one(settings, store):
+            with settings.database_path.with_suffix(".finalization.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    finalized = False
+                else:
+                    finalized = await finalize_one(settings, store)
+            if not await cleanup_one(settings, store) and not finalized:
                 await asyncio.sleep(1)
         except OperationalError:
             log.warning("SQLite temporarily unavailable for artifact deletion")

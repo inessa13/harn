@@ -151,3 +151,11 @@ Candidate: 5ae23df
 Compare both full revisions with the remote branch and PR. Leave the reservation intact during reconciliation. For an uncertain merge, inspect the PR and merge parents. For an uncertain deployment, follow [release recovery](#recover-a-task-release) and identify the existing run before taking any other action.
 
 Before a downgrade, drain pending edits and topic responses. Keep the additive `release_messages` and `release_clicks` tables with the operation journals. Older builds cannot enforce retired buttons or dismiss new pages.
+
+## Finalize a task release
+
+After harn verifies a project's staging deployment, it checks the recorded PR and merge in the original product repository. It deletes only the merged task branch, and only if its tip still matches the verified head. The Git identity needs permission to delete that ref. Provider protections still apply. A changed branch is left intact; have an operator inspect and preserve any new work before resolving the blocker.
+
+Once every published changed project is released, harn applies the approved shared OpenSpec deltas to the canonical specs on the saved meta-repository branch. It pushes the spec update and the move to `openspec/changes/archive/<UTC-release-date>-task-<id>/` together. The configured default branch cannot redirect the write. If the approved change, archive path or canonical specs conflict, reconcile the saved branch before retrying. Never bypass finalization by deleting the active change.
+
+After all remote steps are verified, harn removes the idle task workspace. Draft, verification and rebase workers finish their task-owned runtime cleanup first. The topic, review records, release history and rollback remain available. Check `/details` for per-step outcomes and the archive commit link. A cleanup blocker does not undo the release; use `/delete` to retry unfinished work after fixing it, or to request the same workflow for an older fully released task.

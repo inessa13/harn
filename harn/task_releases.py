@@ -28,6 +28,8 @@ async def lookup(store, topic, *, alias=None, selection=None, attempt=None):
         task_id = (await conn.exec_driver_sql(
             "SELECT id FROM tasks WHERE chat_id=? AND thread_id=?", (topic.chat_id, topic.thread_id)
         )).scalar_one_or_none()
+        if attempt is None and await journal.discard_accepted(conn, task_id):
+            raise Blocked("Artifact discard was already accepted for this task.")
         for p in await journal.published(conn, task_id):
             if (p.alias == alias or str(p.selection) == selection) and (
                     (attempt is None and p.state in ("PENDING", "FAILED")) or

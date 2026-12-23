@@ -65,7 +65,7 @@ def _push_failure(stderr: bytes) -> str:
 
 
 def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path | None,
-                  *, dry_run: bool = False, lease: tuple[int, str] | None = None) -> None:
+                  *, dry_run: bool = False, lease: tuple[int, str] | None = None, delete: bool = False) -> None:
     """Push from the trusted publication repository, never from a worker checkout."""
     remote = repo.remote
     options = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "push.followTags=false"]
@@ -81,13 +81,16 @@ def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path |
         env = {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
     options.extend(["push", "--recurse-submodules=no"])
+    if delete and lease is None:
+        raise PushRejected("Task branch deletion requires an exact lease.")
     if lease is not None:
         task_id, expected = lease
         ref = f"refs/heads/ai/task-{task_id}"
         sha, _, target = refspec.partition(":")
+        valid_source = not sha if delete else full_sha(sha) and len(sha) == len(expected) and sha != expected
         if (type(task_id) is not int or task_id <= 0 or target != ref or not full_sha(expected)
-                or not full_sha(sha) or len(sha) != len(expected) or sha == expected):
-            raise PushRejected("Invalid rebase ref or revision.")
+                or not valid_source):
+            raise PushRejected("Invalid task ref or revision.")
         options.extend(["--porcelain", f"--force-with-lease={ref}:{expected}"])
     if dry_run:
         options.append("--dry-run")
