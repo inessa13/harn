@@ -12,9 +12,10 @@ from docker.types import Mount
 from requests.exceptions import RequestException
 
 from .config import Settings
-from .git_transport import WorkspaceError, git, push_verified
+from .git_transport import GIT_TIMEOUT, WorkspaceError, git, push_verified
 from .interfaces import full_sha
 from .publication import Batch, Project, PublicationError
+from .status import working
 from .workspace import checkout_path
 
 
@@ -100,9 +101,10 @@ class PublicationGit:
                        "GIT_ALLOW_PROTOCOL": "", "GIT_NO_REPLACE_OBJECTS": "1"}
 
                 def local(*args, stdin=subprocess.DEVNULL):
+                    working(GIT_TIMEOUT + 10)
                     return subprocess.check_output(["git", "-c", "core.hooksPath=/dev/null", *args],
                                                    cwd=bare, env=env, stdin=stdin, stderr=subprocess.DEVNULL,
-                                                   timeout=300)
+                                                   timeout=GIT_TIMEOUT)
 
                 fmt = "sha256" if len(project.sha) == 64 else "sha1"
                 local("init", "--bare", "--template=", "--object-format=" + fmt)

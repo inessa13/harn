@@ -34,6 +34,13 @@ class InvalidRequest(ValueError):
         self.log_reason = log_reason
 
 
+REPOS_HEADER = "repos:"
+
+
+def has_repos_header(text: str) -> bool:
+    return text[:len(REPOS_HEADER)].lower() == REPOS_HEADER
+
+
 @dataclass(frozen=True)
 class TaskRequest:
     aliases: tuple[str, ...]
@@ -42,12 +49,12 @@ class TaskRequest:
     @classmethod
     def parse(cls, text: str) -> TaskRequest:
         header, _, description = text.partition("\n")
-        if not header.startswith("repos:"):
+        if not has_repos_header(header):
             raise InvalidRequest(
                 "Start the first line with 'repos:' followed by comma-separated project aliases.",
                 log_reason="missing 'repos:' header",
             )
-        aliases = [item.strip() for item in header.removeprefix("repos:").split(",")]
+        aliases = [item.strip() for item in header[len(REPOS_HEADER):].split(",")]
         if not all(aliases):
             raise InvalidRequest("Enter a project alias after 'repos:' and after each comma.", log_reason="empty project alias")
         if not description.strip():

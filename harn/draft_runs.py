@@ -61,6 +61,11 @@ def answer_parts(answer: str):
         offset += len(part.encode("utf-16-le"))
 
 
+def context_footer(percent: int | None) -> str:
+    return (f"Context window occupied: {percent}%." if percent is not None
+            else "Context window occupancy: unavailable.")
+
+
 def session_rollout(workspace_root: Path, task_id: int, thread_id: str | None) -> Path | None:
     if not thread_id:
         return None
@@ -96,7 +101,7 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         ("stage", "TEXT NOT NULL DEFAULT 'SPEC_DRAFTING'"),
         ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
         ("initialized", "INTEGER NOT NULL DEFAULT 0"), ("context_percent", "INTEGER"),
-        ("reply_to", "INTEGER"),
+        ("reply_to", "INTEGER"), ("rollout_offset", "INTEGER"),
     ):
         if name not in columns:
             await conn.exec_driver_sql(f"ALTER TABLE draft_runs ADD COLUMN {name} {definition}")
@@ -335,6 +340,7 @@ class Run:
     spec_commit: str | None = None
     initialized: bool = False
     bases: dict[str, dict[str, str]] = field(default_factory=dict)
+    rollout_offset: int | None = None
 
     @property
     def implementing(self) -> bool:
@@ -359,7 +365,8 @@ class DraftQueue:
             # Finish cleanup after a crash before claiming the next workspace.
             row = (await conn.exec_driver_sql("""
                 SELECT r.run_id, r.task_id, r.input, r.resume_thread, r.state, r.deadline, t.projects,
-                       r.thread_id, r.model, t.chat_id, r.stage, r.revision, r.sha256, r.spec_commit, r.initialized
+                       r.thread_id, r.model, t.chat_id, r.stage, r.revision, r.sha256, r.spec_commit, r.initialized,
+                       r.rollout_offset
                 FROM draft_runs r JOIN tasks t ON r.task_id = t.id
                 WHERE r.cleaned = 0 ORDER BY r.state = 'queued', r.rowid LIMIT 1
             """)).one_or_none()
@@ -381,7 +388,14 @@ class DraftQueue:
                 bases = {r.alias: {"url": r.url, "sha": r.sha, "command": r.verification_command} for r in rows}
             return Run(row.run_id, row.task_id, row.input, row.resume_thread, state,
                        deadline, list(json.loads(row.projects)), row.thread_id, model, row.stage,
-                       row.revision, row.sha256, row.spec_commit, bool(row.initialized), bases)
+                       row.revision, row.sha256, row.spec_commit, bool(row.initialized), bases, row.rollout_offset)
+
+    async def mark_question_rollout(self, run: Run, offset: int) -> None:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("""
+                UPDATE draft_runs SET rollout_offset = ?
+                WHERE run_id = ? AND stage = 'ASK' AND state = 'reserved' AND rollout_offset IS NULL
+            """, (offset, run.run_id))
 
     async def approved_archive(self, run: Run) -> bytes:
         async with self.engine.connect() as conn:
@@ -467,9 +481,12 @@ class DraftQueue:
             if changed.rowcount:
                 text = (f"Task #{run.task_id} · Question failed\n{error}\n"
                         "Resend your question with /ask mode on to try again." if error else result["answer"])
+                context = (await conn.exec_driver_sql(
+                    "SELECT context_percent FROM draft_runs WHERE run_id = ?", (run.run_id,),
+                )).scalar_one()
                 await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)",
                                            [(run.run_id, f"ask:{position}", part)
-                                            for position, part in enumerate(answer_parts(text))])
+                                            for position, part in enumerate((*answer_parts(text), context_footer(context)))])
 
     async def save_result(self, run_id: str, task_id: int, result: dict | None, error: str | None,
                           snapshot: Snapshot | None, *, legacy: bool = False, stage: str = "SPEC_DRAFTING",
@@ -522,7 +539,7 @@ class DraftQueue:
 
             if not legacy:
                 context = (await conn.exec_driver_sql("SELECT context_percent FROM draft_runs WHERE run_id=?", (run_id,))).scalar()
-                report_text = f"Context window occupied: {context}%." if context is not None else "Context window occupancy: unavailable."
+                report_text = context_footer(context)
                 await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply) VALUES(?, 'context', ?) ON CONFLICT(run_id,kind) DO NOTHING", (run_id, report_text))
 
     async def cleaned(self, run: Run) -> None:

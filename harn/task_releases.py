@@ -16,6 +16,7 @@ from .git_providers import merge_token, provider_for
 from .git_transport import WorkspaceError
 from .git_urls import Host, Repository
 from .interfaces import Blocked, Failure, ProviderError, PullState, full_sha
+from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
 STALE = "Release unavailable or changed. Open /details for a fresh preview."
@@ -426,5 +427,8 @@ async def run_releases(settings, store):
             try:
                 await check_releases(settings, store)
             except OperationalError:
+                retrying(15)
                 log.warning("SQLite temporarily unavailable for release tracking")
+            else:
+                checkpoint()
             await asyncio.sleep(15)

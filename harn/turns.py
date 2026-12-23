@@ -51,12 +51,15 @@ def context_percent(output: bytes) -> int | None:
 def session_context(settings: Settings, run: Run, thread_id: str | None) -> int | None:
     """Read the current turn's Codex rollout token-count event, not cumulative usage."""
     path = session_rollout(settings.workspace_root, run.task_id, thread_id)
-    if path is None:
+    asking = getattr(run, "asking", False)
+    if path is None or (asking and (run.rollout_offset is None or thread_id != run.resume_thread)):
         return None
     try:
         current = False
         latest = None
         with path.open(encoding="utf-8") as stream:
+            if asking:
+                stream.seek(run.rollout_offset)
             for line in stream:
                 event = json.loads(line)
                 payload = event.get("payload", {})
@@ -64,7 +67,7 @@ def session_context(settings: Settings, run: Run, thread_id: str | None) -> int 
                     continue
                 if payload.get("type") == "task_started":
                     started = payload.get("started_at")
-                    current = type(started) is int and run.deadline - 1800 <= started <= run.deadline
+                    current = asking or (type(started) is int and run.deadline - 1800 <= started <= run.deadline)
                     latest = None
                 elif current and payload.get("type") == "token_count":
                     info = payload.get("info") or {}
@@ -149,9 +152,16 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
     if run.asking and event.status in ("missing", "created") and time() < run.deadline:
         if event.status == "created" or run.state == "reserved":
             archive = await queue.question_archive(run)
-            if not await asyncio.to_thread(session_rollout, settings.workspace_root, run.task_id, run.resume_thread):
+            rollout = await asyncio.to_thread(session_rollout, settings.workspace_root, run.task_id, run.resume_thread)
+            if rollout is None:
                 raise DraftError("The saved conversation could not be resumed.")
             if event.status == "missing":
+                if run.rollout_offset is None:
+                    try:
+                        offset = (await asyncio.to_thread(rollout.stat)).st_size
+                    except OSError:
+                        raise DraftError("The saved conversation could not be resumed.") from None
+                    await queue.mark_question_rollout(run, offset)
                 await asyncio.to_thread(prepare_question_snapshot, settings.workspace_root, run, archive)
     if event.status == "missing":
         if run.state == "launched":
@@ -181,7 +191,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
     except DraftError as exc:
         thread_error = exc
         thread_id = None
-    if event.status == "finished" or expired:
+    if (event.status == "finished" or expired) and (not run.asking or not thread_error):
         measured = await asyncio.to_thread(session_context, settings, run, thread_id or run.thread_id or run.resume_thread)
         await queue.observe_context(run, measured if measured is not None else context_percent(output))
     if event.status == "finished":

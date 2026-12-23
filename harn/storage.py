@@ -10,10 +10,11 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, verification_runs
+from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, topic_titles, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
-from .intake import IncomingMessage
+from .intake import IncomingMessage, has_repos_header
 from .revisions import RevisionError, binding, snapshot_files
+from .status import LoopHealth
 
 
 log = logging.getLogger(__name__)
@@ -97,6 +98,7 @@ class Store:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
         self.release_edit_lock = asyncio.Lock()
+        self.health = LoopHealth()
 
     @classmethod
     async def open(cls, path: Path, *, legacy_model: str = DEFAULT_DRAFT_MODEL) -> Store:
@@ -142,6 +144,7 @@ class Store:
                     )
                 """)
                 await draft_runs.migrate(conn, legacy_model)
+                await topic_titles.migrate(conn)
                 await spec_recordings.migrate(conn)
                 await verification_runs.migrate(conn)
                 await publication_runs.migrate(conn)
@@ -466,7 +469,7 @@ class Store:
             if reply_to and message.text.strip() and await rebase_runs.answer(conn, message, reply_to):
                 return True
             if mode and mode.ask:
-                if message.text.startswith("repos:"):
+                if has_repos_header(message.text):
                     return False
                 review = await draft_runs.current_question_review(conn, message.chat_id, message.thread_id)
                 if not message.text.strip():

@@ -13,7 +13,7 @@ class Command(NamedTuple):
 COMMANDS = [
     Command(command="help", description="List available commands"),
     Command(command="repos", description="List repository aliases. Type /repos+ for all settings."),
-    Command(command="status", description="Show this topic's task ID and state"),
+    Command(command="status", description="Show task state in its topic or orchestrator status in General"),
     Command(command="details", description="Show this topic's task details"),
     Command(command="retry", description="Retry preparation, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),

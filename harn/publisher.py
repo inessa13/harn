@@ -11,6 +11,7 @@ from .git_providers import provider_for
 from .publication import publish_one
 from .publication_git import PublicationGit
 from .publication_runs import PublicationQueue
+from .status import checkpoint, retrying
 
 
 log = logging.getLogger(__name__)
@@ -34,9 +35,12 @@ async def run_publications(settings, store):
                 if recovering:
                     await queue.recover()
                     recovering = False
-                if not await publish_one(queue, git, providers):
+                published = await publish_one(queue, git, providers)
+                checkpoint()
+                if not published:
                     await asyncio.sleep(1)
             except OperationalError:
+                retrying(3)
                 recovering = True
                 log.warning("SQLite unavailable. Rechecking publication intents.")
                 await asyncio.sleep(3)

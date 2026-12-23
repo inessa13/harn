@@ -1,6 +1,8 @@
 import asyncio
+import fcntl
 import logging
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from time import time
 
@@ -25,7 +27,7 @@ from aiogram.types import (
 )
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, release_controls, release_runs, releases, task_releases
+from . import artifact_runs, release_controls, release_runs, releases, status, task_releases, topic_titles
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .commands import (
@@ -35,7 +37,7 @@ from .commands import (
 from .config import Settings
 from .delivery import dispatch
 from .interfaces import Delivery, ProviderError
-from .intake import IncomingMessage, InvalidRequest, TaskRequest
+from .intake import IncomingMessage, InvalidRequest, TaskRequest, has_repos_header
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
 from .storage import Store
@@ -51,6 +53,8 @@ async def register_menu(bot: Bot, chat_id: int) -> None:
             return
         except TelegramAPIError as exc:
             delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
+            if isinstance(exc, (TelegramNetworkError, TelegramServerError, TelegramRetryAfter)):
+                status.retrying(delay)
             log.warning("Retrying command menu registration after %s", type(exc).__name__)
             await asyncio.sleep(delay)
 
@@ -107,6 +111,8 @@ async def handle_command(
     elif command == "clearchat":
         await store.start_cleanup(incoming, message_id)
         return
+    elif command == "status" and incoming.thread_id == 1:
+        reply = await status.forum_status(store.engine, store.health, incoming.chat_id)
     elif incoming.thread_id == 1:
         reply = ("Use /ask in the dedicated task topic while its draft awaits approval." if command == "ask"
                  else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
@@ -300,6 +306,12 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
     )
     command = incoming.text.startswith("/")
     dedicated = bool(message.is_topic_message and incoming.thread_id and incoming.thread_id > 1)
+    topic_change = message.forum_topic_created or message.forum_topic_edited
+    if (dedicated and message.chat.is_forum and incoming.chat_id == settings.chat_id
+            and topic_change and topic_change.name and message.from_user
+            and (not message.from_user.is_bot or (message.sender_chat and message.sender_chat.id == incoming.chat_id))):
+        await topic_titles.observe(store.engine, incoming.chat_id, incoming.thread_id, message.message_id,
+                                   topic_change.name)
     if message.sender_chat is not None:
         reason = "sent on behalf of a chat"
     elif message.from_user is None:
@@ -334,7 +346,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
         reply_to = message.reply_to_message.message_id if message.reply_to_message else None
         if await store.route_topic_text(incoming, message.message_id, reply_to):
             return
-        if not incoming.text.startswith("repos:") and await store.task(incoming.chat_id, incoming.thread_id):
+        if not has_repos_header(incoming.text) and await store.task(incoming.chat_id, incoming.thread_id):
             await store.queue_reply(incoming, CHAT_HINT)
             return
         request = TaskRequest.parse(incoming.text)
@@ -363,13 +375,17 @@ async def poll_updates(bot: Bot, settings: Settings, store: Store) -> None:
             updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=["message", "callback_query"])
             for update in updates:
                 await handle_update(update, settings, store, bot)
+                status.checkpoint()
                 # The next getUpdates call with this offset acknowledges the update.
                 offset = update.update_id + 1
             if not updates:
                 offset = None
+            status.checkpoint()
         except TelegramRetryAfter as exc:
+            status.retrying(exc.retry_after)
             await asyncio.sleep(exc.retry_after)
         except (TelegramNetworkError, TelegramServerError, OperationalError) as exc:
+            status.retrying(3)
             log.warning("Retrying polling after %s", type(exc).__name__)
             await asyncio.sleep(3)
 
@@ -423,6 +439,7 @@ class TelegramNotifier:
                 type(exc).__name__,
             )
             return Delivery(retry_after=delay)
+        status.checkpoint()
         return Delivery(sent.message_id, int(sent.date.timestamp()))
 
 
@@ -433,8 +450,43 @@ async def deliver_one(bot: Bot, store: Store) -> bool:
 async def deliver_replies(bot: Bot, store: Store) -> None:
     while True:
         try:
-            if not await deliver_one(bot, store):
+            delivered = await deliver_one(bot, store)
+            status.checkpoint(recover=False)
+            if not delivered:
                 await asyncio.sleep(1)
         except OperationalError:
             log.warning("SQLite temporarily unavailable for reply delivery")
             await asyncio.sleep(3)
+
+
+async def edit_title(bot: Bot, chat_id: int, thread_id: int, name: str) -> int:
+    try:
+        await bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name=name)
+    except TelegramAPIError as exc:
+        message = exc.message.lower().replace("_", " ")
+        if not (isinstance(exc, TelegramBadRequest)
+                and any(reason in message for reason in ("topic not modified", "topic is not modified"))):
+            log.warning("Topic %s title edit will retry after %s", thread_id, type(exc).__name__)
+            return max(1, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 30
+    return 0
+
+
+async def run_title_sync(bot: Bot, store: Store, settings: Settings) -> None:
+    lock_path = settings.database_path.with_suffix(".titles.lock")
+    with lock_path.open("a") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(1)
+        while True:
+            try:
+                changed = await topic_titles.sync_one(store.engine, settings.chat_id, partial(edit_title, bot))
+                status.checkpoint()
+                if not changed:
+                    await asyncio.sleep(1)
+            except OperationalError:
+                status.retrying(3)
+                log.warning("SQLite temporarily unavailable for topic title synchronization")
+                await asyncio.sleep(3)
