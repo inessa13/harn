@@ -101,6 +101,7 @@ async def test_general_status_counts_only_forum_tasks(settings, store, bot, cata
     await handle_update(event(71, "/status", thread_id=None, user_id=9), settings, store)
     assert not await store.was_processed(71)
     await handle_update(event(72, "/status@HarnBot", thread_id=None), settings, store, bot)
+    assert await topic_titles.refresh_status(store, settings.chat_id, partial(edit_title, bot))
     while await deliver_one(bot, store):
         pass
     reply = bot.send_message.await_args.kwargs

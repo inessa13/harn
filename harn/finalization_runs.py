@@ -4,6 +4,8 @@ import json
 from hashlib import sha256
 from time import time
 
+from . import task_topics
+
 
 async def migrate(conn):
     await conn.exec_driver_sql("""
@@ -112,11 +114,14 @@ async def finish(conn, row, detail, *, failed=False, retryable=False):
     """, (state, attempts, int(time()) + 5 * 2**attempts if state == "queued" else 0,
           detail if state != "queued" else f"Retry pending: {detail}", row.task_id, row.step))
     if state != "queued":
-        _, report = await describe(conn, row.task_id)
+        outcome, report = await describe(conn, row.task_id)
+        text, markup = await task_topics.offer(conn, row.task_id, f"Task #{row.task_id}\n{report}")
+        if outcome in ("complete", "blocked"):
+            await task_topics.finish_receipt(conn, row.task_id, outcome)
         key = sha256(f"{row.step}:{state}:{detail}".encode()).hexdigest()
         await conn.exec_driver_sql("""
-            INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
-        """, (f"finalization:{row.task_id}:{key}", row.task_id, f"Task #{row.task_id}\n{report}"))
+            INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
+        """, (f"finalization:{row.task_id}:{key}", row.task_id, text, markup))
 
 
 async def approved_recording(conn, task_id, implementation, approval):

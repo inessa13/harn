@@ -1,11 +1,16 @@
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from time import time
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from . import status, task_topics
+
 
 TITLE_LIMIT = 128
+CHECK_TIMEOUT = 10
+CHECK_WORKERS = 3
 
 
 async def migrate(conn: AsyncConnection) -> None:
@@ -17,6 +22,9 @@ async def migrate(conn: AsyncConnection) -> None:
             next_attempt_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id, thread_id)
         )
     """)
+    columns = await conn.exec_driver_sql("PRAGMA table_info(topic_titles)")
+    if "checked_at" not in {row.name for row in columns}:
+        await conn.exec_driver_sql("ALTER TABLE topic_titles ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0")
 
 
 async def observe(engine: AsyncEngine, chat_id: int, thread_id: int, message_id: int, name: str) -> None:
@@ -43,29 +51,74 @@ def render(state: str, task_id: int, name: str | None) -> str:
 
 
 async def sync_one(engine: AsyncEngine, chat_id: int,
-                   edit_title: Callable[[int, int, str], Awaitable[int]]) -> bool:
+                   edit_title: Callable[[int, int, str], Awaitable[int | None]],
+                   *, task_id: int | None = None) -> bool:
+    """A targeted check also probes a title already applied in this task state."""
     async with engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         row = (await conn.exec_driver_sql("""
             SELECT t.id, t.thread_id, t.state, p.base_title, coalesce(p.message_id, 0) AS message_id
-            FROM tasks t LEFT JOIN topic_titles p USING (chat_id, thread_id)
-            WHERE t.chat_id = ? AND t.thread_id > 1 AND p.applied_state IS NOT t.state
-              AND coalesce(p.next_attempt_at, 0) <= ?
+            FROM task_topics t LEFT JOIN topic_titles p USING (chat_id, thread_id)
+            WHERE t.chat_id=? AND t.thread_id>1 AND NOT t.missing
+              AND ((? IS NULL AND p.applied_state IS NOT t.state AND coalesce(p.next_attempt_at, 0)<=?)
+                   OR (t.id=? AND NOT t.complete))
             ORDER BY coalesce(p.next_attempt_at, 0), t.id LIMIT 1
-        """, (chat_id, int(time())))).one_or_none()
+        """, (chat_id, task_id, int(time()), task_id))).one_or_none()
         if row is None:
             return False
         await conn.exec_driver_sql("""
-            INSERT INTO topic_titles(chat_id, thread_id) VALUES (?, ?)
-            ON CONFLICT(chat_id, thread_id) DO UPDATE SET applied_state = NULL
+            INSERT OR IGNORE INTO topic_titles(chat_id, thread_id) VALUES (?, ?)
         """, (chat_id, row.thread_id))
 
     delay = await edit_title(chat_id, row.thread_id, render(row.state, row.id, row.base_title))
-
     async with engine.begin() as conn:
+        if delay is None:
+            await task_topics.mark_missing(conn, chat_id, row.thread_id)
+        else:
+            await conn.exec_driver_sql("""
+                UPDATE topic_titles SET applied_state=?, failed=?, next_attempt_at=?, checked_at=?
+                WHERE chat_id=? AND thread_id=? AND message_id=?
+                  AND NOT EXISTS (SELECT 1 FROM missing_topics WHERE chat_id=? AND thread_id=?)
+            """, (None if delay else row.state, bool(delay), int(time()) + delay if delay else 0, int(time()),
+                  chat_id, row.thread_id, row.message_id, chat_id, row.thread_id))
+    return True
+
+
+async def request_status(store, incoming):
+    # The polling loop can acknowledge the command as soon as the request is durable.
+    async with store.engine.begin() as conn:
+        if await store.save_topic_update(conn, incoming):
+            await conn.exec_driver_sql("INSERT INTO forum_checks(update_id,chat_id) VALUES(?,?)",
+                                       (incoming.update_id, incoming.chat_id))
+
+
+async def refresh_status(store, chat_id, edit_title):
+    """The single title worker shares one bounded scan across pending General requests."""
+    async with store.engine.connect() as conn:
+        if not (await conn.exec_driver_sql("SELECT 1 FROM forum_checks WHERE chat_id=? LIMIT 1",
+                                          (chat_id,))).first():
+            return False
+        ids = iter((await conn.exec_driver_sql("""
+            SELECT t.id FROM task_topics t LEFT JOIN topic_titles p USING(chat_id,thread_id)
+            WHERE t.chat_id=? AND t.thread_id>1 AND NOT t.missing AND NOT t.complete
+            ORDER BY coalesce(p.checked_at,0), t.id
+        """, (chat_id,))).scalars().all())
+
+    async def check():
+        for task_id in ids:
+            await sync_one(store.engine, chat_id, edit_title, task_id=task_id)
+
+    warning = ""
+    try:
+        async with asyncio.timeout(CHECK_TIMEOUT):
+            await asyncio.gather(*(check() for _ in range(CHECK_WORKERS)))
+    except TimeoutError:
+        warning = "\nTopic check incomplete. Use /status again for updated results."
+    reply = await status.forum_status(store.engine, store.health, chat_id)
+    async with store.engine.begin() as conn:
         await conn.exec_driver_sql("""
-            UPDATE topic_titles SET applied_state = ?, failed = ?, next_attempt_at = ?
-            WHERE chat_id = ? AND thread_id = ? AND message_id = ?
-        """, (None if delay else row.state, bool(delay), int(time()) + delay if delay else 0,
-              chat_id, row.thread_id, row.message_id))
+            UPDATE processed_updates SET reply=?, next_attempt_at=0 WHERE update_id IN
+                (SELECT update_id FROM forum_checks WHERE chat_id=?)
+        """, (reply + warning, chat_id))
+        await conn.exec_driver_sql("DELETE FROM forum_checks WHERE chat_id=?", (chat_id,))
     return True

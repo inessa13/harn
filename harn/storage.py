@@ -10,7 +10,7 @@ from time import time
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, topic_titles, verification_runs
+from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, task_topics, topic_titles, verification_runs
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage, has_repos_header
 from .revisions import RevisionError, binding, snapshot_files
@@ -180,6 +180,7 @@ class Store:
                 if "markup" not in columns:
                     await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
                 await artifact_runs.migrate(conn)
+                await task_topics.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -673,9 +674,15 @@ class Store:
                       AND (e.kind != 'retire_card' OR EXISTS (
                           SELECT 1 FROM draft_events card WHERE card.run_id = r.run_id
                           AND card.kind = 'card' AND card.message_id IS NOT NULL))
-                ) ORDER BY next_attempt_at, event IN ('artifact','publication'), event, id LIMIT 1
+                    UNION ALL
+                    SELECT r.update_id, t.chat_id, 1, r.reply, 'receipt', r.next_attempt_at, NULL, NULL
+                    FROM cleanup_receipts r JOIN tasks t ON t.id=r.task_id WHERE r.next_attempt_at <= ?
+                ) AS outgoing
+                WHERE NOT EXISTS (SELECT 1 FROM missing_topics m WHERE m.chat_id=outgoing.chat_id
+                                  AND m.thread_id=outgoing.thread_id)
+                ORDER BY next_attempt_at, event IN ('artifact','publication'), event, id LIMIT 1
             """,
-                (now, now, now, now, now, now, now),
+                (now, now, now, now, now, now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
@@ -692,6 +699,8 @@ class Store:
             sql = "UPDATE release_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "rollback":
             sql = "UPDATE rollback_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "receipt":
+            sql = "UPDATE cleanup_receipts SET next_attempt_at = ? WHERE update_id = ?"
         elif reply.source == "command":
             sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
         else:
@@ -727,6 +736,7 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            await task_topics.bind(conn, reply, message_id)
             await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
             if reply.source == "release":
                 await conn.exec_driver_sql("""
@@ -746,7 +756,7 @@ class Store:
                     UPDATE cleanup_prompts SET message_id=?, edit_pending=CASE WHEN state != 'active' THEN 1 ELSE 0 END
                     WHERE update_id=? AND message_id IS NULL
                 """, (message_id, reply.id))
-            elif reply.source not in {"preparation", "command", "rollback", "artifact", "release"}:
+            elif reply.source not in {"preparation", "command", "rollback", "artifact", "release", "receipt"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),
@@ -853,7 +863,12 @@ class Store:
     async def next_cleanup_prompt_edit(self):
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("UPDATE cleanup_prompts SET state='expired',edit_pending=1 WHERE state='active' AND expires<=?", (int(time()),))
-            return (await conn.exec_driver_sql("SELECT update_id,chat_id,message_id,state FROM cleanup_prompts WHERE edit_pending=1 AND message_id IS NOT NULL ORDER BY update_id LIMIT 1")).first()
+            return (await conn.exec_driver_sql("""
+                SELECT update_id,chat_id,message_id,state FROM cleanup_prompts c
+                WHERE edit_pending=1 AND message_id IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM missing_topics WHERE chat_id=c.chat_id AND thread_id=c.thread_id)
+                ORDER BY update_id LIMIT 1
+            """)).first()
 
     async def finish_cleanup_prompt_edit(self, update_id: int) -> None:
         async with self.engine.begin() as conn:
@@ -864,7 +879,10 @@ class Store:
             result = await conn.exec_driver_sql(
                 """SELECT update_id, chat_id, thread_id, cutoff, cursor, single_until, partial
                    FROM cleanups JOIN processed_updates USING (update_id)
-                   WHERE retry_at <= ? ORDER BY update_id LIMIT 1""",
+                   WHERE retry_at <= ? AND NOT EXISTS (
+                       SELECT 1 FROM missing_topics WHERE chat_id=processed_updates.chat_id
+                       AND thread_id=processed_updates.thread_id)
+                   ORDER BY update_id LIMIT 1""",
                 (int(time()),),
             )
             row = result.first()
