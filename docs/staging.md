@@ -86,6 +86,30 @@ docker events --since 1h --until "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --filter event
 
 If Docker reports an out-of-memory kill, compare the worker name with the failed run and check available memory before retrying. A larger worker limit also requires enough spare host memory for the bot and proxy.
 
+## Deploy model accounting
+
+Recreate both services from the same release. Compose mounts the separate `model-usage` volume at `/var/lib/harn-usage` only in `model-proxy`. The proxy keeps the project key, forwards requests without the internal task header and records response IDs, task IDs, actual models, tiers, token counts and estimates in `usage.db`. Keep port 8080 internal. Outside Compose set `MODEL_USAGE_PATH` on the proxy and `HARN_MODEL_PROXY_URL` on the orchestrator to the internal proxy origin without a path.
+
+Keep the usage volume across upgrades. The automatic pre-deploy backup covers the orchestrator database. To back up accounting separately, run this command and copy the resulting file to protected backup storage.
+
+```sh
+docker compose exec -T model-proxy python - <<'PYTHON'
+import os, sqlite3, time
+path = os.environ["MODEL_USAGE_PATH"]
+target = f"{path}.{int(time.time())}.backup"
+with sqlite3.connect(path) as db, sqlite3.connect(target) as backup:
+    db.backup(backup)
+    assert backup.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+print(target)
+PYTHON
+```
+
+Restore the orchestrator database with its original task IDs and the matching usage database. Existing tasks have no historical charges imported. Workers already running at upgrade may send requests without a task ID.
+
+Check `/usage` in General before and after the live check below. A direct probe contributes to service totals without a task ID. During draft review, [enable `/ask`](drafting.md#ask-the-agent-about-a-draft) and send a question as an ordinary message. After the answer arrives, verify that `/usage` includes the new Codex usage in the task topic and in General. Restart the services and confirm the totals persist.
+
+Estimates cover text input, cached reads and output. They exclude tool fees and separate cache-write surcharges. Review [OpenAI pricing](https://developers.openai.com/api/docs/pricing) when adding models or changing tariffs in `harn/pricing.py`. For models with length bands, the long rate applies to the whole request above 272,000 input tokens including cached tokens. Unknown rates and incomplete token counts produce coverage warnings. Updating tariffs affects new responses only.
+
 ## Verify a live response through the proxy
 
 Read the effective forum model from the running service. The model resolver uses the configured default when the saved selection is unavailable.

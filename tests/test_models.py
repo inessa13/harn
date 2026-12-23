@@ -120,6 +120,7 @@ async def test_forum_model_and_run_reservation(settings, store, open_store, db_p
     recovered = await queue.next_run(int(time()), 120)
     assert recovered.run_id == started.run_id and recovered.state == "launched" and recovered.model == DEFAULT
     assert DEFAULT in codex_command(recovered)
+    assert f'model_providers.harn.http_headers.X-Harn-Task-Id="{recovered.task_id}"' in codex_command(recovered)
     assert await store.forum_model(-42, settings) == ALTERNATE
     await queue.thread(recovered, "thread-55")
     await queue.finish(recovered, result={"questions": ["Which branch?"]})

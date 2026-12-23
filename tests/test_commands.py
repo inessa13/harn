@@ -81,7 +81,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert first == second
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
-    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "clearchat",
+    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "usage", "clearchat",
                                                "notes", "ask", "delete", "releases", "rollback"]
     assert "/repos+" in next(item.description for item in menu if item.command == "repos")
     assert next(item.description for item in menu if item.command == "help") == "List available commands"
