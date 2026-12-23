@@ -62,7 +62,8 @@ async def test_delete_button_binding_and_restart(settings, store, db_path, open_
     assert "without topics" not in await status.forum_status(store.engine, store.health, -42)
 
 
-async def test_forum_scan_and_general_recovery(store, bot, settings, db_path, open_store, workspace):
+@pytest.mark.parametrize("reason", ["TOPIC_DELETED", "TOPIC_ID_INVALID"])
+async def test_forum_scan_and_general_recovery(store, bot, settings, db_path, open_store, workspace, reason):
     seed_task(db_path, "FAILED")
     edit = partial(edit_title, bot)
     assert await topic_titles.sync_one(store.engine, -42, edit)
@@ -72,7 +73,7 @@ async def test_forum_scan_and_general_recovery(store, bot, settings, db_path, op
     await general(bot, settings, store, 51, "/delete 3")
     assert "No confirmed" in (await drain(bot, store))["text"]
     bot.edit_forum_topic.reset_mock()
-    bot.edit_forum_topic.side_effect = TelegramBadRequest(method=EDIT, message="Bad Request: TOPIC_DELETED")
+    bot.edit_forum_topic.side_effect = TelegramBadRequest(method=EDIT, message=f"Bad Request: {reason}")
     for number in (52, 53):
         await general(bot, settings, store, number, "/status")
     store = await open_store()
@@ -108,6 +109,7 @@ async def test_forum_scan_and_general_recovery(store, bot, settings, db_path, op
 
 @pytest.mark.parametrize("error", [
     TelegramBadRequest(method=EDIT, message="Bad Request: TOPIC_CLOSED"),
+    TelegramBadRequest(method=EDIT, message="Bad Request: CHANNEL_INVALID"),
     TelegramBadRequest(method=EDIT, message="Bad Request: message to edit not found"),
     TelegramForbiddenError(method=EDIT, message="Forbidden"),
     TelegramNetworkError(method=EDIT, message="offline"),
@@ -206,7 +208,7 @@ async def test_upgrade_and_lost_delete_response(store, settings, db_path, bot, o
     await handle_update(click, settings, store, bot)
     bot.delete_forum_topic.assert_awaited_once()
     assert not read(db_path, "SELECT * FROM missing_topics")
-    bot.edit_forum_topic.side_effect = TelegramBadRequest(method=EDIT, message="Bad Request: topic not found")
+    bot.edit_forum_topic.side_effect = TelegramBadRequest(method=EDIT, message="Bad Request: TOPIC_ID_INVALID")
     now = int(time())
     monkeypatch.setattr(topic_titles, "time", lambda: now + 61)
     assert await topic_titles.sync_one(store.engine, -42, partial(edit_title, bot))

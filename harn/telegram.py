@@ -278,7 +278,9 @@ def missing_topic(exc: TelegramAPIError) -> bool:
     if not isinstance(exc, TelegramBadRequest):
         return False
     reason = exc.message.lower().removeprefix("bad request: ").replace("_", " ").strip()
-    return reason in {"topic deleted", "topic not found", "message thread not found", "forum topic not found"}
+    # Telegram rejects a previously registered thread ID this way after manual topic deletion.
+    return reason in {"topic deleted", "topic not found", "message thread not found", "forum topic not found",
+                      "topic id invalid"}
 
 
 async def delete_topic(client, store, incoming, message, data):
