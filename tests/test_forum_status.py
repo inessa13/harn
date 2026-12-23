@@ -89,7 +89,8 @@ async def test_existing_title_recovers_from_permission_error(settings, store, bo
 
 
 async def test_general_status_counts_only_forum_tasks(settings, store, bot, catalog, monkeypatch):
-    states = ["IMPLEMENTING", "IMPLEMENTING", "WAITING_APPROVAL", "DONE", "FAILED"]
+    states = ["IMPLEMENTING", "IMPLEMENTING", "WAITING_APPROVAL", "DONE", "FAILED",
+              "EXPLORE", "PRE_DRAFT_ASK", "LEAVING_CONVERSATION"]
     for thread, state in enumerate(states, start=10):
         await handle_update(event(thread, thread_id=thread), settings, store)
         await update_state(store, thread, state, '{"stage":"VERIFYING","reason":"private details"}')
@@ -106,8 +107,11 @@ async def test_general_status_counts_only_forum_tasks(settings, store, bot, cata
         pass
     reply = bot.send_message.await_args.kwargs
     assert "message_thread_id" not in reply
-    assert reply["text"].splitlines() == ["Orchestrator: Unknown", "In-progress tasks: 3", "WAITING_APPROVAL: 1",
-                                          "IMPLEMENTING: 2", "Problems:", "- Failed tasks: 1 (VERIFYING: 1)"]
+    assert reply["text"].splitlines() == [
+        "Orchestrator: Unknown", "In-progress tasks: 6", "EXPLORE: 1", "PRE_DRAFT_ASK: 1",
+        "LEAVING_CONVERSATION: 1", "WAITING_APPROVAL: 1", "IMPLEMENTING: 2",
+        "Problems:", "- Failed tasks: 1 (VERIFYING: 1)",
+    ]
     catalog.assert_not_called()
 
     unavailable = Mock()

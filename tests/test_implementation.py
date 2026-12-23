@@ -16,9 +16,10 @@ from harn.inspect_checkouts import inspect_checkout
 from harn.recording import record_one
 from harn.spec_recordings import RecordingQueue
 from harn.storage import ProjectBase
-from harn.telegram import deliver_one, handle_update
+from harn.telegram import deliver_one
 from harn.workspace import ensure_scaffold, task_directory
 from tests.fixtures import GIT_URLS, approval_event, event, write_change
+from tests.fixtures import handle_draft_update as handle_update
 from tests.test_drafting import output
 from tests.test_recording import TOPIC, approve, commit, git, recordings, remote
 

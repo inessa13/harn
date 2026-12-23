@@ -1,6 +1,6 @@
 # Task workspace preparation
 
-At startup harn resumes interrupted preparation, then picks up the oldest registered task. Each task gets a directory named for its numeric ID under `HARN_WORKSPACE_ROOT`. SQLite records each base branch, SHA, verification image and verification command before Git starts cloning that project.
+At startup harn resumes interrupted preparation, then picks up the oldest eligible task. A new task is eligible after a member chooses a start path. Each task gets a directory named for its numeric ID under `HARN_WORKSPACE_ROOT`. SQLite records the source branch and SHA before cloning. Draft preparation also requires and records the verification image and command. Draft after Explore or Ask reuses the pinned bases.
 
 ## Delete a task workspace and recorded change
 
@@ -51,9 +51,9 @@ For example, a failure for alias `ui` can report `git ls-remote (SSH) git@ssh.bi
 
 Read the topic notification or send `/details` to see the stage, affected alias and cause. Correct the missing catalog setting, restore access to the saved SHA, or inspect the reported path. Back up operator edits before moving a conflicting checkout aside. The worker checks existing origins, local branches, SHAs and working trees. It rebuilds interrupted clones in its private `.harn-staging/` directory.
 
-Send `/retry` in the original topic from any allowlisted personal account. At the start of the retry the worker fetches the selected meta-repository branch. It checks every registered alias and repository URL and updates each verification image and command from the same catalog revision, including projects already checked out. If the refresh fails, harn logs a warning and uses the last readable revision for that branch when available. You can retry directly after publishing a correction.
+Send `/retry` in the original topic from any allowlisted personal account. At the start of the retry the worker fetches the selected meta-repository branch. It checks every registered alias and repository URL. For Draft, it also updates verification images and commands from that catalog revision, including for projects already checked out. If the refresh fails, harn logs a warning and uses the last readable revision for that branch when available. You can retry directly after publishing a correction.
 
-The task keeps its ID. Each project with a recorded base keeps its branch and SHA even if the remote advanced or the catalog now selects a different branch. The old failure disappears from `/details` as soon as the retry is accepted. Once all checkouts and the shared OpenSpec change are ready, `/status` shows `SPEC_DRAFTING`.
+The task keeps its ID and selected path. Each project with a recorded base keeps its branch and SHA even if the remote advanced or the catalog now selects a different branch. The old failure disappears from `/details` as soon as the retry is accepted. Draft hands off to `SPEC_DRAFTING` once checkouts and the shared OpenSpec change are ready. Explore and Ask hand off to their read-only conversations without a shared change.
 
 ## Verify on EC2 in the test forum
 

@@ -5,19 +5,19 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 
 | Command | Where | Reply or action |
 | --- | --- | --- |
-| `/help` | Any topic, including General | List only the menu commands and their descriptions |
+| `/help` | Any topic, including General | List menu commands and explain the three task start choices |
 | `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
 | `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
 | `/releases` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
-| `/retry` | Task's dedicated topic | Resume failed preparation, drafting, specification recording, implementation, verification or publication. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
-| `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next drafting or implementation reservation uses the new choice. |
+| `/retry` | Task's dedicated topic | Resume failed preparation, exploration, drafting, specification recording, implementation, verification or publication. It does not bypass the start chooser. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
+| `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next Codex reservation uses the new choice, including Explore and Ask turns. |
 | `/usage` | Registered task topic or General | Show cumulative token usage and estimated cost for the task or the whole service. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
-| `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
+| `/ask` | Dedicated task topic | Leave pre-draft Explore or Ask and show the start choices again. During draft review, toggle questions about the saved revision instead. |
 | `/delete` | Task's dedicated topic | Request artifact cleanup or get a fresh **Delete topic** button after cleanup. |
 | `/delete <id>` | General | Confirm cleanup of an eligible task whose original topic is missing. |
 
@@ -25,9 +25,7 @@ On `/releases harn` or `/releases harn 2`, **Cancel** closes just that page. Any
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
-When preparation reaches `SPEC_DRAFTING`, harn queues a notice for the original topic. Newly prepared tasks enter the drafting queue automatically. A task already in `SPEC_DRAFTING` at upgrade waits for `/retry` in its own topic. Repeated commands schedule one initial run. Use `/details` to inspect progress.
-
-In `WAITING_CLARIFICATION`, use Telegram’s Reply action on the bot’s latest question message. Any allowlisted member can answer all questions together. The first accepted answer resumes the task’s saved session. Use `/details` to check whether the prompt is awaiting delivery.
+## Start a task
 
 To register a task, send both lines in a single message in its dedicated topic, substituting an alias from `/repos`.
 
@@ -36,11 +34,25 @@ repos: api
 Verify the API response
 ```
 
+The task stays in `NEW` until an allowlisted member selects one of three buttons. Send `/ask` to show the choices again.
+
+- **Draft specification** prepares the shared change and starts drafting. If drafting needs clarification, use Telegram’s Reply action on the latest question. The first accepted reply resumes the saved session.
+- **Explore first** reads the selected repositories and posts any questions together. Answer or ask a follow-up with an ordinary topic message. Telegram Reply is optional. Even with no open questions, the bot waits for **Draft specification**.
+- **Ask** starts a read-only conversation without a draft. If the task has no conversation yet, the registration description is the first question. Continue with ordinary messages.
+
+Send `/ask` during Explore or pre-draft Ask to return to all three buttons. Already accepted turns finish first. During this time the task shows `LEAVING_CONVERSATION` and does not accept new turns. In Explore you can also choose **Draft specification** on the latest answer. Old buttons expire when you send a follow-up or change modes. Draft reuses the conversation and the original repository commits. Implementation still requires review and approval.
+
+Choosing Explore or Ask turns off notes mode. Leave the conversation before enabling `/notes` again. While notes mode is on, the bot ignores ordinary messages, including `repos:` requests. Outside notes mode, a repeated `repos:` request keeps the original task and never becomes a question.
+
+Use `/details` to inspect pending work. For failed preparation or a task marked `FAILED` during Explore, use `/retry` with notes mode off. For a failed Ask turn, resend the question. Tasks already in `SPEC_DRAFTING` without a run at upgrade still wait for `/retry`.
+
+## Clear recent messages
+
 For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
 
 ## Check model usage
 
-Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Questions asked with `/ask` enabled count toward the task through its existing Codex session. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
+Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Explore, pre-draft Ask and review questions all count toward the task. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
 
 The report counts requests without a task separately. Only General includes their tokens and costs. Available token counts still contribute when rates or other counts are missing. The report lists excluded requests and missing counts by category. A request may have several gaps. Requests still in progress can appear as gaps until the proxy receives their final metrics.
 
@@ -48,7 +60,7 @@ The report counts requests without a task separately. Only General includes thei
 
 After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
 
-In General, `/status` counts in-progress tasks, including those waiting for clarification or approval. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
+In General, `/status` counts in-progress tasks, including tasks awaiting a start choice, clarification or approval. The breakdown includes `EXPLORE`, `PRE_DRAFT_ASK` and `LEAVING_CONVERSATION`. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
 
 Each General `/status` rechecks the titles of all registered topics with unfinished cleanup, even if their last title update succeeded. It skips confirmed missing topics. Concurrent requests share a scan. If a scan times out, the bot reports partial results. Send `/status` again to refresh them. A permissions error, a closed topic or a network failure cannot establish that a topic is missing.
 
@@ -214,7 +226,7 @@ Application revisions display a verified version tag alongside the seven-charact
 
 For the Compose commands, live proxy probe and controlled delivery restart on the test server, see the [test server guide](staging.md).
 
-1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. Register a new task for this check if the existing draft already skipped clarification. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
+1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. For a new task, choose **Draft specification** after registration. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
 2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
 3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
 4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
@@ -279,7 +291,7 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
    Verify task intake
    ```
 
-3. Record the ID from the reply, for example `Task #42 registered.`. With Compose, open the database using `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. For a local deployment, open the file specified by `HARN_DATABASE_PATH`. Run the query below. Check that the ID matches the reply, the chat and topic IDs match the test topic, and the task is present. The preparation worker can already have advanced it from `NEW`.
+3. Record the ID from the reply, for example `Task #42 registered.`. With Compose, open the database using `docker compose exec harn python -m sqlite3 /var/lib/harn/orchestrator.db`. For a local deployment, open the file specified by `HARN_DATABASE_PATH`. Run the query below. Check that the ID matches the reply, the chat and topic IDs match the test topic, and the task is present. Verify that it remains in `NEW` until you choose a start mode.
 
    ```sql
    SELECT id, chat_id, thread_id, state FROM tasks
@@ -290,11 +302,11 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General and select `/help`. Check that the reply lists the same commands and descriptions in order, with no footer. Repeat in a dedicated topic. Type `/repos+` to see the settings for the listed repositories.
+1. Open the command menu in General and select `/help`. Check that the reply lists the same commands and descriptions in order, followed by the three start choices. Repeat in a dedicated topic. Type `/repos+` to see the settings for the listed repositories.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check the cleanup result and send `/status` to verify the original ID and state.
 5. From a personal account outside the allowlist, send `/help` and confirm the bot stays silent.
 6. Send `/model` in General and select a model. Check that the same message confirms the selected model ID and no longer has buttons. Send `/model` again in General to reopen the picker, and in a dedicated topic to check that it shows the choice without buttons.
 
-After each drafting or implementation Codex run, the task topic receives the occupied context-window percentage when reliable measurements are available, or an explicit unavailable notice.
+After each Explore, Ask, drafting or implementation turn, the task topic receives the occupied context-window percentage when reliable measurements are available, or an explicit unavailable notice.

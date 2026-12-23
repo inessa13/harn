@@ -6,11 +6,15 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from time import time
+from uuid import uuid4
 
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from . import release_controls, artifact_runs, draft_runs, publication_runs, rebase_runs, release_runs, rollback_runs, spec_recordings, task_topics, topic_titles, verification_runs
+from . import (
+    artifact_runs, draft_runs, publication_runs, rebase_runs, release_controls, release_runs,
+    rollback_runs, spec_recordings, start_modes, task_topics, topic_titles, verification_runs,
+)
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage, has_repos_header
 from .revisions import RevisionError, binding, snapshot_files
@@ -63,6 +67,8 @@ class Task:
     artifact_state: str | None = None
     artifact_details: str | None = None
     artifact_links: list[tuple[str, str]] | None = None
+    start_mode: str | None = None
+    conversation_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -70,6 +76,7 @@ class Preparation:
     task_id: int
     attempt: int
     projects: dict[str, str]
+    mode: str = start_modes.DRAFT
 
 
 @dataclass(frozen=True)
@@ -129,6 +136,10 @@ class Store:
                     await conn.exec_driver_sql(
                         "ALTER TABLE tasks ADD COLUMN preparation_attempt INTEGER NOT NULL DEFAULT 0"
                     )
+                for name, definition in (("start_mode", "TEXT"), ("start_token", "TEXT"),
+                                         ("sources_ready", "INTEGER NOT NULL DEFAULT 0")):
+                    if name not in columns:
+                        await conn.exec_driver_sql(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS project_bases (
                         task_id INTEGER NOT NULL REFERENCES tasks(id), alias TEXT NOT NULL,
@@ -245,8 +256,9 @@ class Store:
 
             await conn.exec_driver_sql(
                 """
-                INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects, created_at)
-                VALUES (?, ?, ?, 'NEW', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+                INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects, created_at,
+                                   start_mode, start_token)
+                VALUES (?, ?, ?, 'NEW', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?)
                 ON CONFLICT(chat_id, thread_id) DO NOTHING
             """,
                 (
@@ -255,32 +267,53 @@ class Store:
                     message.user_id,
                     description,
                     json.dumps(projects, ensure_ascii=False),
+                    start_modes.CHOICE,
+                    uuid4().hex,
                 ),
             )
-            result = await conn.exec_driver_sql(
-                "SELECT id FROM tasks WHERE chat_id = ? AND thread_id = ?",
-                (message.chat_id, message.thread_id),
-            )
-            task_id = result.scalar_one()
-            await conn.exec_driver_sql(
-                """
-                INSERT INTO processed_updates (update_id, task_id, chat_id, thread_id, reply)
-                VALUES (?, ?, ?, ?, ?)
-            """,
-                (
-                    message.update_id,
-                    task_id,
-                    message.chat_id,
-                    message.thread_id,
-                    f"Task #{task_id} registered.",
-                ),
-            )
+            task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+            task_id = task.id
+            choosing = task.start_mode == start_modes.CHOICE
+            reply = f"Task #{task_id} registered."
+            if choosing:
+                reply += " How would you like to start?"
+            await self.save_topic_update(conn, message, reply, task_id=task_id,
+                                         markup=start_modes.keyboard(task.start_token) if choosing else None)
             return task_id
+
+    async def select_start(self, message: IncomingMessage, token: str, choice: str) -> bool:
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+            if (not task or not token or task.start_token != token or choice not in start_modes.LABELS
+                    or await artifact_runs.job_state(conn, task.id)):
+                return False
+            choosing = task.state == "NEW" and task.start_mode == start_modes.CHOICE
+            shortcut = task.state == start_modes.EXPLORE and choice == start_modes.DRAFT
+            if not (choosing or shortcut):
+                return False
+            if (await start_modes.pending(conn, task.id)
+                    or (await conn.exec_driver_sql("SELECT missing FROM task_topics WHERE id=?", (task.id,))).scalar()
+                    or not await self.save_topic_update(conn, message, task_id=task.id)):
+                return False
+            ready = task.sources_ready and choice in start_modes.CONVERSATIONS
+            if ready:
+                queued = await start_modes.enqueue(conn, task.id, choice)
+                reply = f"{start_modes.LABELS[choice]} is queued." if queued else "Ask is on. Send a question in this topic."
+                await conn.exec_driver_sql("UPDATE processed_updates SET reply = ?, next_attempt_at = 0 WHERE update_id = ?",
+                                           (reply, message.update_id))
+            await conn.exec_driver_sql("""
+                UPDATE tasks SET state = ?, start_mode = ?, start_token = NULL, latest_failure = NULL WHERE id = ?
+            """, (choice if ready else "NEW", choice, task.id))
+            if choice in start_modes.CONVERSATIONS:
+                await conn.exec_driver_sql("UPDATE topic_modes SET notes = 0 WHERE chat_id = ? AND thread_id = ?",
+                                           (message.chat_id, message.thread_id))
+            return True
 
     async def task(self, chat_id: int, thread_id: int, *, settings: Settings | None = None) -> Task | None:
         async with self.engine.connect() as conn:
             result = await conn.exec_driver_sql(
-                """SELECT tasks.id, tasks.state, description, projects, created_at, latest_failure,
+                """SELECT tasks.id, tasks.state, description, projects, created_at, latest_failure, start_mode,
                           (SELECT state FROM draft_runs WHERE task_id = tasks.id AND stage = 'SPEC_DRAFTING'
                            ORDER BY rowid DESC LIMIT 1) AS drafting,
                           EXISTS(SELECT 1 FROM draft_events e WHERE e.kind = 'question' AND e.message_id IS NOT NULL
@@ -316,7 +349,9 @@ class Store:
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
                         row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
                         verification,
-                        await publication_runs.details(conn, row.id), *await artifact_runs.describe(conn, row.id))
+                        await publication_runs.details(conn, row.id), *await artifact_runs.describe(conn, row.id),
+                        start_mode=row.start_mode,
+                        conversation_pending=row.state in start_modes.CONVERSATIONS and await start_modes.pending(conn, row.id))
 
     async def history(self, task_id: int) -> list[str]:
         async with self.engine.connect() as conn:
@@ -338,8 +373,8 @@ class Store:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             result = await conn.exec_driver_sql("""
-                SELECT id, state, preparation_attempt, projects FROM tasks
-                WHERE state IN ('PREPARING', 'NEW')
+                SELECT id, state, preparation_attempt, projects, start_mode FROM tasks
+                WHERE state = 'PREPARING' OR (state = 'NEW' AND start_mode IS NOT 'CHOICE')
                 ORDER BY state = 'NEW', id LIMIT 1
             """)
             row = result.first()
@@ -352,7 +387,7 @@ class Store:
                     "UPDATE tasks SET state = 'PREPARING', preparation_attempt = ? WHERE id = ?",
                     (attempt, row.id),
                 )
-            return Preparation(row.id, attempt, json.loads(row.projects))
+            return Preparation(row.id, attempt, json.loads(row.projects), row.start_mode or start_modes.DRAFT)
 
     async def project_bases(self, task_id: int) -> dict[str, ProjectBase]:
         async with self.engine.connect() as conn:
@@ -383,9 +418,13 @@ class Store:
         async with self.engine.begin() as conn:
             where = "WHERE id = ? AND state = 'PREPARING' AND preparation_attempt = ?"
             key = (job.task_id, job.attempt)
+            state = 'SPEC_DRAFTING' if job.mode == start_modes.DRAFT else job.mode
             if failure is None:
-                changed = await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' " + where, key)
-                reply = f"Task #{job.task_id} · SPEC_DRAFTING\n{DRAFTING_NOTICE}"
+                changed = await conn.exec_driver_sql("UPDATE tasks SET state = ?, sources_ready = 1 " + where, (state, *key))
+                notice = {start_modes.DRAFT: DRAFTING_NOTICE,
+                          start_modes.EXPLORE: "The workspace is ready. Exploration is queued.",
+                          start_modes.ASK: "The workspace is ready. The first Ask turn is queued."}[job.mode]
+                reply = f"Task #{job.task_id} · {state}\n{notice}"
             else:
                 details = json.dumps({"stage": failure.stage, "reason": failure.reason, "project": failure.project})
                 changed = await conn.exec_driver_sql(
@@ -393,16 +432,21 @@ class Store:
                 )
                 project = f" ({failure.project})" if failure.project is not None else ""
                 reply = f"Task #{job.task_id} failed during PREPARING{project}: {failure.reason}"
+                if job.mode in start_modes.CONVERSATIONS:
+                    reply += " Use /retry to resume the selected mode."
             if not changed.rowcount:
                 return
             if failure is None:
-                await draft_runs.enqueue_initial(conn, job.task_id)
+                if job.mode == start_modes.DRAFT:
+                    await draft_runs.enqueue_initial(conn, job.task_id)
+                else:
+                    await start_modes.enqueue(conn, job.task_id, job.mode)
             await conn.exec_driver_sql(
                 "INSERT INTO preparation_events (task_id, attempt, reply) VALUES (?, ?, ?)",
                 (*key, reply),
             )
         if failure is None:
-            log.info("Task #%s: PREPARING → SPEC_DRAFTING", job.task_id)
+            log.info("Task #%s: PREPARING → %s", job.task_id, state)
 
     async def retry_task(self, message: IncomingMessage, registration_hint: str, settings: Settings) -> None:
         async with self.engine.begin() as conn:
@@ -415,7 +459,7 @@ class Store:
             if not inserted.rowcount:
                 return
             result = await conn.exec_driver_sql(
-                "SELECT id, state, latest_failure FROM tasks WHERE chat_id = ? AND thread_id = ?",
+                "SELECT id, state, start_mode, latest_failure FROM tasks WHERE chat_id = ? AND thread_id = ?",
                 (message.chat_id, message.thread_id),
             )
             task = result.first()
@@ -427,7 +471,11 @@ class Store:
                                             "Use /delete to inspect or retry cleanup.", message.update_id))
                 return
             stage = json.loads(task.latest_failure)["stage"] if task.latest_failure else None
-            if task.state == "FAILED" and stage == "PREPARING":
+            if (task.state == "FAILED" and task.start_mode in start_modes.CONVERSATIONS
+                    and (await conn.exec_driver_sql("SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                                    (message.chat_id, message.thread_id))).scalar()):
+                reply = "Turn off /notes before retrying the conversation."
+            elif task.state == "FAILED" and stage == "PREPARING":
                 await conn.exec_driver_sql(
                     """UPDATE tasks SET state = 'PREPARING', preparation_attempt = preparation_attempt + 1
                        WHERE id = ?""", (task.id,),
@@ -442,8 +490,9 @@ class Store:
                     reply = f"Implementation queued for task #{task.id}."
                 else:
                     reply = f"No new implementation scheduled for task #{task.id}. Use /details to inspect progress."
-            elif task.state == "FAILED" and stage in {"SPEC_DRAFTING", "IMPLEMENTING"}:
-                label = "Implementation" if stage == "IMPLEMENTING" else "Specification drafting"
+            elif task.state == "FAILED" and stage in {"SPEC_DRAFTING", "IMPLEMENTING", start_modes.EXPLORE}:
+                label = {"IMPLEMENTING": "Implementation", "SPEC_DRAFTING": "Specification drafting",
+                         start_modes.EXPLORE: "Exploration"}[stage]
                 if await draft_runs.retry_failure(conn, task.id, stage):
                     reply = f"{label} queued again for task #{task.id}."
                 else:
@@ -455,9 +504,13 @@ class Store:
                     reply = f"Specification drafting queued for task #{task.id}."
                 else:
                     reply = f"Drafting has already been scheduled for task #{task.id}."
+            elif task.state == "NEW" and task.start_mode == start_modes.CHOICE:
+                reply = f"Task #{task.id} is NEW and waiting for a start selection. {start_modes.CHOOSE}"
+            elif task.state == start_modes.ASK:
+                reply = "Resend your question to retry a failed Ask turn."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
-                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, drafting, recording, implementation, verification or publication failure."
+                reply = f"Task #{task.id} is {state}. Use /retry after a preparation, exploration, drafting, recording, implementation, verification or publication failure."
             await conn.exec_driver_sql(
                 "UPDATE processed_updates SET reply = ?, task_id = ? WHERE update_id = ?",
                 (reply, task.id, message.update_id),
@@ -470,6 +523,21 @@ class Store:
                                                (message.chat_id, message.thread_id))).first()
             if mode and mode.notes:
                 await self.save_topic_update(conn, message)
+                return True
+            task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+            if task and (task.state in (*start_modes.CONVERSATIONS, start_modes.LEAVING)
+                         or task.state == "NEW" and task.start_mode == start_modes.CHOICE):
+                if has_repos_header(message.text):
+                    return False
+                if task.state == start_modes.LEAVING:
+                    await self.save_topic_update(conn, message, "The conversation is ending. Wait for the start choices.")
+                elif task.start_mode == start_modes.CHOICE:
+                    await self.save_topic_update(conn, message, start_modes.CHOOSE, task_id=task.id,
+                                                 markup=start_modes.keyboard(task.start_token))
+                elif (message.text.strip() and not await artifact_runs.job_state(conn, task.id)
+                      and await self.save_topic_update(conn, message, task_id=task.id)):
+                    await conn.exec_driver_sql("UPDATE tasks SET start_token = NULL WHERE id = ?", (task.id,))
+                    await start_modes.enqueue(conn, task.id, task.state, message.text, message_id)
                 return True
             if reply_to and message.text.strip() and await rebase_runs.answer(conn, message, reply_to):
                 return True
@@ -657,13 +725,20 @@ class Store:
                     WHERE e.next_attempt_at <= ?
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply,
-                           CASE WHEN r.stage = 'ASK' THEN 'ask' ELSE e.kind END, e.next_attempt_at, e.markup, r.reply_to
+                           CASE WHEN r.stage = 'ASK' THEN 'ask'
+                                WHEN r.stage IN ('EXPLORE','PRE_DRAFT_ASK') THEN 'conversation'
+                                ELSE e.kind END, e.next_attempt_at, e.markup,
+                           CASE WHEN e.kind != 'chooser' THEN r.reply_to END
                     FROM draft_events e JOIN draft_runs r ON r.run_id = e.run_id JOIN tasks t ON t.id = r.task_id
                     WHERE e.next_attempt_at <= ?
                       AND (r.stage != 'ASK' OR NOT EXISTS (
                           SELECT 1 FROM draft_runs earlier JOIN draft_events part ON part.run_id = earlier.run_id
                           WHERE earlier.task_id = t.id AND earlier.stage = 'ASK' AND part.id < e.id
                             AND part.next_attempt_at IS NOT NULL))
+                      AND (r.stage NOT IN ('EXPLORE','PRE_DRAFT_ASK') OR NOT EXISTS (
+                          SELECT 1 FROM draft_runs earlier JOIN draft_events part ON part.run_id = earlier.run_id
+                          WHERE earlier.task_id = t.id AND earlier.stage IN ('EXPLORE','PRE_DRAFT_ASK')
+                            AND part.id < e.id AND part.next_attempt_at IS NOT NULL))
                       AND (e.kind != 'context' OR NOT EXISTS (
                           SELECT 1 FROM draft_events outcome WHERE outcome.run_id = r.run_id
                           AND outcome.kind IN ('question','summary','card','implementation','failure')
@@ -680,7 +755,7 @@ class Store:
                 ) AS outgoing
                 WHERE NOT EXISTS (SELECT 1 FROM missing_topics m WHERE m.chat_id=outgoing.chat_id
                                   AND m.thread_id=outgoing.thread_id)
-                ORDER BY next_attempt_at, event IN ('artifact','publication'), event, id LIMIT 1
+                ORDER BY next_attempt_at, event IN ('artifact','publication'), event = 'conversation', event, id LIMIT 1
             """,
                 (now, now, now, now, now, now, now, now),
             )
@@ -771,17 +846,36 @@ class Store:
 
     @staticmethod
     async def save_topic_update(conn: AsyncConnection, message: IncomingMessage, reply: str = "",
-                                *, task_id: int | None = None) -> bool:
+                                *, task_id: int | None = None, markup: str | None = None) -> bool:
         inserted = await conn.exec_driver_sql("""
-            INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,next_attempt_at)
-            VALUES(?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING
-        """, (message.update_id, task_id, message.chat_id, message.thread_id, reply, 0 if reply else None))
+            INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,next_attempt_at,markup)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING
+        """, (message.update_id, task_id, message.chat_id, message.thread_id, reply, 0 if reply else None, markup))
         return bool(inserted.rowcount)
 
     async def toggle_ask(self, message: IncomingMessage, workspace_root: Path) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             coordinates = (message.chat_id, message.thread_id)
+            task = await start_modes.task_in_topic(conn, *coordinates)
+            if task and (task.state in start_modes.CONVERSATIONS or task.state == start_modes.LEAVING
+                         or task.state == "FAILED" and task.start_mode == start_modes.EXPLORE and task.sources_ready):
+                if await artifact_runs.job_state(conn, task.id):
+                    await self.save_topic_update(conn, message, "Artifact cleanup was accepted. Use /delete to inspect it.")
+                    return
+                if task.state == start_modes.LEAVING or await start_modes.pending(conn, task.id):
+                    if await self.save_topic_update(conn, message, "Returning to the start choices after accepted turns finish.", task_id=task.id):
+                        await conn.exec_driver_sql("UPDATE tasks SET state = ?, start_token = NULL WHERE id = ?",
+                                                   (start_modes.LEAVING, task.id))
+                elif await self.save_topic_update(conn, message, start_modes.CHOOSE, task_id=task.id):
+                    markup = await start_modes.choose_again(conn, task.id)
+                    await conn.exec_driver_sql("UPDATE processed_updates SET markup = ? WHERE update_id = ?",
+                                               (markup, message.update_id))
+                return
+            if task and task.state == "NEW" and task.start_mode == start_modes.CHOICE:
+                await self.save_topic_update(conn, message, start_modes.CHOOSE, task_id=task.id,
+                                             markup=start_modes.keyboard(task.start_token))
+                return
             mode = (await conn.exec_driver_sql("SELECT notes, ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
                                                coordinates)).first()
             enable = not (mode and mode.ask)
@@ -806,6 +900,11 @@ class Store:
     async def toggle_notes(self, message: IncomingMessage) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+            if task and (task.state in (*start_modes.CONVERSATIONS, start_modes.LEAVING)
+                         or task.state in {"NEW", "PREPARING"} and task.start_mode in start_modes.CONVERSATIONS):
+                await self.save_topic_update(conn, message, "Use /ask to leave the conversation before enabling /notes.")
+                return
             if (await conn.exec_driver_sql("SELECT ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
                                           (message.chat_id, message.thread_id))).scalar():
                 await self.save_topic_update(conn, message, "Turn off /ask before enabling /notes.")

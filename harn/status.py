@@ -5,9 +5,12 @@ from time import monotonic
 
 from sqlalchemy.exc import OperationalError
 
+from . import start_modes
+
 
 ACTIVE_STATES = (
-    "NEW", "PREPARING", "SPEC_DRAFTING", "WAITING_CLARIFICATION", "WAITING_APPROVAL",
+    "NEW", "PREPARING", *start_modes.CONVERSATIONS, start_modes.LEAVING,
+    "SPEC_DRAFTING", "WAITING_CLARIFICATION", "WAITING_APPROVAL",
     "RECORDING_SPEC", "IMPLEMENTING", "VERIFYING", "PUBLISHING",
 )
 FRESHNESS = 90

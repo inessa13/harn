@@ -17,7 +17,7 @@ from docker.types import LogConfig, Mount
 from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_agent
+from . import rebase_agent, start_modes
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run
 from .interfaces import RunEvent
@@ -62,6 +62,18 @@ def codex_command(run: Run | rebase_agent.Turn) -> list[str]:
             f"Member's question:\n{run.input}"
         )
         return [*command, "--", prompt]
+    if run.conversing:
+        if run.stage == start_modes.EXPLORE:
+            instructions = ('Explore the task before drafting. Inspect the selected projects, surface relevant trade-offs '
+                            'and open questions, and answer the member’s follow-ups. Return only JSON: '
+                            '{"questions":["..."]} for open questions or {"answer":"..."} for an answer or when '
+                            'no clarification is needed.')
+        else:
+            instructions = ('Answer the member’s input using the selected projects and any saved conversation. '
+                            'Do not require a decision or lead an exploration. Return only JSON: {"answer":"..."}.')
+        return [*command, "--", f"{instructions}\nUse English. The projects under repos/ are read-only: "
+                f"{json.dumps(run.projects)}. Do not edit files, draft a specification or start implementation.\n\n"
+                f"Member input:\n{run.input}"]
     prompt = (
         f"Draft the shared OpenSpec change in openspec/changes/task-{run.task_id}/. "
         f"Read the selected projects under repos/: {json.dumps(run.projects)}. "
@@ -80,9 +92,10 @@ def worker_mounts(settings: Settings, run: Run, *, inspect: bool = False) -> lis
     task = root / str(run.task_id)
     host = settings.host_workspace_root or root
     change = Path(f"openspec/changes/task-{run.task_id}")
-    paths = [(task / ".codex", Path(".codex"), False),
-             (task / "openspec/config.yaml", Path("openspec/config.yaml"), True),
-             (question_snapshot(root, run) if run.asking else task / change, change, run.asking)]
+    paths = [(task / ".codex", Path(".codex"), False)]
+    if not run.conversing:
+        paths.extend([(task / "openspec/config.yaml", Path("openspec/config.yaml"), True),
+                      (question_snapshot(root, run) if run.asking else task / change, change, run.asking)])
     if inspect:
         paths = []
     paths.extend((path, path.relative_to(task), inspect or not run.implementing)

@@ -9,7 +9,7 @@ from harn.cleanup import cleanup_one
 from harn.review import paginate
 from harn.telegram import deliver_one, handle_update
 from harn.turns import session_context
-from tests.fixtures import approval_event, event
+from tests.fixtures import approval_event, event, select_draft
 
 
 pytestmark = pytest.mark.asyncio
@@ -97,6 +97,7 @@ async def test_context_report_is_durable_and_deduplicated(settings, store, open_
     from harn.draft_runs import DraftQueue
 
     await handle_update(event(1), settings, store)
+    await select_draft(store, 10)
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 600)

@@ -2,6 +2,8 @@ from time import time
 
 from aiogram.types import Update
 
+from harn.intake import IncomingMessage, has_repos_header
+
 
 CATALOG = {
     "api": {"url": "https://github.com/example/api"},
@@ -70,3 +72,23 @@ def release_event(number, data, keyboard, *, message_id=800, **kwargs):
         "reply_markup": InlineKeyboardMarkup(inline_keyboard=keyboard),
     })
     return update.model_copy(update={"callback_query": update.callback_query.model_copy(update={"message": source})})
+
+
+async def select_draft(store, topic, *, chat_id=-42):
+    async with store.engine.connect() as conn:
+        task = (await conn.exec_driver_sql("SELECT id, start_token FROM tasks WHERE chat_id=? AND thread_id=? "
+                                           "AND state='NEW' AND start_mode='CHOICE'", (chat_id, topic))).first()
+    if task:
+        await store.select_start(IncomingMessage(-task.id, chat_id, topic, 7, ""), task.start_token, "DRAFT")
+
+
+async def handle_draft_update(update, settings, store, bot=None):
+    from harn.telegram import handle_update
+
+    await handle_update(update, settings, store, bot)
+    message = update.message
+    if (message and message.text and has_repos_header(message.text) and message.is_topic_message
+            and (message.message_thread_id or 0) > 1 and message.from_user
+            and message.from_user.id in settings.allowed_user_ids and not message.from_user.is_bot
+            and message.chat.id == settings.chat_id):
+        await select_draft(store, message.message_thread_id, chat_id=message.chat.id)

@@ -177,7 +177,7 @@ async def test_restart_replay_cutoff_and_partial_result(settings, store, open_st
     assert (-42, 10, 312) in tracked(db_path)
     await handle_update(event(5012, "/status", message_id=313), settings, store)
     assert await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · NEW"
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · NEW · waiting for start selection"
 
 
 async def test_batch_rechecks_age_after_retry(settings, store, bot):

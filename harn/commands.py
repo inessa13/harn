@@ -1,6 +1,7 @@
 import json
 from typing import NamedTuple
 
+from . import start_modes
 from .catalog import project_url
 from .storage import DRAFTING_NOTICE, Task
 
@@ -15,19 +16,21 @@ COMMANDS = [
     Command(command="repos", description="List repository aliases. Type /repos+ for all settings."),
     Command(command="status", description="Show task state in its topic or orchestrator status in General"),
     Command(command="details", description="Show this topic's task details"),
-    Command(command="retry", description="Retry preparation, drafting, recording, implementation, verification or publication"),
+    Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
     Command(command="usage", description="Show token usage and estimated cost for this task or the whole service in General"),
     Command(command="clearchat", description="Confirm clearing recent tracked messages in this topic"),
     Command(command="notes", description="Toggle notes mode in this dedicated topic"),
-    Command(command="ask", description="Toggle questions for the agent during draft review"),
+    Command(command="ask", description="Exit a pre-draft conversation or toggle review questions"),
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="releases", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
-HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
+HELP = ("\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
+        + "\n\nAfter registering a task, choose Draft specification, Explore first, or Ask. "
+          "Send ordinary messages in Explore or Ask. Use /ask to return to the choices.")
 TOPIC_HINT = "Open the task's dedicated topic to use this command."
 CHAT_HINT = "Use /status to see this task or /help for available commands."
 REPOS_USAGE = "Usage: /repos [positive page number], for example /repos 2."
@@ -84,6 +87,17 @@ def task_details(task: Task) -> str:
         f"Repositories: {', '.join(task.projects)}",
         f"Description:\n{task.description}",
     ]
+    if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
+        fields.append(start_modes.CHOOSE + " Use /ask to show the buttons again.")
+    elif task.state in start_modes.CONVERSATIONS:
+        fields.append(f"{start_modes.LABELS[task.state]} is active. Send a message or use /ask to return to the choices.")
+        if task.conversation_pending:
+            fields.append("A conversation turn is queued or running.")
+    elif task.state == start_modes.LEAVING:
+        fields.append("Returning to the start choices after accepted conversation turns finish.")
+    elif task.state in {"NEW", "PREPARING"} and task.start_mode in start_modes.LABELS:
+        label = start_modes.LABELS[task.start_mode]
+        fields.append(f"Preparation for {label} is queued." if task.state == "NEW" else f"Preparing for {label}.")
     if task.state == "SPEC_DRAFTING":
         messages = {
             None: "The workspace is ready. Use /retry in this topic to start drafting.",
@@ -133,4 +147,7 @@ def task_details(task: Task) -> str:
         if task.failure.project is not None:
             fields.append(f"Repository: {task.failure.project}")
         fields.append(f"Reason: {task.failure.reason}")
+        if (not task.artifact_state and task.failure.stage in {"PREPARING", start_modes.EXPLORE}
+                and task.start_mode in start_modes.LABELS):
+            fields.append(f"Use /retry to resume {start_modes.LABELS[task.start_mode]}.")
     return "\n".join(fields)

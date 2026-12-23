@@ -6,15 +6,15 @@ Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose
 
 | Worker path | Access |
 | --- | --- |
-| `/task/repos/<alias>` for each registered project | Read during drafting, read and write during implementation |
-| `/task/openspec/config.yaml` | Read |
-| `/task/openspec/changes/task-<id>` | Read and write |
+| `/task/repos/<alias>` for each registered project | Read-only before implementation, read and write during implementation |
+| `/task/openspec/config.yaml` | Read-only during drafting, review and implementation. Omitted for Explore and pre-draft Ask. |
+| `/task/openspec/changes/task-<id>` | Writable during drafting and implementation, read-only saved snapshot during review Ask, not mounted in pre-draft conversations |
 | `/task/.codex` | Read and write, persisted for continuation |
 | `/tmp` | Drafts use tmpfs. Implementation uses a disposable Docker volume for build tools and caches. |
 
 `HARN_IMPLEMENTATION_MEMORY_MIB` sets the implementation worker's memory limit in MiB (default 768). Choose a value that leaves enough memory for the host, orchestrator and proxy. The scheduler removes the anonymous volume together with its worker after saving the result. Tools stored there need to be installed again on retry. Check Docker memory events and free disk space before retrying a resource failure.
 
-Successful preparation queues the first run. Tasks already prepared when upgrading wait for an allowlisted member to send `/retry` in their topic. Repeating the command or restarting the service preserves the same reservation. Failed preparation still uses the original retry workflow.
+New tasks wait for a [start choice](telegram.md#start-a-task). Draft prepares the shared change before the first drafting reservation. Explore and pre-draft Ask need only the selected repositories at their recorded base commits. They leave the OpenSpec change for Draft. The same session carries into Draft if a member chooses it later. All these modes use the same worker slot and model reservation. Existing tasks already in `SPEC_DRAFTING` without a run wait for an allowlisted member to send `/retry` in their topic.
 
 Recording a specification commit queues implementation in the same SQLite transaction. An existing task in `IMPLEMENTING` without an attempt waits for `/retry` in its topic. Drafting and implementation share the same worker slot, deadline policy and forum model selection. The worker resumes the saved thread. The first attempt for each revision restores the approved archive after verifying its hash. Retries retain the working change, task checkboxes and partial repository work.
 

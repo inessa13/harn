@@ -1,6 +1,6 @@
 # harn
 
-harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories and approves its specification. Codex implements the recorded revision and runs tests. harn independently verifies every local commit in a fresh Docker checkout. After all checks pass, harn pushes each changed project’s verified commit and opens or reuses a pull request on GitHub.com or Bitbucket Cloud. Each PR links to the approved specification. The team decides when to merge.
+harn coordinates spec-driven development with Codex and Telegram. In a Telegram topic, a team submits a task for one or more repositories. Members can explore the code or ask questions before starting the specification draft. Codex implements the recorded revision and runs tests. harn independently verifies every local commit in a fresh Docker checkout. After all checks pass, harn pushes each changed project’s verified commit and opens or reuses a pull request on GitHub.com or Bitbucket Cloud. Each PR links to the approved specification. The team decides when to merge.
 
 ## Meta-repository
 
@@ -10,7 +10,7 @@ Each deployment sets its meta-repository URL through `HARN_META_REPO_URL`. The o
 
 **Before upgrading**, [inventory waiting publications](docs/staging.md#upgrade-to-automatic-publication). Startup automatically processes existing `PUBLISHING` tasks.
 
-Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Pre-pull the [verification images](docs/workspace.md#independent-verification) on the worker host. Existing `NEW` tasks enter preparation automatically. [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
+Before starting the service, set `verification_image` and `verification_command` for each project selected by pending tasks. Pre-pull the [verification images](docs/workspace.md#independent-verification) on the worker host. Legacy `NEW` tasks enter preparation automatically. Newly registered tasks wait for a [start choice](docs/telegram.md#start-a-task). [Example catalog](docs/workspace.md#configure-the-catalog-and-git-access)
 
 ## Project structure
 

@@ -8,8 +8,9 @@ from pathlib import Path
 from time import time
 from uuid import UUID
 
+from . import start_modes
 from .config import Settings
-from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_result, session_rollout
+from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_exploration, parse_result, session_rollout
 from .implementation import ImplementationError, parse_implementation, restore_change
 from .interfaces import RuntimeRunner
 from .revision_labels import project_labels
@@ -52,14 +53,14 @@ def context_percent(output: bytes) -> int | None:
 def session_context(settings: Settings, run: Run, thread_id: str | None) -> int | None:
     """Read the current turn's Codex rollout token-count event, not cumulative usage."""
     path = session_rollout(settings.workspace_root, run.task_id, thread_id)
-    asking = getattr(run, "asking", False)
-    if path is None or (asking and (run.rollout_offset is None or thread_id != run.resume_thread)):
+    resumed_chat = getattr(run, "resumed_chat", False)
+    if path is None or (resumed_chat and (run.rollout_offset is None or thread_id != run.resume_thread)):
         return None
     try:
         current = False
         latest = None
         with path.open(encoding="utf-8") as stream:
-            if asking:
+            if resumed_chat:
                 stream.seek(run.rollout_offset)
             for line in stream:
                 event = json.loads(line)
@@ -68,7 +69,7 @@ def session_context(settings: Settings, run: Run, thread_id: str | None) -> int 
                     continue
                 if payload.get("type") == "task_started":
                     started = payload.get("started_at")
-                    current = asking or (type(started) is int and run.deadline - 1800 <= started <= run.deadline)
+                    current = resumed_chat or (type(started) is int and run.deadline - 1800 <= started <= run.deadline)
                     latest = None
                 elif current and payload.get("type") == "token_count":
                     info = payload.get("info") or {}
@@ -150,9 +151,10 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         return
 
     event = await asyncio.to_thread(runtime.observe, run)
-    if run.asking and event.status in ("missing", "created") and time() < run.deadline:
+    if run.resumed_chat and event.status in ("missing", "created") and time() < run.deadline:
         if event.status == "created" or run.state == "reserved":
-            archive = await queue.question_archive(run)
+            if run.asking:
+                archive = await queue.question_archive(run)
             rollout = await asyncio.to_thread(session_rollout, settings.workspace_root, run.task_id, run.resume_thread)
             if rollout is None:
                 raise DraftError("The saved conversation could not be resumed.")
@@ -162,8 +164,9 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
                         offset = (await asyncio.to_thread(rollout.stat)).st_size
                     except OSError:
                         raise DraftError("The saved conversation could not be resumed.") from None
-                    await queue.mark_question_rollout(run, offset)
-                await asyncio.to_thread(prepare_question_snapshot, settings.workspace_root, run, archive)
+                    await queue.mark_rollout(run, offset)
+                if run.asking:
+                    await asyncio.to_thread(prepare_question_snapshot, settings.workspace_root, run, archive)
     if event.status == "missing":
         if run.state == "launched":
             raise DraftError("The launched Codex container is missing.")
@@ -192,7 +195,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
     except DraftError as exc:
         thread_error = exc
         thread_id = None
-    if (event.status == "finished" or expired) and (not run.asking or not thread_error):
+    if (event.status == "finished" or expired) and (not run.resumed_chat or not thread_error):
         measured = await asyncio.to_thread(session_context, settings, run, thread_id or run.thread_id or run.resume_thread)
         await queue.observe_context(run, measured if measured is not None else context_percent(output))
     if event.status == "finished":
@@ -202,7 +205,8 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
             raise thread_error
         if not thread_id:
             raise DraftError("Codex did not report a thread ID.")
-        result = draft_result(output, implementing=run.implementing, asking=run.asking)
+        result = draft_result(output, implementing=run.implementing, asking=run.asking or run.stage == start_modes.ASK,
+                              parser=parse_exploration if run.stage == start_modes.EXPLORE else None)
         if run.implementing:
             heads = None
             labels = None

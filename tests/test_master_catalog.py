@@ -8,8 +8,8 @@ from harn.git_providers import provider_for
 from harn.git_urls import Repository
 from harn.preparation import prepare_one
 from harn.publication import Batch, Project, publish_project
-from harn.telegram import handle_update
 from tests.fixtures import event
+from tests.fixtures import handle_draft_update as handle_update
 from tests.test_preparation import commit, git
 from tests.test_publication import Remotes
 

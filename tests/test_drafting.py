@@ -13,8 +13,8 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from harn.draft_runs import DraftQueue
 from harn.drafting import DraftError, RuntimeRunner, draft_result, process_run
-from harn.telegram import handle_update
 from tests.fixtures import event
+from tests.fixtures import handle_draft_update as handle_update
 
 
 @pytest.mark.asyncio
@@ -50,7 +50,9 @@ async def test_upgrade_does_not_dispatch_until_topic_retry(db_path, open_store, 
     assert runs[0].task_id == 1 and runs[0].input == "Draft 1" and runs[0].projects == ["api", "ui"]
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT task_id, state FROM draft_runs").fetchall() == [(1, "reserved")]
-        assert db.execute("SELECT * FROM tasks ORDER BY id").fetchall() == tasks
+        assert db.execute("SELECT id,chat_id,thread_id,user_id,state,description,projects,created_at,latest_failure,"
+                          "preparation_attempt FROM tasks ORDER BY id").fetchall() == tasks
+        assert db.execute("SELECT start_mode FROM tasks ORDER BY id").fetchall() == [(None,), (None,)]
         assert db.execute("SELECT * FROM project_bases ORDER BY task_id, alias").fetchall() == bases
 
 

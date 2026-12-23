@@ -33,7 +33,7 @@ async def test_registration_survives_reopen(store, db_path, aliases):
         ).fetchone()
     assert (state, text) == ("NEW", description)
     assert json.loads(projects) == {alias: CATALOG[alias]["url"] for alias in aliases}
-    assert update == (task_id, -42, 11, f"Task #{task_id} registered.", 0)
+    assert update == (task_id, -42, 11, f"Task #{task_id} registered. How would you like to start?", 0)
 
 
 async def test_failure_to_queue_confirmation_rolls_back_task(store, db_path):

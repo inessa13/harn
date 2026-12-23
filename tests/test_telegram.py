@@ -91,9 +91,11 @@ async def test_corrected_request_after_rejection(settings, store, bot, intake_lo
     assert (state, saved_description) == ("NEW", description)
     assert ("harn.telegram", logging.INFO, f"Request accepted update_id=11 task_id={task_id}") in intake_log.record_tuples
     assert description not in intake_log.text
-    bot.send_message.assert_awaited_with(
-        chat_id=-42, message_thread_id=10, text=f"Task #{task_id} registered."
-    )
+    sent = bot.send_message.await_args.kwargs
+    assert (sent["chat_id"], sent["message_thread_id"], sent["text"]) == (
+        -42, 10, f"Task #{task_id} registered. How would you like to start?")
+    assert [button.text for button in sent["reply_markup"].inline_keyboard[0]] == [
+        "Draft specification", "Explore first", "Ask"]
 
     await handle_update(event(12, "repos: ui\nAnother request in this topic"), settings, store)
     assert f"Request accepted update_id=12 task_id={task_id}" in intake_log.messages
@@ -132,9 +134,10 @@ async def test_confirmation_retried_after_restart(settings, store, open_store, b
     assert bot.send_message.await_args_list == [first_send, first_send]
     with sqlite3.connect(settings.database_path) as db:
         [(task_id,)] = db.execute("SELECT id FROM tasks")
-    assert first_send.kwargs == {
-        "chat_id": -42, "message_thread_id": 10, "text": f"Task #{task_id} registered."
-    }
+    sent = first_send.kwargs
+    assert (sent["chat_id"], sent["message_thread_id"], sent["text"]) == (
+        -42, 10, f"Task #{task_id} registered. How would you like to start?")
+    assert len(sent["reply_markup"].inline_keyboard[0]) == 3
 
 
 async def test_polling_retries_uncommitted_update(settings, store, bot, intake_log):
