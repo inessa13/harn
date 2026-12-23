@@ -1,15 +1,17 @@
 import re
 import sqlite3
+from functools import partial
 from unittest.mock import patch
 
 import pytest
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendMessage
 
+from harn import topic_titles
 from harn.catalog import CatalogUnavailable
 from harn.commands import CHAT_HINT, EXAMPLE, REPOS_USAGE
 from harn.storage import ExecutionFailure
-from harn.telegram import deliver_one, handle_update, register_menu
+from harn.telegram import deliver_one, edit_title, handle_update, register_menu
 from tests.fixtures import event
 
 
@@ -146,6 +148,8 @@ async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_
         ("/status", None, "In-progress tasks: 1"), ("/details", None, "dedicated topic"),
     ], 4):
         await handle_update(event(number, command, thread_id=thread), settings, store, bot)
+        if command == "/status" and thread is None:
+            assert await topic_titles.refresh_status(store, settings.chat_id, partial(edit_title, bot))
         await deliver_one(bot, store)
         args = bot.send_message.await_args.kwargs
         assert expected in args["text"]

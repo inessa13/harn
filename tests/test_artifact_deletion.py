@@ -113,7 +113,9 @@ async def test_confirm_and_clean_local_only(store, open_store, settings, db_path
     assert "skipped (no saved recordings)" in task.artifact_details
     assert read(db_path, "SELECT count(*) FROM artifact_events") == [(1,)]
     await handle_update(event(103, "/delete", thread_id=TOPIC), settings, restarted, bot)
-    assert read(db_path, "SELECT reply FROM processed_updates WHERE update_id=103") == [("Task #3 artifact cleanup: complete.",)]
+    reply, markup = read(db_path, "SELECT reply,markup FROM processed_updates WHERE update_id=103")[0]
+    assert reply.startswith("Task #3 artifact cleanup: complete.") and "permanently" in reply
+    assert "Delete topic" in markup
     while await deliver_one(bot, restarted):
         pass
     assert "Artifact cleanup: complete" in bot.send_message.await_args.kwargs["text"]

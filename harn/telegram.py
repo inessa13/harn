@@ -29,9 +29,10 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, release_controls, release_runs, releases, status, task_releases, topic_titles
+from . import artifact_runs, release_controls, release_runs, releases, status, task_releases, task_topics, topic_titles
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
+from .cleanup import PERMISSION, can_delete
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
     repository_details, repository_page, task_details,
@@ -102,6 +103,17 @@ async def handle_command(
         else:
             catalog = await asyncio.to_thread(load_catalog, settings)
             reply = repository_page(catalog, page)
+    elif command == "delete" and incoming.thread_id == 1 and arguments:
+        number = arguments[0]
+        if (len(arguments) != 1 or not number.isascii() or not number.isdecimal()
+                or len(number) > 19 or not 0 < int(number) < 2**63):
+            reply = "Usage: /delete <task id>"
+        else:
+            if bot:
+                await topic_titles.sync_one(store.engine, incoming.chat_id, partial(edit_title, bot),
+                                            task_id=int(number))
+            await artifact_runs.request(store.engine, incoming, lost_id=int(number))
+            return
     elif arguments:
         reply = f"Usage: /{command}"
     elif command == "repos+":
@@ -140,7 +152,8 @@ async def handle_command(
         await store.start_cleanup(incoming, message_id)
         return
     elif command == "status" and incoming.thread_id == 1:
-        reply = await status.forum_status(store.engine, store.health, incoming.chat_id)
+        await topic_titles.request_status(store, incoming)
+        return
     elif incoming.thread_id == 1:
         reply = ("Use /ask in the dedicated task topic while its draft awaits approval." if command == "ask"
                  else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
@@ -261,6 +274,39 @@ async def handle_release_click(client, settings, store, incoming, query):
     return True
 
 
+def missing_topic(exc: TelegramAPIError) -> bool:
+    if not isinstance(exc, TelegramBadRequest):
+        return False
+    reason = exc.message.lower().removeprefix("bad request: ").replace("_", " ").strip()
+    return reason in {"topic deleted", "topic not found", "message thread not found", "forum topic not found"}
+
+
+async def delete_topic(client, store, incoming, message, data):
+    sender = message.from_user
+    unavailable = "This action is unavailable."
+    if (not sender or not sender.is_bot or sender.id != client.id or message.forward_origin
+            or not message.reply_markup or not any(button.callback_data == data
+                for line in message.reply_markup.inline_keyboard for button in line)):
+        return unavailable
+    try:
+        if not await can_delete(client, incoming.chat_id):
+            return PERMISSION
+    except TelegramAPIError:
+        return "Could not check bot permissions. Try again."
+    if not await task_topics.claim(store, incoming, message.message_id, data):
+        return unavailable
+    reason = "button"
+    try:
+        await client.delete_forum_topic(chat_id=incoming.chat_id, message_thread_id=incoming.thread_id)
+    except TelegramAPIError as exc:
+        if not missing_topic(exc):
+            return "Topic deletion failed or could not be confirmed. Use /delete to try again."
+        reason = "detected"
+    async with store.engine.begin() as conn:
+        await task_topics.mark_missing(conn, incoming.chat_id, incoming.thread_id, reason)
+    return "Topic deleted."
+
+
 async def handle_update(update: Update, settings: Settings, store: Store, bot: Bot | None = None) -> None:
     query = update.callback_query
     if query is not None:
@@ -304,8 +350,12 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                                                message.message_thread_id, message.message_id, data[8:], settings)
                 response = (accepted if isinstance(accepted, str) else
                             "Revision approved." if accepted else "This approval is unavailable.")
-            elif dedicated and data.startswith("del:"):
+            elif dedicated and client and data.startswith(task_topics.DELETE_PREFIX):
                 incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
+                                           query.from_user.id, "")
+                response = await delete_topic(client, store, incoming, message, data)
+            elif data.startswith("del:") and (dedicated or message.message_thread_id in (None, 1)):
+                incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id if dedicated else 1,
                                            query.from_user.id, "")
                 response = await artifact_runs.confirm(store.engine, incoming, message.message_id, data[4:],
                                                        lambda task_id: runtime_blocker(settings, task_id))
@@ -460,12 +510,18 @@ class TelegramNotifier:
                 document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
                 if reply.markup:
                     destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
+                if reply.markup and task_topics.DELETE_PREFIX in reply.markup:
+                    destination["caption"] = task_topics.WARNING
                 sent = await bot.send_document(**destination, document=document)
             else:
                 if reply.markup:
                     destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
                 sent = await bot.send_message(**destination, text=reply.text)
         except TelegramAPIError as exc:
+            if reply.thread_id > 1 and missing_topic(exc):
+                async with store.engine.begin() as conn:
+                    await task_topics.mark_missing(conn, reply.chat_id, reply.thread_id)
+                return Delivery()
             delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
             log.warning(
                 "Retrying delivery for reply %s in %s seconds (%s)",
@@ -494,10 +550,12 @@ async def deliver_replies(bot: Bot, store: Store) -> None:
             await asyncio.sleep(3)
 
 
-async def edit_title(bot: Bot, chat_id: int, thread_id: int, name: str) -> int:
+async def edit_title(bot: Bot, chat_id: int, thread_id: int, name: str) -> int | None:
     try:
         await bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, name=name)
     except TelegramAPIError as exc:
+        if missing_topic(exc):
+            return None
         message = exc.message.lower().replace("_", " ")
         if not (isinstance(exc, TelegramBadRequest)
                 and any(reason in message for reason in ("topic not modified", "topic is not modified"))):
@@ -517,9 +575,11 @@ async def run_title_sync(bot: Bot, store: Store, settings: Settings) -> None:
                 await asyncio.sleep(1)
         while True:
             try:
-                changed = await topic_titles.sync_one(store.engine, settings.chat_id, partial(edit_title, bot))
+                edit = partial(edit_title, bot)
+                refreshed = await topic_titles.refresh_status(store, settings.chat_id, edit)
+                changed = await topic_titles.sync_one(store.engine, settings.chat_id, edit)
                 status.checkpoint()
-                if not changed:
+                if not changed and not refreshed:
                     await asyncio.sleep(1)
             except OperationalError:
                 status.retrying(3)

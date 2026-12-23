@@ -170,7 +170,8 @@ async def edit(bot, store, chat=None, mid=None):
     async with store.release_edit_lock:
         async with store.engine.connect() as conn:
             row = (await conn.exec_driver_sql("""
-                SELECT * FROM release_messages WHERE edit_at<=?
+                SELECT * FROM release_messages r WHERE edit_at<=?
+                AND NOT EXISTS (SELECT 1 FROM missing_topics WHERE chat_id=r.chat_id AND thread_id=r.thread_id)
                 AND (? IS NULL OR (chat_id=? AND message_id=?)) ORDER BY edit_at LIMIT 1
             """, (int(time()), chat, chat, mid))).first()
             if not row:

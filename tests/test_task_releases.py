@@ -590,3 +590,42 @@ async def test_external_confirmation_compares_full_sha(store, settings, services
         await releases.callback(settings, store, actor, "c", key)
     assert not await release_runs.pending(store, actor, key)
     assert not svc.dispatches and not svc.writes
+
+
+async def test_missing_topic_release_cleanup_requires_confirmation(store, settings, services):
+    from harn import finalization_runs, task_topics
+
+    gh, bb = services
+    await start(store, settings, gh)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    async with store.engine.begin() as conn:
+        await task_topics.mark_missing(conn, -42, TOPIC)
+    general = replace(actor, thread_id=1, update_id=900)
+    await artifact_runs.request(store.engine, general, lost_id=8)
+    async with store.engine.connect() as conn:
+        assert (await conn.exec_driver_sql("SELECT reply FROM processed_updates WHERE update_id=900")).scalar_one() == (
+            artifact_runs.PROTECTED)
+    await start(store, settings, bb, 501)
+    await releases.check_releases(settings, store)
+    await releases.check_releases(settings, store)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE finalization_steps SET state='blocked' WHERE step='spec'")
+    await artifact_runs.request(store.engine, replace(general, update_id=901), lost_id=8)
+    async with store.engine.begin() as conn:
+        assert (await conn.exec_driver_sql("SELECT state FROM finalization_steps WHERE step='spec'")).scalar_one() == "blocked"
+        token = (await conn.exec_driver_sql("""
+            UPDATE artifact_prompts SET message_id=902,expires=unixepoch()+600 WHERE update_id=901 RETURNING token
+        """)).scalar_one()
+
+    async def idle(task_id):
+        assert task_id == 8
+
+    assert await artifact_runs.confirm(store.engine, replace(general, update_id=903), 902, token, idle) == (
+        "Release cleanup queued.")
+    async with store.engine.begin() as conn:
+        while row := await finalization_runs.pending(conn):
+            await finalization_runs.finish(conn, row, "OK")
+        assert (await conn.exec_driver_sql("SELECT reply FROM cleanup_receipts")).scalar_one() == (
+            "Task #8 cleanup: complete.")
+        assert not (await conn.exec_driver_sql("SELECT 1 FROM artifact_jobs")).first()

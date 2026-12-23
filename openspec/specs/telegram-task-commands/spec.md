@@ -8,7 +8,7 @@ Authorized forum members can discover usable projects, inspect the task associat
 
 ### Requirement: Command discovery
 
-harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/clearchat`, `/retry`, `/model`, `/releases` and `/rollback` with English descriptions in the configured forum group's command menu. In any topic of that group, including General, `/help` SHALL explain the listed commands, where to use them and how to submit a task.
+harn SHALL publish `/help`, `/repos`, `/status`, `/details`, `/delete`, `/clearchat`, `/retry`, `/model`, `/releases` and `/rollback` with English descriptions in the configured forum group's command menu. In any topic of that group, including General, `/help` SHALL explain the listed commands, where to use them and how to submit a task.
 
 #### Scenario: A member needs their first task
 
@@ -83,7 +83,7 @@ In General and dedicated topics, harn SHALL accept `/repos+` and `/repos+@MyBot`
 
 ### Requirement: Inspect the current topic's task
 
-harn SHALL resolve `/status` and `/details` from the task registered in the originating chat and topic. Both commands SHALL work while the catalog is unavailable.
+In a dedicated topic, harn SHALL resolve `/status` and `/details` from the task registered in the originating chat and topic. Both commands SHALL work while the catalog is unavailable.
 
 #### Scenario: One-line status
 
@@ -97,7 +97,7 @@ harn SHALL resolve `/status` and `/details` from the task registered in the orig
 
 #### Scenario: Task command in General
 
-- **WHEN** a member sends `/status` or `/details` in General
+- **WHEN** a member sends `/details` in General
 - **THEN** the bot replies in General with directions to open the task's dedicated topic
 
 ### Requirement: Task details from the registration record
@@ -141,13 +141,61 @@ harn SHALL resolve `/status` and `/details` from the task registered in the orig
 
 ### Requirement: Recover command replies
 
-harn SHALL queue one reply per accepted command update, preserve pending replies across restarts and retry failed delivery to the original destination.
+harn SHALL queue one reply per accepted command update, preserve pending replies across restarts and retry failed delivery to the original destination until delivery succeeds or Telegram confirms that the topic is missing.
 
 #### Scenario: Redelivery after a failed send
 
 - **WHEN** a send fails, harn restarts and Telegram redelivers the same command update
 - **THEN** the original queued reply remains available for delivery in the same dedicated topic or General
 - **AND** the duplicate update queues no additional reply
+
+### Requirement: Delete a task topic after complete cleanup
+
+harn SHALL offer **Delete topic** with a permanent deletion warning in the successful artifact or final release cleanup report and on a subsequent `/delete` in that task topic. Only a completed discard or fully completed release cleanup including workspace removal SHALL qualify. The bot MUST preserve existing links and MUST NOT automatically delete a topic.
+
+#### Scenario: Delete a cleaned topic
+
+- **WHEN** an allowlisted member presses the original bot button in its dedicated topic and the bot has deletion rights
+- **THEN** harn rechecks cleanup and deletes the topic and its entire conversation without another confirmation
+- **AND** task records, Git and deployment history and rollback remain available
+
+#### Scenario: Reject an invalid or repeated request
+
+- **WHEN** a click is unauthorized, forwarded, forged, replayed or bound to another message or topic, or cleanup is incomplete
+- **THEN** harn issues no deletion request
+- **WHEN** deletion is uncertain after an interruption
+- **THEN** harn checks topic availability without replaying the destructive request
+
+### Requirement: Reconcile missing topics in General
+
+Every General `/status` SHALL recheck the title of each uncleaned task in that forum unless its topic is already known to be missing. The bot SHALL bound concurrency, coalesce simultaneous requests and report a timeout with partial results without blocking command intake. A dedicated-topic `/status` MUST NOT trigger a scan.
+
+#### Scenario: A member manually removes an up-to-date topic
+
+- **WHEN** title synchronization, delivery or a targeted check confirms a topic is missing
+- **THEN** harn persists its absence, stops title and delivery retries, and preserves the task and any ongoing work
+- **AND** General lists the task ID and state once under missing topics while cleanup is outstanding
+- **AND** fully cleaned failures no longer count as failed tasks
+
+#### Scenario: A title cannot be verified
+
+- **WHEN** Telegram reports unchanged content, a closed topic, insufficient permissions, throttling or a temporary failure
+- **THEN** harn does not infer topic loss or enable cleanup from General
+
+### Requirement: Recover cleanup from General
+
+An allowlisted member SHALL be able to request `/delete <id>` in General for a missing task topic in the same group. harn MUST verify absence, retain the task's existing cleanup eligibility rules and require confirmation from the requester on the original General prompt within ten minutes.
+
+#### Scenario: Recover an eligible task
+
+- **WHEN** the requester confirms a discard or full release cleanup for an eligible missing topic
+- **THEN** harn runs the corresponding cleanup, reports its outcome in General and removes the problem on success
+- **AND** no unrelated topic messages are forwarded to General
+
+#### Scenario: Protect live or unresolved work
+
+- **WHEN** the topic still exists, its absence is uncertain, or the task is active or has a partial or unresolved release
+- **THEN** harn refuses to discard its artifacts from General
 
 ### Requirement: Clear messages in the current dedicated topic
 

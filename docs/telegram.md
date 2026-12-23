@@ -18,7 +18,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic during draft review | Toggle questions for the agent. Type questions directly in the topic; no reply is needed. |
-| `/delete` | Task's dedicated topic | Confirm removal of the task workspace and its recorded OpenSpec change from saved meta-repository branch tips. Takes no arguments. |
+| `/delete` | Task's dedicated topic | Request artifact cleanup or get a fresh **Delete topic** button after cleanup. |
+| `/delete <id>` | General | Confirm cleanup of an eligible task whose original topic is missing. |
 
 On `/releases harn` or `/releases harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
 
@@ -47,7 +48,11 @@ The report counts requests without a task separately. Only General includes thei
 
 After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
 
-In General, `/status` counts in-progress tasks, including those waiting for clarification or approval. Completed tasks are excluded, and failed tasks and unresolved title edits are reported separately. `Healthy` means the required loops recently made progress; `Degraded` identifies a stalled or failing loop; `Unknown` means health has not been established or status data is unavailable. This is an in-chat report, not an external uptime check: a stopped service cannot reply.
+In General, `/status` counts in-progress tasks, including those waiting for clarification or approval. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
+
+Each General `/status` rechecks the titles of all registered topics with unfinished cleanup, even if their last title update succeeded. It skips confirmed missing topics. Concurrent requests share a scan. If a scan times out, the bot reports partial results. Send `/status` again to refresh them. A permissions error, a closed topic or a network failure cannot establish that a topic is missing.
+
+`Healthy` means the required loops recently made progress. `Degraded` identifies a stalled or failing loop. `Unknown` means health has yet to be established or status data is unavailable. A stopped service cannot reply.
 
 ## Delete task artifacts
 
@@ -56,6 +61,14 @@ Released tasks normally clean up automatically. Use `/delete` to inspect or retr
 For an eligible unreleased `DONE` or idle `FAILED` task, `/delete` instead offers to discard the active change and local workspace without updating the canonical specs. Review the task and branches before confirming. Only the requester can confirm, in the original topic within 10 minutes. Acceptance disables task `/retry` and prevents a competing release. Confirm only if any unpublished local work can be lost. See [workspace cleanup](workspace.md#delete-a-task-workspace-and-recorded-change).
 
 `/status` and `/details` report cleanup separately from execution and release progress. `/delete` does not delete Telegram history or require message-deletion permission. Task registration, review and release history, and PRs are retained.
+
+### Delete a finished topic
+
+**Delete topic permanently deletes the entire Telegram topic and all its messages, including older messages. There is no second confirmation.** Any allowlisted member can press it in the original topic. The bot needs the **Delete messages** administrator right. The button appears after successful artifact cleanup or after every release cleanup step finishes, including workspace removal. Send `/delete` again to retrieve the button for an older cleaned task. If the deletion result is uncertain, check Telegram before retrying.
+
+### Recover a missing topic's artifacts
+
+Deleting a topic in Telegram leaves task data and artifacts intact. In General, check `/status` and send `/delete 42` for a missing task topic with ID 42. The command checks the topic again if its absence is unknown. Only the requester can confirm on the original General message within ten minutes. Review the task number and affected resources before tapping **Delete task artifacts** or **Finish release cleanup**. The bot reports the outcome in General. A running task, a partial release or an unresolved release cannot be discarded this way. History and project rollback remain available independently of the deleted topic.
 
 ## Review a specification
 

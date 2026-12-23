@@ -1,3 +1,4 @@
+from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
@@ -91,13 +92,11 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
     try:
         async with engine.connect() as conn:
             rows = (await conn.exec_driver_sql("""
-                SELECT t.state,
-                       CASE WHEN t.state = 'FAILED' AND json_valid(t.latest_failure)
-                            THEN json_extract(t.latest_failure, '$.stage') END AS stage,
-                       count(*) AS total, sum(coalesce(p.failed, 0)) AS title_failures
-                FROM tasks t LEFT JOIN topic_titles p USING (chat_id, thread_id)
-                WHERE t.chat_id = ?
-                GROUP BY t.state, stage
+                SELECT t.id, t.state, t.missing, t.complete, coalesce(p.failed,0) AS title_failed,
+                       CASE WHEN t.state='FAILED' AND json_valid(t.latest_failure)
+                            THEN json_extract(t.latest_failure, '$.stage') END AS stage
+                FROM task_topics t LEFT JOIN topic_titles p USING (chat_id, thread_id)
+                WHERE t.chat_id=? ORDER BY t.id
             """, (chat_id,))).all()
     except OperationalError:
         lines = ["In-progress tasks: unavailable"]
@@ -105,18 +104,26 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
         available = False
     else:
         available = True
-        active = {row.state: row.total for row in rows if row.state in ACTIVE_STATES}
+        active = Counter(row.state for row in rows if row.state in ACTIVE_STATES)
         lines = [f"In-progress tasks: {sum(active.values())}"]
         lines.extend(f"{state}: {active[state]}" for state in ACTIVE_STATES if state in active)
-        failed = {}
+        failed = Counter()
+        lost = []
+        title_failures = 0
         for row in rows:
-            if row.state == "FAILED":
-                stage = row.stage if row.stage in ACTIVE_STATES else "unknown stage"
-                failed[stage] = failed.get(stage, 0) + row.total
+            if row.missing:
+                if not row.complete:
+                    lost.append(f"  #{row.id} {row.state}")
+            elif row.state == "FAILED" and not row.complete:
+                failed[row.stage if row.stage in ACTIVE_STATES else "unknown stage"] += 1
+            elif row.title_failed:
+                title_failures += 1
+        if lost:
+            issues.append(f"Tasks without topics requiring cleanup: {len(lost)}\n" + "\n".join(lost) +
+                          "\n  Use /delete <id> in General for eligible tasks.")
         if failed:
             breakdown = ", ".join(f"{stage}: {count}" for stage, count in sorted(failed.items()))
             issues.append(f"Failed tasks: {sum(failed.values())} ({breakdown})")
-        title_failures = sum(row.title_failures for row in rows)
         if title_failures:
             issues.append(f"Topic title synchronization failures: {title_failures}")
 

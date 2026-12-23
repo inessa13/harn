@@ -21,7 +21,7 @@ COMMANDS = [
     Command(command="clearchat", description="Confirm clearing recent tracked messages in this topic"),
     Command(command="notes", description="Toggle notes mode in this dedicated topic"),
     Command(command="ask", description="Toggle questions for the agent during draft review"),
-    Command(command="delete", description="Delete this task's workspace and recorded OpenSpec change"),
+    Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="releases", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]

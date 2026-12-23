@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from time import time
 from uuid import uuid4
 
-from . import finalization_runs, release_runs
+from . import finalization_runs, release_runs, task_topics
 from .draft_runs import ASK_PENDING, questions_pending
 from .git_urls import Repository
 from .interfaces import full_sha
@@ -33,6 +33,9 @@ async def migrate(conn):
             message_id INTEGER, expires INTEGER
         )
     """)
+    columns = await conn.exec_driver_sql("PRAGMA table_info(artifact_prompts)")
+    if "release_cleanup" not in {column.name for column in columns}:
+        await conn.exec_driver_sql("ALTER TABLE artifact_prompts ADD COLUMN release_cleanup INTEGER NOT NULL DEFAULT 0")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS artifact_jobs (
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id), state TEXT NOT NULL,
@@ -96,20 +99,46 @@ async def job_state(conn, task_id):
     return (await conn.exec_driver_sql("SELECT state FROM artifact_jobs WHERE task_id=?", (task_id,))).scalar_one_or_none()
 
 
-async def request(engine, incoming):
+def release_targets(projects):
+    if not projects or any(p.state != "RELEASED" or p.broken for p in projects):
+        return None
+    return json.dumps({"releases": [(p.alias, p.attempt_id, p.sha) for p in projects]})
+
+
+async def request(engine, incoming, *, lost_id=None):
     async with engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?",
                                        (incoming.update_id,))).first():
             return
-        task_id = (await conn.exec_driver_sql("SELECT id FROM tasks WHERE chat_id=? AND thread_id=?",
-                                             (incoming.chat_id, incoming.thread_id))).scalar_one_or_none()
+        general = incoming.thread_id == 1
+        task = (await conn.exec_driver_sql("""
+            SELECT id, complete FROM task_topics WHERE chat_id=? AND thread_id>1
+              AND ((?=1 AND id=? AND missing) OR (thread_id=? AND NOT missing))
+        """, (incoming.chat_id, incoming.thread_id, lost_id, incoming.thread_id))).first()
+        task_id = task.id if task else None
         markup = token = packed = None
-        if task_id is None:
-            reply = "No task is registered in this topic."
+        release_cleanup = False
+        if task is None:
+            reply = ("No confirmed missing topic for this task. Use /status in General to check topics."
+                     if general else "No task is registered in this topic.")
+        elif task.complete:
+            reply = f"Task #{task_id} artifact cleanup: complete."
+            if not general:
+                reply, markup = await task_topics.offer(conn, task_id, reply)
         elif await finalization_runs.protects_change(conn, task_id):
             projects = await release_runs.published(conn, task_id)
-            if any(project.state == "RELEASED" for project in projects):
+            if general:
+                packed = release_targets(projects)
+                if not packed:
+                    reply = PROTECTED
+                else:
+                    release_cleanup = True
+                    labels = ", ".join(p.alias for p in projects)
+                    reply = (f"Finish release cleanup for task #{task_id}?\n"
+                             f"Check merged branches ({labels}), sync and archive the recorded change "
+                             "and remove the workspace. Confirm within 10 minutes.")
+            elif any(project.state == "RELEASED" for project in projects):
                 await finalization_runs.schedule(conn, task_id, projects)
                 reply = await finalization_runs.retry(conn, task_id)
                 if not all(project.state == "RELEASED" for project in projects):
@@ -132,30 +161,48 @@ async def request(engine, incoming):
             else:
                 packed = json.dumps([target.__dict__ for target in targets])
                 labels = "\n".join(target.label for target in targets) or "None recorded."
-                token = uuid4().hex
-                markup = json.dumps({"inline_keyboard": [[{"text": "Delete task artifacts", "callback_data": f"del:{token}"}]]})
                 reply = (f"Delete artifacts for task #{task_id}?\n"
                          "This removes its local workspace and recorded OpenSpec change from the saved branch tips.\n"
                          f"Meta-repository branches:\n{labels}\n\n"
                          "Local-only work will be lost and the task can no longer be retried. "
                          "Git and task history, Telegram messages, project branches and pull requests are retained. "
                          "Confirm within 10 minutes.")
+        if packed:
+            token = uuid4().hex
+            label = "Finish release cleanup" if release_cleanup else "Delete task artifacts"
+            markup = json.dumps({"inline_keyboard": [[{"text": label, "callback_data": f"del:{token}"}]]})
         inserted = await conn.exec_driver_sql("""
             INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,markup)
             VALUES (?,?,?,?,?,?) ON CONFLICT(update_id) DO NOTHING
         """, (incoming.update_id, task_id, incoming.chat_id, incoming.thread_id, reply, markup))
         if inserted.rowcount and token:
             await conn.exec_driver_sql("""
-                INSERT INTO artifact_prompts(token,update_id,task_id,user_id,targets) VALUES (?,?,?,?,?)
-            """, (token, incoming.update_id, task_id, incoming.user_id, packed))
+                INSERT INTO artifact_prompts(token,update_id,task_id,user_id,targets,release_cleanup) VALUES (?,?,?,?,?,?)
+            """, (token, incoming.update_id, task_id, incoming.user_id, packed, release_cleanup))
 
 
 async def prompt(conn, incoming, message_id, token):
     return (await conn.exec_driver_sql("""
-        SELECT p.task_id, p.targets FROM artifact_prompts p JOIN tasks t ON t.id=p.task_id
+        SELECT p.task_id, p.targets, p.release_cleanup FROM artifact_prompts p JOIN task_topics t ON t.id=p.task_id
+        JOIN processed_updates u ON u.update_id=p.update_id AND u.chat_id=t.chat_id
         WHERE p.token=? AND p.user_id=? AND p.message_id=? AND p.expires>?
-        AND t.chat_id=? AND t.thread_id=?
+        AND t.chat_id=? AND u.thread_id=? AND NOT t.complete
+        AND ((u.thread_id=t.thread_id AND NOT t.missing) OR (u.thread_id=1 AND t.missing))
     """, (token, incoming.user_id, message_id, int(time()), incoming.chat_id, incoming.thread_id))).first()
+
+
+async def confirm_release(conn, incoming, pending):
+    projects = await release_runs.published(conn, pending.task_id)
+    if incoming.thread_id != 1 or release_targets(projects) != pending.targets:
+        return PROTECTED
+    await finalization_runs.schedule(conn, pending.task_id, projects)
+    reply = await finalization_runs.retry(conn, pending.task_id)
+    await conn.exec_driver_sql("""
+        INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply) VALUES (?,?,?,1,?)
+    """, (incoming.update_id, pending.task_id, incoming.chat_id, reply))
+    await task_topics.expect_receipt(conn, incoming, pending.task_id)
+    await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (pending.task_id,))
+    return "Release cleanup queued."
 
 
 async def confirm(engine, incoming, message_id, token, check_runtime):
@@ -163,7 +210,7 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         pending = await prompt(conn, incoming, message_id, token)
         if pending is None:
             return UNAVAILABLE
-        if await finalization_runs.protects_change(conn, pending.task_id):
+        if not pending.release_cleanup and await finalization_runs.protects_change(conn, pending.task_id):
             return PROTECTED
         if await questions_pending(conn, pending.task_id):
             return ASK_PENDING
@@ -175,12 +222,17 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if await prompt(conn, incoming, message_id, token) != pending:
             return UNAVAILABLE
-        if await finalization_runs.protects_change(conn, pending.task_id):
-            return PROTECTED
         if await questions_pending(conn, pending.task_id):
             return ASK_PENDING
         if not await eligible(conn, pending.task_id):
             return BUSY
+        if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?",
+                                       (incoming.update_id,))).first():
+            return UNAVAILABLE
+        if pending.release_cleanup:
+            return await confirm_release(conn, incoming, pending)
+        if await finalization_runs.protects_change(conn, pending.task_id):
+            return PROTECTED
         state = await job_state(conn, pending.task_id)
         if state not in (None, "failed"):
             return UNAVAILABLE
@@ -191,13 +243,11 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
         if json.dumps([target.__dict__ for target in targets]) != pending.targets:
             await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE token=?", (token,))
             return "Saved recording targets changed. Use /delete for a new prompt."
-        if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?",
-                                       (incoming.update_id,))).first():
-            return UNAVAILABLE
         await conn.exec_driver_sql("""
             INSERT INTO processed_updates(update_id,task_id,chat_id,thread_id,reply) VALUES (?,?,?,?,?)
         """, (incoming.update_id, pending.task_id, incoming.chat_id, incoming.thread_id,
               f"Task #{pending.task_id} artifact cleanup queued."))
+        await task_topics.expect_receipt(conn, incoming, pending.task_id)
         if state == "failed":
             await conn.exec_driver_sql("UPDATE artifact_jobs SET state='queued',failure=NULL WHERE task_id=?",
                                        (pending.task_id,))
@@ -257,5 +307,8 @@ async def finish(engine, task_id, failure, *, protected=False):
                                    ("protected" if protected else "failed" if failure else "done", failure, task_id))
         _, details, links = await describe_discard(conn, task_id)
         markup = json.dumps(dict(inline_keyboard=[[dict(text=text, url=url)] for text, url in links])) if links else None
+        text, markup = await task_topics.offer(conn, task_id, f"Task #{task_id}\n{details}", markup)
+        outcome = "blocked" if protected else "failed" if failure else "complete"
+        await task_topics.finish_receipt(conn, task_id, outcome)
         await conn.exec_driver_sql("INSERT INTO artifact_events(task_id,reply,markup) VALUES (?,?,?)",
-                                   (task_id, f"Task #{task_id}\n{details}", markup))
+                                   (task_id, text, markup))
