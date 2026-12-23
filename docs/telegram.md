@@ -111,12 +111,17 @@ Current master: 5d492aa
 Old dest: dc3bd3e
 10 behind / 1 ahead
 
-Replay onto master, resolve conflicts, run saved tests and update this PR on success. No merge or deployment will occur.
+Next steps
+1. Rebase onto master and resolve any conflicts
+2. Run saved tests
+3. Push the verified commit to the task branch
+
+Use Release when ready to merge and deploy.
 ```
 
 The preview shows the first seven characters of each SHA. `Old dest` appears only when the PR reports an [older destination](releases.md#when-a-pr-reports-an-older-destination). Here, the task branch lacks ten commits from live master and has one commit of its own. Identical tips show `0 behind / 0 ahead`. If exact counts are unavailable, you can still confirm after all required checks pass. The preview then says `behind/ahead unavailable`.
 
-Only the requester can select **Confirm rebase** or **Cancel** in the original topic. Confirmation checks the full SHAs. If the branch already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
+Only the requester can select **Confirm rebase** or **Cancel** in the original topic. Confirmation checks the full SHAs. If the previously verified head already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
 
 Codex uses the approved specification and both sides of a conflict. If a decision is needed, the bot explains the conflict, lists the alternatives and gives a recommendation. Use Telegram Reply directly on that project's latest question. Any allowlisted personal account in the topic can answer. The first answer wins. Further questions can follow after restart. The requester can use **Cancel rebase** while waiting. Turn off notes mode to send an answer.
 
@@ -142,6 +147,21 @@ Use /details for fresh actions.
 
 If the report says **Push outcome unknown** or **Deployment outcome uncertain**, leave the operation with the operator for [reconciliation](releases.md#read-action-reports). Do not repeat the write.
 
+### Continue after a manual push
+
+If you resolve conflicts locally, push the result to the registered `ai/task-<id>` branch. For a history rewrite, use an [explicit lease](releases.md#recover-a-task-branch-update). Keep one open PR from that branch to `master` in the registered repository. A replacement PR works too. When there is no open PR for an unmerged task, open one yourself and return to `/details`.
+
+Select **🚀 Release** directly to verify and release in one operation. Select **🔄 Rebase** to stop after verification and any necessary branch update. Both actions show **Branch updated outside harn** for a new SHA, whether the push was forced or ordinary. Compare the previous and current commits and review the diff before confirming. If the PR changed, check both links.
+
+| Task branch | Rebase | Release |
+| --- | --- | --- |
+| Verified and current | No work | Merge and deploy |
+| Verified and behind | Replay, test and push | Replay, test, push, merge and deploy |
+| External and current | Test and accept the commit | Test, accept, merge and deploy |
+| External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
+
+A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. Any replay conflict requires a fresh release confirmation after resolution. Required provider checks still apply.
+
 ### Release a service
 
 Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
@@ -160,7 +180,9 @@ Verified commit: dcdd0ea
 Current master: c7570f0
 Current staging: c7570f0
 
-Merge the pull request and deploy the resulting merge commit to staging.
+Next steps
+1. Merge into master after required checks pass
+2. Deploy the merge commit to staging
 ```
 
 Every release preview shows the first seven characters of each SHA, including an older PR destination or a deployment candidate. Confirmation checks the full SHAs.

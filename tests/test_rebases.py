@@ -44,8 +44,13 @@ class Host:
     def resolve_branch(self, source):
         return Branch(source, git(self.remote, "rev-parse", source))
 
+    async def find_pull_request(self, source, target, *, open_only):
+        assert open_only and source == self.p.source and target == "master"
+        if not self.merges and self.pr.state == PullState.OPEN:
+            return replace(self.pr, sha=self.reported or self.resolve_branch(source).sha)
+
     async def inspect_pull(self, number):
-        assert number == 8
+        assert number == self.pr.number
         tip = self.reported or self.resolve_branch(self.pr.source).sha
         pr = replace(self.pr, sha=tip)
         if self.merges:
@@ -61,7 +66,7 @@ class Host:
         return await self.ancestor(base, tip), tuple(map(int, distance.split()))
 
     async def preflight(self, sha):
-        return {"sha": self.master, "branch": "master", "latest": "0"}
+        return {"sha": self.master, "branch": "master", "latest": "0", "current": "0"}
 
     async def merge(self, live):
         assert live.ready and live.master == self.master
@@ -135,14 +140,15 @@ async def begin(store, settings, host, mode="b", update=8000):
         button = json.loads(buttons)["inline_keyboard"][0][0]
     token = button["callback_data"].split(":")[-1]
     if mode == "b":
-        assert "No merge" in text and button["text"] == "Confirm rebase"
+        assert "Use Release when ready to merge and deploy." in text and button["text"] == "Confirm rebase"
         assert f"Current master: {host.master[:7]}\n" in text
         if host.destination != host.master:
             assert f"Old dest: {host.destination[:7]}\n" in text
         else:
             assert "Old dest" not in text
         if "Already current" in text:
-            assert "0 behind / 2 ahead" in text
+            ahead = git(host.remote, "rev-list", "--count", f"{host.master}..{host.pr.source}")
+            assert f"0 behind / {ahead} ahead" in text
     elif host.destination != host.master:
         assert f"Current master: {host.master[:7]}\n" in text
         assert f"PR reports an older destination: {host.destination[:7]}\n" in text
@@ -403,8 +409,11 @@ async def test_stop_or_reconcile(store, settings, tmp_path, monkeypatch, open_st
 
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires Docker and worker image")
-async def test_docker_check(store, settings, tmp_path, monkeypatch, open_store):
+@pytest.mark.parametrize("external", [True, False])
+async def test_docker_check(store, settings, tmp_path, monkeypatch, open_store, external):
     host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    if external:
+        external_push(tmp_path, host)
     key = await begin(store, settings, host)
     await rebases.poll(settings, store)
     (settings.workspace_root / ".rebases" / key / "checkout" / "extra.tmp").touch()
@@ -666,3 +675,186 @@ async def test_destination_refresh_and_rejection(store, settings, tmp_path, monk
     await rebases.poll(settings, store)
     assert (await status(store, token)).phase == "FAILED"
     assert not host.pushes and not host.merges and not host.deployments
+
+
+def external_push(tmp_path, host, *, current=True):
+    source = tmp_path / "source"
+    git(source, "switch", "--detach", host.master if current else host.p.sha)
+    (source / "report").write_text("new master + approved\n" if current else "approved\n")
+    (source / "manual").write_text("manual fix\n")
+    git(source, "add", "report", "manual")
+    git(source, "commit", "-m", "Manual fix")
+    ref = "refs/heads/" + host.p.source
+    git(source, "push", "--force-with-lease=" + ref + ":" + host.p.sha, host.remote, "HEAD:" + ref)
+    return git(source, "rev-parse", "HEAD")
+
+
+def replace_pr(host, number):
+    host.pr = replace(host.pr, number=number, url=host.p.pr_url.rsplit("/", 1)[0] + f"/{number}")
+
+
+@pytest.mark.parametrize("mode", ["b", "s"])
+@pytest.mark.parametrize("current", [True, False])
+@pytest.mark.parametrize("alias", ["api", "ui"])
+async def test_external_update(store, settings, tmp_path, monkeypatch, open_store, mode, current, alias):
+    host = await setup(store, settings, tmp_path, monkeypatch, alias, conflict=False)
+    source = external_push(tmp_path, host, current=current)
+    replace_pr(host, 9)
+    host.ready = False
+    token = await begin(store, settings, host, mode)
+    await rebases.poll(settings, store)
+    row = await status(store, token)
+    assert row.head == host.p.sha and row.phase == "VERIFYING"
+    path = settings.workspace_root / ".rebases" / token / "checkout"
+    assert git(path, "rev-parse", "HEAD") == row.candidate
+    assert (path / "manual").read_text() == "manual fix\n"
+    assert (row.candidate == source) == current
+    check = await verify(store)
+    store = await open_store()
+    await rebases.poll(settings, store)
+    if not current:
+        assert (await status(store, token)).phase == "PUSHING"
+        await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "UPDATED"
+    assert host.pushes == ([] if current else [(check.sha + ":refs/heads/ai/task-11", (11, source))])
+    await rebases.poll(settings, store)
+    assert not host.merges and not host.deployments
+    host.ready = True
+    store = await open_store()
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "DONE"
+    async with store.engine.connect() as conn:
+        p = next(p for p in await release_runs.published(conn, 11) if p.alias == alias)
+        assert not p.broken and p.sha == check.sha and p.original == host.p.sha
+        assert (p.pr_number, p.pr_url) == (9, host.pr.url)
+        original = (await conn.exec_driver_sql("SELECT sha,pr_number FROM publications WHERE alias=?", (alias,))).one()
+        assert original == (host.p.sha, 8)
+    if mode == "b":
+        assert not await release_runs.active(store, -42)
+        await begin(store, settings, host, "s", 8001)
+    host.evidence = AsyncMock(return_value=("RELEASED", "1"))
+    await task_releases.check_releases(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert host.merges == [check.sha] and host.deployments == ["f" * 40]
+    async with store.engine.connect() as conn:
+        binding = json.loads((await conn.exec_driver_sql(
+            "SELECT binding FROM finalization_steps WHERE step=?", ("branch:" + alias,)
+        )).scalar_one())
+        assert (binding["pr_number"], binding["pr_url"], binding["sha"]) == (9, host.pr.url, check.sha)
+        assert not binding["broken"]
+
+
+@pytest.mark.parametrize("cause", ["failure", "changed", "master", "replacement", "closed", "empty", "command"])
+async def test_external_recheck_required(store, settings, tmp_path, monkeypatch, cause):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    external_push(tmp_path, host)
+    if cause == "empty":
+        empty = git(host.remote, "commit-tree", "master^{tree}", "-p", "master", "-m", "no diff")
+        git(host.remote, "update-ref", "refs/heads/ai/task-11", empty)
+    token = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    if cause != "empty":
+        await verify(store, int(cause == "failure"))
+        if cause == "changed":
+            git(host.remote, "update-ref", "refs/heads/ai/task-11", host.master)
+        elif cause == "master":
+            host.master = git(host.remote, "rev-parse", "master^")
+            git(host.remote, "update-ref", "refs/heads/master", host.master)
+        elif cause == "replacement":
+            replace_pr(host, 9)
+        elif cause == "closed":
+            host.pr = replace(host.pr, state=PullState.CLOSED)
+        elif cause == "command":
+            with sqlite3.connect(settings.database_path) as db:
+                db.execute("UPDATE verification_projects SET verification_command='another command'")
+    await rebases.poll(settings, store)
+    row = await status(store, token)
+    assert row.phase == "FAILED" and not row.confirmed
+    async with store.engine.connect() as conn:
+        p = next(p for p in await release_runs.published(conn, 11) if p.alias == host.p.alias)
+        assert p.sha == host.p.sha and p.pr_number == 8 and not p.broken
+    assert not host.pushes and not host.merges and not await release_runs.active(store, -42)
+
+
+@pytest.mark.parametrize("mode", ["b", "s"])
+async def test_new_pr_same_verified_head(store, settings, tmp_path, monkeypatch, mode):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    source = external_push(tmp_path, host)
+    await begin(store, settings, host)
+    await rebases.poll(settings, store)
+    await verify(store)
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    replace_pr(host, 9)
+    token = await begin(store, settings, host, mode, 8001)
+    for _ in range(2):
+        await rebases.poll(settings, store)
+    assert (await status(store, token)).confirmed
+    assert not await VerificationQueue(store.engine).next_run(int(time()), 600)
+    async with store.engine.connect() as conn:
+        p = next(p for p in await release_runs.published(conn, 11) if p.alias == host.p.alias)
+        assert not p.broken and (p.sha, p.pr_number) == (source, 9)
+    await task_releases.check_releases(settings, store)
+    assert not host.pushes and host.merges == ([source] if mode == "s" else [])
+
+
+async def test_external_replay_conflict_requires_new_consent(store, settings, tmp_path, monkeypatch, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    source = external_push(tmp_path, host, current=False)
+    token = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "RESOLVING"
+    await turn(store, settings, resolution)
+    store = await open_store()
+    await rebases.poll(settings, store)
+    check = await verify(store)
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, source))]
+    assert git(host.remote, "show", "ai/task-11:manual") == "manual fix"
+    assert (await status(store, token)).conflicted
+    assert not await release_runs.active(store, -42)
+    assert not host.merges and not host.deployments
+    await begin(store, settings, host, "s", 8001)
+    await task_releases.check_releases(settings, store)
+    assert host.merges == [check.sha]
+
+
+async def test_external_push_unknown_keeps_pinned_pr(store, settings, tmp_path, monkeypatch, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    source = external_push(tmp_path, host, current=False)
+    replace_pr(host, 9)
+    token = await begin(store, settings, host, "s")
+    await rebases.poll(settings, store)
+    check = await verify(store)
+    await rebases.poll(settings, store)
+    host.reported = source
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).phase == "UNKNOWN"
+    store = await open_store()
+    host.reported = None
+    await rebases.poll(settings, store)
+    await rebases.poll(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, source))]
+    assert host.merges == [check.sha]
+
+
+async def test_release_after_failed_automatic_resolution(store, settings, tmp_path, monkeypatch, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    failed = await begin(store, settings, host)
+    await rebases.poll(settings, store)
+    await turn(store, settings, {"files": {"wrong": "incomplete"}, "summary": "Unresolved"})
+    await rebases.poll(settings, store)
+    assert (await status(store, failed)).phase == "FAILED"
+
+    source = external_push(tmp_path, host)
+    token = await begin(store, settings, host, "s", 8001)
+    await rebases.poll(settings, store)
+    assert (await verify(store)).sha == source
+    await rebases.poll(settings, store)
+    store = await open_store()
+    await rebases.poll(settings, store)
+    assert (await status(store, token)).confirmed
+    await task_releases.check_releases(settings, store)
+    assert not host.pushes and host.merges == [source] and host.deployments == ["f" * 40]

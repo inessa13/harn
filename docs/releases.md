@@ -93,7 +93,7 @@ A rollback rebuilds the selected commit and preserves current data. Check databa
 
 ## Task release prerequisites
 
-Check branch protection, merge commits and required checks on each provider. Keep deployment explicit. The shared catalog selects master for new task PRs independently of the branch holding the catalog. A saved develop PR needs a manual review and retargeting before release. harn checks the live PR by number, verifies both repository identities and proves the verified head is the second parent of a merge on master. For a manual merge it offers current master, including later changes. A confirmed automatic merge deploys the exact resulting SHA even if master advances.
+Check branch protection, merge commits and required checks on each provider. Keep deployment explicit. The shared catalog selects master for new task PRs independently of the branch holding the catalog. A saved develop PR needs a manual review and retargeting before release. harn finds the unique open PR by branch pair, pins its number for the attempt, verifies both repository identities and proves the verified head is the second parent of a merge on master. For a manual merge it offers current master, including later changes. A confirmed automatic merge deploys the exact resulting SHA even if master advances.
 
 Verify the default-branch deployment contract with a manual staging run. GitHub needs an active manual `deploy.yml` with a string `version` input and deployment status `log_url` pointing to the Actions run. Bitbucket needs a custom `deploy` pipeline with a staging step in the candidate revision and a pipeline UUID in deployment history. Verify the runner serializes deployments. Empty history, missing configuration, denied reads, incompatible reporting and competing runs block releases. Support for `davo-tools` remains unconfirmed. Verify its protections, workflow and reporting before enabling releases.
 
@@ -121,25 +121,38 @@ Before downgrading, stop confirmations, reconcile all pending writes and retain 
 
 ## Recover a task branch update
 
-An open task PR must target master in the registered repository. The source must match the last verified commit and the exact task branch. The only permitted rewrite uses `--force-with-lease=refs/heads/ai/task-<id>:<previous-full-sha>` on that single ref. Initial publication uses ordinary push. Never override repository protections. Rebase requires Git read and write access and PR inspection. Release also checks staging and merge permissions before beginning.
+Use one open PR from `ai/task-<id>` to `master` in the registered repository. A new PR number or an external push is allowed after a fresh confirmation. Check the diff and review both PR links in Telegram if the PR changed. Initial publication uses ordinary push. Never override repository protections. Release also checks staging and merge permissions.
+
+If automatic resolution failed, finish the rebase locally. For example, after reviewing the remote task head and resolving task 12, push from the local checkout with the exact full SHA you reviewed as the lease.
+
+```sh
+git push --force-with-lease=refs/heads/ai/task-12:"${REVIEWED_SHA:?Set the reviewed full SHA}" origin HEAD:refs/heads/ai/task-12
+```
+
+Set `REVIEWED_SHA` to the full SHA you reviewed before running the command. Git rejects the update if someone moved the branch. Review the newer changes before retrying. Use [Release or Rebase](telegram.md#continue-after-a-manual-push) in the task topic. A current external head requires saved verification and no push from harn. If master advanced, harn replays from the confirmed branch tip and uses that exact tip as the lease. Older snapshots without an external input use the previous verified head. A deployment retry keeps the recorded PR and merge SHA even if the task branch is gone.
 
 Inspect the latest attempts alongside the verification record.
 
 ```sh
 docker compose exec -T harn python -m sqlite3 /var/lib/harn/orchestrator.db \
-  'SELECT r.task_id,r.alias,r.phase,r.head,r.master,r.candidate,r.remote_tip,r.pr_tip,c.state,c.exit_code FROM rebases r LEFT JOIN rebase_checks c USING(token) ORDER BY r.rowid DESC LIMIT 20;'
+  "SELECT r.task_id, r.alias, r.phase, r.head AS previously_verified,
+          json_extract(p.snapshot, '$.external_head') AS external_head,
+          json_extract(p.snapshot, '$.number') AS pr,
+          r.master, r.candidate, r.remote_tip, r.pr_tip, c.state, c.exit_code
+   FROM rebases r JOIN release_previews p USING(token)
+   LEFT JOIN rebase_checks c USING(token) ORDER BY r.rowid DESC LIMIT 20;"
 ```
 
-- Before push, compare the saved master and task SHAs with the live refs. If either moved, request a new preview. A mismatched task head requires investigating the external change. Never adopt it as verified.
+- Before push, compare the saved master and task SHAs with the live refs. If either moved, request a new preview. Check any new task head through a fresh Telegram confirmation and the saved tests. Leave the publication and check journals intact.
 - During `PUSHING` or `UNKNOWN`, inspect the exact PR by number and use `git ls-remote --refs origin refs/heads/ai/task-11 refs/heads/master` in the registered repository, substituting the actual task ID. The coordinator keeps the service reserved and repeats only reads. Both the PR and task ref must show the tested candidate. Restore read access if needed. The previous SHA alone cannot rule out an in-flight push. Leave the claim in place while evidence is inconclusive.
 - After a definite refusal or failed test, fix permissions or the check environment and confirm a new attempt from `/details`. After a successful push, a newer master stops automatic merge. Never undo the confirmed rewrite. Review the updated PR and start a fresh release preview.
 - A clean Release waits up to 30 minutes for readiness on the new head. A conflicted replay always requires another release confirmation. Neither a resolution nor a successful check permits bypassing protected merge requirements.
 
 ### When a PR reports an older destination
 
-For example, task #11 on PR #8 has a verified head of `cba1b3c`. Git and the branch API agree on master at `5d492aa`, but the PR still reports `dc3bd3e`. On GitHub and Bitbucket Cloud, harn verifies that this older destination is an ancestor of live master and that Git and the PR source match the saved head. Both the [standalone rebase preview](telegram.md#update-a-published-pr) and the [release preview](telegram.md#release-a-service) show the first seven characters of each SHA. For a verified lag, the rebase preview shows `Old dest` and the release preview shows `PR reports an older destination`. harn stores full SHAs and uses them for confirmation checks and provider requests. A destination refresh to the same live tip preserves consent. A different live tip requires a new preview.
+For example, task #11 on PR #8 has a verified head of `cba1b3c`. Git and the branch API agree on master at `5d492aa`, but the PR still reports `dc3bd3e`. On GitHub and Bitbucket Cloud, harn verifies that this older destination is an ancestor of live master and that Git and the PR source agree on the input head. Both the [standalone rebase preview](telegram.md#update-a-published-pr) and the [release preview](telegram.md#release-a-service) show the first seven characters of each SHA. For a verified lag, the rebase preview shows `Old dest` and the release preview shows `PR reports an older destination`. harn stores full SHAs and uses them for confirmation checks and provider requests. A destination refresh to the same live tip preserves consent. A different live tip requires a new preview.
 
-The rebase preview compares the verified task head with live master. GitHub supplies `behind_by` and `ahead_by` in the [comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits). For Bitbucket Cloud, harn counts all pages of [commits](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-commits/) reachable only from master (behind) and only from the task head (ahead). If either count is unavailable, the preview shows `behind/ahead unavailable`. Counts are informational. The ancestry and revision checks must still pass.
+The rebase preview compares the live task head with live master. GitHub supplies `behind_by` and `ahead_by` in the [comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits). For Bitbucket Cloud, harn counts all pages of [commits](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-commits/) reachable only from master (behind) and only from the task head (ahead). If either count is unavailable, the preview shows `behind/ahead unavailable`. Counts are informational. The ancestry and revision checks must still pass.
 
 A current head needs no replay. Merge requires the current PR destination and passing provider checks. After a clean update harn waits up to 30 minutes for readiness. After a conflict review the result and confirm Release again. If Git and the branch API disagree, wait for them to converge and use `/details`. If the destination is unrelated or ahead, check the repository and master history with an operator.
 

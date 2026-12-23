@@ -299,11 +299,13 @@ class HostedRepository(ABC):
                 pass
             raise ProviderError(host, "merge", Failure.UNCERTAIN)
 
-    async def find_pull_request(self, source: str, target: str) -> PullRequest | None:
-        """Return absence only after checking every page, including terminal PRs."""
+    async def find_pull_request(self, source: str, target: str, *, open_only: bool = False) -> PullRequest | None:
+        """Check every page. Initial publication also considers terminal PRs."""
         host = self.repository.host
         match = None
         params = self._filters(source, target)
+        if open_only:
+            params["state"] = "open" if host == Host.GITHUB else "OPEN"
         async with api_client(host, "lookup", self.settings, self.transport) as client:
             try:
                 while True:
@@ -313,7 +315,7 @@ class HostedRepository(ABC):
                         raise ValueError
                     for item in items:
                         candidate = await self._candidate(client, item, source, target)
-                        if candidate is None:
+                        if candidate is None or (open_only and candidate.state != PullState.OPEN):
                             continue
                         if match is not None:
                             raise ProviderError(host, "lookup", Failure.AMBIGUOUS)

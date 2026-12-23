@@ -9,10 +9,10 @@ from aiogram.methods import SendMessage
 
 from harn import rebases, release_controls, release_runs, task_releases
 from harn.catalog import CatalogUnavailable
-from harn.interfaces import Failure, ProviderError
+from harn.interfaces import Failure, ProviderError, PullState
 from harn.telegram import deliver_one, handle_update
-from tests.fixtures import approval_event, release_event
-from tests.test_rebases import git, resolution, setup, status, turn, verify
+from tests.fixtures import approval_event, event, release_event
+from tests.test_rebases import external_push, git, replace_pr, resolution, setup, status, turn, verify
 from tests.test_release_runs import actor
 
 pytestmark = pytest.mark.asyncio
@@ -163,7 +163,7 @@ async def test_live_disagreement_retry(store, bot, settings, tmp_path, monkeypat
 
 @pytest.mark.parametrize("reason,expected", [
     ("catalog", "catalog"), ("denied", "HTTP 403"), ("unexpected", "operator"),
-    ("busy", "unresolved"), ("changed", "Verified:"), ("draft", "draft"), ("target", "targets master"),
+    ("busy", "unresolved"), ("changed", "revisions disagree"), ("draft", "draft"), ("target", "targets master"),
 ])
 async def test_safe_refusal(store, bot, settings, tmp_path, monkeypatch, reason, expected):
     host = await setup(store, settings, tmp_path, monkeypatch)
@@ -227,16 +227,17 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
             f"Confirm rebase\n\nTask: #11\nService: api\nPull request: #8 {host.p.pr_url}\n"
             f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\n"
             f"Current master: {host.master[:7]}\nOld dest: {host.destination[:7]}\n1 behind / 2 ahead\n\n"
-            "Replay onto master, resolve conflicts, run saved tests and update this PR on success. "
-            "No merge or deployment will occur."
+            "Next steps\n1. Rebase onto master and resolve any conflicts\n2. Run saved tests\n"
+            "3. Push the verified commit to the task branch\n\nUse Release when ready to merge and deploy."
         )
     else:
         assert preview == (
             f"Confirm release\n\nTask: #11\nService: api\nEnvironment: staging\nPull request: #8 {host.p.pr_url}\n"
             f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\nCurrent master: {host.master[:7]}\n"
             f"PR reports an older destination: {host.destination[:7]}\nCurrent staging: {host.master[:7]}\n\n"
-            "Rebase onto master, run saved tests and update this PR on success. "
-            "A clean replay continues automatically to merge and staging deployment. "
+            "Next steps\n1. Rebase onto master and resolve any conflicts\n2. Run saved tests\n"
+            "3. Push the verified commit to the task branch\n4. Merge into master after required checks pass\n"
+            "5. Deploy the merge commit to staging\n\n"
             "Any conflict requires fresh release confirmation after resolution."
         )
     assert bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text.endswith("ui")
@@ -298,4 +299,53 @@ async def test_crash_before_confirmation_commit(store, settings, tmp_path, bot, 
     assert not await rows(store, "SELECT * FROM release_attempts")
     text, _ = await response(store, 8801)
     assert "restarted" in text and "Release" in text and token not in text
+    assert not host.pushes and not host.merges and not host.deployments
+
+
+@pytest.mark.parametrize("release", [False, True])
+async def test_confirm_manual_rebase(store, settings, tmp_path, monkeypatch, bot, release):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    source = external_push(tmp_path, host)
+    replace_pr(host, 9)
+    await handle_update(tap(8900, await buttons(store), j=int(release)), settings, store, bot)
+    preview, keyboard = await response(store, 8900)
+    assert f"Previous PR: #8 {host.p.pr_url}" in preview and f"Pull request: #9 {host.pr.url}" in preview
+    assert "Branch updated outside harn" in preview and f"Previously verified: {host.p.sha[:7]}" in preview
+    assert f"Current branch: {source[:7]}" in preview and "0 behind / 1 ahead" in preview
+    assert f"1. Run saved tests\n2. Mark {source[:7]} as verified" in preview
+    assert "Push" not in preview and ("Deploy the merge commit" in preview) == release
+    assert not await rows(store, "SELECT * FROM rebases")
+    click = tap(8901, keyboard, message_id=802)
+    await handle_update(click, settings, store, bot)
+    await handle_update(click, settings, store, bot)
+    await rebases.poll(settings, store)
+    assert (await verify(store)).sha == source
+    for _ in range(3):
+        await rebases.poll(settings, store)
+    await handle_update(event(8902, "/details", thread_id=actor.thread_id), settings, store)
+    details, _ = await response(store, 8902)
+    assert f"PR #9 {host.pr.url}" in details and f"Verified commit: {source[:7]}" in details
+    assert "Branch updated outside harn" in details and "Rebase check: passed" in details
+    await task_releases.check_releases(settings, store)
+    assert not host.pushes and host.merges == ([source] if release else [])
+    assert host.deployments == (["f" * 40] if release else [])
+
+
+@pytest.mark.parametrize("change", ["absent", "replaced", "cancel"])
+async def test_no_implicit_pr_switch(store, settings, tmp_path, monkeypatch, bot, change):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    external_push(tmp_path, host)
+    if change == "absent":
+        host.pr = replace(host.pr, state=PullState.CLOSED)
+    await handle_update(tap(8910, await buttons(store), j=1), settings, store, bot)
+    preview, keyboard = await response(store, 8910)
+    if change == "absent":
+        assert "Open a pull request from ai/task-11 to master" in preview and not keyboard
+    else:
+        if change == "replaced":
+            replace_pr(host, 9)
+        await handle_update(tap(8911, keyboard, j=int(change == "cancel"), message_id=802), settings, store, bot)
+        reply, _ = await response(store, 8911)
+        assert ("cancelled" if change == "cancel" else "Pull request changed") in reply
+    assert not await rows(store, "SELECT * FROM rebases")
     assert not host.pushes and not host.merges and not host.deployments

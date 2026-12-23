@@ -61,6 +61,10 @@ class Service(Remote):
 
     def __call__(self, req):
         path = req.url.path
+        if path.endswith(("/pulls", "/pullrequests")):
+            assert req.url.params["state"] == ("open" if self.github else "OPEN")
+            rows = [] if self.merged else [self.pull()]
+            return httpx.Response(200, json=rows if self.github else dict(values=rows))
         if path.endswith("/tags"):
             entries = [dict(name=tag, commit=dict(sha=sha)) if self.github else
                        dict(name=tag, target=dict(type="commit", hash=sha)) for tag, sha in self.tags.items()]
@@ -340,7 +344,7 @@ async def test_access_stale_cancel(store, settings, services, db_path, monkeypat
         f"Confirm release\n\nTask: #8\nService: api\nEnvironment: staging\nPull request: #7 {gh.p.pr_url}\n"
         f"Branch: ai/task-8 → master\nVerified commit: {gh.p.sha[:7]}\n"
         f"Current master: {A[:7]}\nCurrent staging: {B[:7]}\n\n"
-        "Merge the pull request and deploy the resulting merge commit to staging.\n"
+        "Next steps\n1. Merge into master after required checks pass\n2. Deploy the merge commit to staging\n"
         "⚠️ Deployment could remove changes from the current staging revision."
     )
     keyboard = json.loads(releases.confirmation(key))["inline_keyboard"]
@@ -570,3 +574,19 @@ async def test_destination_evidence(services, settings, monkeypatch, standalone)
             with pytest.raises(Blocked, match="PR and verified head"):
                 await propose()
         assert not svc.writes and not svc.dispatches
+
+
+@pytest.mark.parametrize("index", [0, 1])
+async def test_external_confirmation_compares_full_sha(store, settings, services, index):
+    svc = services[index]
+    original = svc.p.sha
+    svc.p.sha = D
+    text, key = await preview(store, settings, svc)
+    assert f"Current branch: {D[:7]}" in text and D not in text
+    data = json.loads((await release_runs.pending(store, actor, key)).snapshot)
+    assert data["head"] == original and data["external_head"] == D
+    svc.p.sha = D[:7] + "e" * 33
+    with pytest.raises(Blocked, match="Task branch changed"):
+        await releases.callback(settings, store, actor, "c", key)
+    assert not await release_runs.pending(store, actor, key)
+    assert not svc.dispatches and not svc.writes

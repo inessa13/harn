@@ -204,3 +204,26 @@ async def test_require_immutable_link(adapter):
         await adapter(lambda _: pytest.fail("Unexpected POST")).create_pull_request(
             SOURCE, TARGET, "Task 42", "https://github.com/team/meta/tree/main")
     assert error.value.kind == Failure.CONFLICT
+
+
+@pytest.mark.parametrize("matches", [0, 1, 2])
+async def test_open_task_pr_across_pages(adapter, host, matches):
+    def respond(req):
+        assert req.method == "GET"
+        assert req.url.params.get_list("state") == ["open" if host == Host.GITHUB else "OPEN"]
+        if "page" not in req.url.params:
+            others = [item(host, target="master", state="closed"), item(host, target="master", src="fork/api"),
+                      item(host, target="master", source="ai/task-420"), item(host, target="develop")]
+            if matches == 2:
+                others.append(item(host, target="master", number=8))
+            return page(host, others, collection(host) + "?page=2")
+        return page(host, [item(host, target="master", number=9, body="")] if matches else [])
+
+    api = adapter(respond)
+    if matches == 2:
+        with pytest.raises(ProviderError) as exc:
+            await api.find_pull_request(SOURCE, "master", open_only=True)
+        assert exc.value.kind == Failure.AMBIGUOUS
+    else:
+        pr = await api.find_pull_request(SOURCE, "master", open_only=True)
+        assert (pr.number if pr else None) == (9 if matches else None)

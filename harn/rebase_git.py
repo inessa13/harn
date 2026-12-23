@@ -98,9 +98,10 @@ def apply_files(path, expected, files):
         raise Blocked("Unresolved conflict or invalid changes.")
 
 
-def replay(root, row, repo, solutions):
+def replay(root, row, repo, solutions, *, source_sha=None):
     """Reconstruct interrupted replay from immutable inputs and accepted resolutions."""
-    if not full_sha(row.head) or not full_sha(row.master):
+    head = row.head if source_sha is None else source_sha
+    if not full_sha(head) or not full_sha(row.master):
         raise Blocked("Missing input revision.")
     parent = directory(root, row.token)
     parent.mkdir(parents=True, exist_ok=True)
@@ -114,7 +115,7 @@ def replay(root, row, repo, solutions):
         "-b",
         "initial",
         "--template=",
-        "--object-format=" + ("sha1" if len(row.head) == 40 else "sha256"),
+        "--object-format=" + ("sha1" if len(head) == 40 else "sha256"),
     )
     source = f"refs/heads/ai/task-{row.task_id}"
     git(
@@ -130,16 +131,19 @@ def replay(root, row, repo, solutions):
         cwd=path,
         failure="Could not fetch the registered task branch and master.",
     )
-    if local(path, "rev-parse", "task", "master").splitlines() != [row.head, row.master]:
+    if local(path, "rev-parse", "task", "master").splitlines() != [head, row.master]:
         raise Blocked("Remote branches changed. Open /details for a fresh preview.")
-    base = local(path, "merge-base", row.head, row.master)
+    base = local(path, "merge-base", head, row.master)
     if base == row.master:
-        return row.head, None
-    commits = f"{base}..{row.head}"
+        if not local(path, "diff", "--name-only", row.master, head):
+            raise Blocked("The task branch has no reviewable changes relative to master.")
+        local(path, "checkout", "--detach", head)
+        return head, None
+    commits = f"{base}..{head}"
     count = local(path, "rev-list", "--count", commits)
     if count == "0" or local(path, "rev-list", "--merges", commits):
         raise Blocked("Expected a nonempty linear task history.")
-    local(path, "checkout", "--detach", row.head)
+    local(path, "checkout", "--detach", head)
     result = local(
         path, "rebase", "--merge", "--reapply-cherry-picks", "--empty=ask", "--onto", row.master, base, check=False
     )

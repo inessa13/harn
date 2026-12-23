@@ -199,6 +199,7 @@ async def consume_locked(conn, message, token, confirm):
     project = next((p for p in projects if p.alias == row.alias), None)
     data = json.loads(row.snapshot)
     if (not project or project.broken or data.get("head", project.sha) != project.sha
+            or ("previous_pr" in data and not rebase_runs.matches_pull(project, data))
             or project.state not in ("PENDING", "FAILED")
             or (project.chat_id, project.thread_id) != (row.chat_id, row.thread_id)
             or service(project.repository) != row.service
@@ -278,9 +279,13 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
                          "MERGED": "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
                 text += f"\nPR #{info['number']} · Stage: {stage}"
-                if (await conn.exec_driver_sql("SELECT 1 FROM rebases WHERE token=? AND confirmed=1",
-                                               (row.token,))).first():
-                    text += f"\nBranch updated to {info['head']}."
+                update = (await conn.exec_driver_sql("""
+                    SELECT p.snapshot FROM rebases r JOIN release_previews p USING(token)
+                    WHERE r.token=? AND r.confirmed=1
+                """, (row.token,))).first()
+                if update:
+                    effect = "Accepted verified commit" if json.loads(update.snapshot).get("current") else "Branch updated to"
+                    text += f"\n{effect} {info['head']}."
                 if attempt.phase in ("CONFIRMED", "MERGING"):
                     text += ("\nMerge outcome uncertain." if state == "UNKNOWN" else "\nNo merge completed.")
                     text += " Deployment did not start."

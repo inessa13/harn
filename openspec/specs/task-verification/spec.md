@@ -64,7 +64,7 @@ harn SHALL require successful results for every selected SHA from the same imple
 
 ### Requirement: Verify each rebased candidate independently
 
-After every actual rebase harn SHALL run the selected project's saved `verification_command` in its saved `verification_image` on a clean checkout of the full candidate SHA in a fresh Docker container. It MUST isolate the check from other projects, working copies, credentials, model secrets, SQLite and the Docker socket. Only a recorded successful exit for that candidate and attempt SHALL permit its push.
+After every actual rebase or explicit confirmation of a current external head, harn SHALL run the selected project's saved `verification_command` in its saved `verification_image` on a clean checkout of the full candidate SHA in a fresh Docker container. It MUST isolate the check from other projects, working copies, credentials, model secrets, SQLite and the Docker socket. Only a recorded successful exit for that candidate and attempt SHALL permit its acceptance or push.
 
 #### Scenario: The catalog has changed
 - **WHEN** a rebase completes after project check settings changed in the catalog
@@ -75,6 +75,10 @@ After every actual rebase harn SHALL run the selected project's saved `verificat
 - **WHEN** harn restarts after reserving or launching a rebase check
 - **THEN** it reconciles the unique run ID and persists the attempt, SHA, outcome, available exit code and sanitized diagnostics once before cleanup
 - **AND** a late result for a superseded candidate cannot authorize publication
+
+#### Scenario: Manual resolution already includes master
+- **WHEN** a user confirms a current external SHA with changes relative to master
+- **THEN** harn tests that exact SHA and rechecks the live inputs before accepting it without a push
 
 ### Requirement: Retry a failed rebase check in isolation
 
