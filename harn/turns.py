@@ -8,13 +8,13 @@ from pathlib import Path
 from time import time
 from uuid import UUID
 
-from . import start_modes
+from . import canonical, start_modes
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_exploration, parse_result, session_rollout
 from .implementation import ImplementationError, parse_implementation, restore_change
 from .interfaces import RuntimeRunner
 from .revision_labels import project_labels
-from .revisions import RevisionError, approved_files, capture
+from .revisions import RevisionConflict, RevisionError, approved_files, capture
 
 
 log = logging.getLogger(__name__)
@@ -147,6 +147,11 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         await asyncio.to_thread(runtime.cleanup, run)
         if run.asking:
             await asyncio.to_thread(remove_question_snapshot, settings.workspace_root, run)
+        if run.stage == "SPEC_DRAFTING":
+            try:
+                await asyncio.to_thread(canonical.remove, settings.workspace_root, run)
+            except (DraftError, OSError, RuntimeError):
+                log.warning("Task #%s canonical snapshot could not be removed during worker cleanup.", run.task_id)
         await queue.cleaned(run)
         return
 
@@ -172,6 +177,8 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
             raise DraftError("The launched Codex container is missing.")
         if time() >= run.deadline:
             raise DraftError("The Codex worker timed out before launch.")
+        if run.stage == "SPEC_DRAFTING":
+            await canonical.prepare(queue, run)
         if run.implementing and not run.initialized:
             archive = await queue.approved_archive(run)
             await asyncio.to_thread(restore_change, settings.workspace_root, run, archive)
@@ -239,10 +246,27 @@ async def process_turn(queue: DraftQueue, runtime: RuntimeRunner, run: Run, sett
 async def publish_review(settings: Settings, queue: DraftQueue, run_id: str, task_id: int,
                          result: dict, *, legacy: bool = False) -> None:
     try:
-        snapshot = await asyncio.to_thread(capture, settings.workspace_root, task_id)
-    except RevisionError as exc:
-        await queue.save_result(run_id, task_id, result, str(exc), None, legacy=legacy)
+        base = await canonical.pinned(queue, run_id)
+        for _ in range(3):
+            conflict = None
+            try:
+                snapshot = await asyncio.to_thread(capture, settings.workspace_root, task_id, base.files)
+            except RevisionConflict as exc:
+                conflict = exc
+            fresh = await canonical.fetch(base.url, base.branch)
+            if conflict:
+                if fresh.files == base.files:
+                    raise conflict
+            else:
+                if all(base.files.get(path) == fresh.files.get(path) for path in snapshot.spec_paths):
+                    break
+            base = fresh
+        else:
+            raise RevisionError("Canonical specs keep changing. Retry when the meta-repository is stable.")
+    except (RevisionError, DraftError) as exc:
+        await queue.save_result(run_id, task_id, result, str(exc), None, legacy=legacy,
+                                conflict=isinstance(exc, RevisionConflict))
         log.warning("Task #%s draft failed validation: %s", task_id, exc)
     else:
-        await queue.save_result(run_id, task_id, result, None, snapshot, legacy=legacy)
+        await queue.save_result(run_id, task_id, result, None, snapshot, legacy=legacy, checked_sha=fresh.sha)
         log.info("Task #%s draft queued for review", task_id)

@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 from . import artifact_runs, finalization_runs, spec_repair_files, spec_repair_runs, task_releases
 from .artifact_deletion import remove_workspace, runtime_blocker
+from .canonical import read_specs
+from .spec_blocks import diagnostics
 from .finalization_specs import Archive, SyncRejected
 from .git_providers import provider_for
 from .git_transport import PushRejected, WorkspaceError, push_verified
@@ -157,13 +159,17 @@ async def repair_one(settings, engine):
                 await archive.check_directories(head)
                 if await archive.entry(head, archive.destination):
                     raise Blocked("The approved archive path is occupied; repair cannot proceed.")
-                originals = {path: await archive.spec_bytes(head, path) for path in archive.spec_paths}
-                await asyncio.to_thread(spec_repair_files.populate, settings, row, archive, originals)
+                live = await read_specs(repo, head)
+                await asyncio.to_thread(spec_repair_files.populate, settings, row, archive, live)
+                conflicts = diagnostics(live, files)
                 async with engine.begin() as conn:
                     await conn.exec_driver_sql("BEGIN IMMEDIATE")
                     state = (await conn.exec_driver_sql("SELECT state FROM spec_repairs WHERE token=?",
                                                         (row.token,))).scalar_one()
                     if state == "preparing":
+                        if conflicts:
+                            await conn.exec_driver_sql("UPDATE spec_repairs SET diagnostic=? WHERE token=?",
+                                                       (conflicts[:16000], row.token))
                         await spec_repair_runs.queue(conn, row)
                 return True
             parent, candidate = (row.parent_sha, row.candidate_sha) if row.state == "publishing" else (None, None)

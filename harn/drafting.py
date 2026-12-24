@@ -17,7 +17,7 @@ from docker.types import LogConfig, Mount
 from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_agent, spec_repair_agent, spec_repair_files, start_modes
+from . import canonical, rebase_agent, spec_repair_agent, spec_repair_files, start_modes
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run
 from .interfaces import RunEvent
@@ -78,6 +78,11 @@ def codex_command(run: Run | AgentTurn) -> list[str]:
     prompt = (
         f"Draft the shared OpenSpec change in openspec/changes/task-{run.task_id}/. "
         f"Read the selected projects under repos/: {json.dumps(run.projects)}. "
+        "Read /task/openspec/specs/ first. These read-only meta-repository specs are the canonical "
+        "requirements. Project specs are additional behavioral context only. Use ADDED with the complete "
+        "final requirement if it exists only in a project or is new. For MODIFIED copy the exact current "
+        "canonical requirement header and update its full text, retaining all existing scenarios by name. "
+        "Re-read the mounted specs on every turn, even when resuming. "
         "If returning from implementation, revise the specification for fresh approval, preserve partial "
         "project work and do not resume implementation yet. "
         "Use English and produce proposal.md, design.md, specs and tasks.md. "
@@ -97,6 +102,8 @@ def worker_mounts(settings: Settings, run: Run, *, inspect: bool = False) -> lis
     if not run.conversing:
         paths.extend([(task / "openspec/config.yaml", Path("openspec/config.yaml"), True),
                       (question_snapshot(root, run) if run.asking else task / change, change, run.asking)])
+    if run.stage == "SPEC_DRAFTING":
+        paths.append((canonical.folder(root, run), Path("openspec/specs"), True))
     if inspect:
         paths = []
     paths.extend((path, path.relative_to(task), inspect or not run.implementing)
@@ -248,7 +255,7 @@ class DockerTurn:
 
 
 async def process_run(queue: DraftQueue, runtime: RuntimeRunner, run: Run) -> None:
-    await process_turn(queue, DockerTurn(runtime), run, runtime.settings)
+    await process_turn(queue, DockerTurn(runtime), run, queue.settings)
 
 
 async def run_drafting(settings: Settings, store: Store) -> None:

@@ -16,6 +16,7 @@ from zipfile import ZipFile
 import docker
 import pytest
 
+from harn import canonical
 from harn.draft_runs import DraftQueue
 from harn.drafting import RuntimeRunner, process_run, worker_mounts
 from harn.spec_recordings import RecordingQueue
@@ -24,12 +25,13 @@ from harn.telegram import deliver_one, handle_update
 from harn.verification import VerificationRuntime, reconcile
 from harn.verification_runs import VerificationQueue
 from harn.workspace import ensure_scaffold, task_directory
+from tests.test_recording import commit
 from tests.fixtures import CATALOG, approval_event, event, write_change
 
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires built worker and proxy images")
 @pytest.mark.asyncio
-async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp_path, catalog, bot):
+async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, db_path, tmp_path, catalog, bot):
     settings.workspace_root = tmp_path / "workspaces"
     root = task_directory(settings.workspace_root, 1)
     ensure_scaffold(root, 1)
@@ -59,6 +61,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
     await handle_update(event(2, "/retry"), settings, store)
     queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 120)
+    commit(draft_meta, "openspec/specs/other/spec.md", b"Canonical fixture")
+    commit(draft_meta, "openspec/specs/token", b"private")
+    commit(draft_meta, "openspec/changes/other/proposal.md", b"private")
+    await canonical.prepare(queue, run)
     client = docker.from_env()
     with ExitStack() as stack:
         stack.callback(client.close)
@@ -104,6 +110,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                     test "$(git -C repos/$alias show HEAD:README)" = "$alias"
                     if touch repos/$alias/unexpected; then exit 1; fi
                 done
+                grep -Fx 'Canonical fixture' openspec/specs/other/spec.md
+                test ! -e openspec/specs/token && test ! -e openspec/specs/.git
+                test ! -e openspec/changes/other && test ! -e openspec/changes/archive
+                if touch openspec/specs/other/spec.md; then exit 1; fi
                 if touch openspec/config.yaml; then exit 1; fi
                 touch .codex/probe openspec/changes/task-1/probe
                 test -z "${HARN_GITHUB_TOKEN+x}${HARN_GITHUB_GIT_TOKEN_PATH+x}"
@@ -139,7 +149,7 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             binds = {m["Destination"]: m["RW"] for m in container.attrs["Mounts"] if m["Type"] == "bind"}
             assert binds == {
                 "/task/.codex": True, "/task/openspec/changes/task-1": True,
-                "/task/openspec/config.yaml": False, "/task/repos/api": False, "/task/repos/ui": False,
+                "/task/openspec/specs": False, "/task/openspec/config.yaml": False, "/task/repos/api": False, "/task/repos/ui": False,
             }
             assert list(container.attrs["NetworkSettings"]["Networks"]) == [net.name]
             if turn == 0:
@@ -208,6 +218,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                 await handle_update(approval_event(10 + turn, read.callback_data, message_id=820 + turn, topic=10),
                                     settings, store, bot)
                 listing = bot.send_message.await_args.kwargs
+                more = next(item for row in listing["reply_markup"].inline_keyboard for item in row if item.text == "More")
+                await handle_update(approval_event(40 + turn, more.callback_data, message_id=reader_id, topic=10),
+                                    settings, store, bot)
+                listing = bot.edit_message_text.await_args.kwargs
                 path = "design.md" if turn == 2 else "notes/review.txt"
                 file = next(item for row in listing["reply_markup"].inline_keyboard for item in row if path in item.text)
                 # Reading must use the saved bytes even with different source files on disk.
@@ -264,7 +278,10 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
                     assert retired["reply_markup"].inline_keyboard == [[read]]
                     await handle_update(approval_event(32, read.callback_data, message_id=821, topic=10),
                                         settings, store, bot)
-                    assert "notes/review.txt" in bot.send_message.await_args.kwargs["text"]
+                    assert "Choose a file" in bot.send_message.await_args.kwargs["text"]
+                    await handle_update(approval_event(33, more.callback_data, message_id=reader_id, topic=10),
+                                        settings, store, bot)
+                    assert "notes/review.txt" in bot.edit_message_text.await_args.kwargs["text"]
                 run = await queue.next_run(int(time()), 120)
                 assert run.resume_thread == thread
 
@@ -296,11 +313,12 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
         task = await store.task(-42, 10)
         assert task.state == "VERIFYING", (task.failure, worker.logs()[-3000:])
         assert "Node assertion passed" in task.implementation_notice
-        assert bases["ui"].sha in task.implementation_notice
+        assert bases["ui"].sha[:7] in task.implementation_notice
         assert "[x]" in (root / "openspec/changes/task-1/tasks.md").read_text()
         checkout = root / "repos/api"
         assert subprocess.check_output(["git", "log", "-1", "--format=%an"], cwd=checkout) == b"harn\n"
-        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout).decode().strip() in task.implementation_notice
+        api_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout).decode().strip()
+        assert api_head[:7] in task.implementation_notice
         await process_run(queue, runtime, await queue.next_run(int(time()), 180))
         assert await queue.next_run(int(time()), 180) is None
         with pytest.raises(docker.errors.NotFound):
@@ -339,3 +357,38 @@ async def test_worker_and_codex_resume(settings, store, open_store, db_path, tmp
             (run.run_id, "api", "passed"), (run.run_id, "ui", "failed"),
             (repair.run_id, "api", "passed"), (repair.run_id, "ui", "passed")]
         assert records[0][3] == records[2][3] and records[1][3] != records[3][3]
+
+
+@pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires Docker")
+def test_repair_input_mounts(settings, tmp_path):
+    from types import SimpleNamespace
+
+    from harn import spec_repair_files
+    from tests.test_finalization import BASE_SPEC, CANONICAL, FILES
+
+    settings.workspace_root = tmp_path / "workspaces"
+    run = SimpleNamespace(token=uuid4().hex)
+    archive = SimpleNamespace(spec_paths=[BASE_SPEC], repo=SimpleNamespace(files=FILES))
+    other = "openspec/specs/other/spec.md"
+    spec_repair_files.populate(settings, run, archive, {BASE_SPEC: CANONICAL.encode(), other: b"Read only"})
+    client = docker.from_env()
+    try:
+        rootless = "name=rootless" in (client.info().get("SecurityOptions") or [])
+        client.containers.run(
+            "python:3.12-slim", ["-ec", f"""
+                grep -F 'Read only' /task/inputs/live/{other}
+                if touch /task/inputs/live/{other}; then exit 1; fi
+                if touch /task/inputs/live/{BASE_SPEC}; then exit 1; fi
+                if touch /task/inputs/approved/tasks.md; then exit 1; fi
+                if touch /task/canonical/unrelated; then exit 1; fi
+                test ! -e /task/canonical/{other}
+                echo changed >> /task/canonical/{BASE_SPEC}
+            """], entrypoint="sh", mounts=spec_repair_files.mounts(settings, run), network_mode="none",
+            user="0:0" if rootless else f"{os.getuid()}:{os.getgid()}", read_only=True,
+            cap_drop=["ALL"], remove=True, use_config_proxy=False,
+        )
+        folder = spec_repair_files.workspace(settings, run.token)
+        assert (folder / "canonical" / BASE_SPEC).read_bytes().endswith(b"changed\n")
+        assert (folder / "inputs/live" / BASE_SPEC).read_bytes() == CANONICAL.encode()
+    finally:
+        client.close()

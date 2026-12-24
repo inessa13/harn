@@ -45,8 +45,11 @@ async def migrate(conn: AsyncConnection) -> None:
 async def enqueue(conn: AsyncConnection, task_id: int, revision: int, settings: Settings) -> bool:
     result = await conn.exec_driver_sql("""
         INSERT INTO spec_recordings(task_id, revision, repo_url, branch)
-        VALUES (?, ?, ?, ?) ON CONFLICT(task_id, revision) DO NOTHING
-    """, (task_id, revision, str(settings.meta_repo_url), settings.meta_repo_branch.strip()))
+        SELECT v.task_id, v.revision, COALESCE(r.meta_url, ?), COALESCE(r.meta_branch, ?)
+        FROM draft_revisions v JOIN draft_runs r ON r.run_id = v.run_id
+        WHERE v.task_id = ? AND v.revision = ?
+        ON CONFLICT(task_id, revision) DO NOTHING
+    """, (str(settings.meta_repo_url), settings.meta_repo_branch.strip(), task_id, revision))
     return bool(result.rowcount)
 
 

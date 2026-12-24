@@ -62,7 +62,7 @@ def seed_completed(path):
 
 
 @pytest.mark.asyncio
-async def test_upgrade_and_review_redelivery(settings, store, open_store, db_path, tmp_path, bot):
+async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_store, db_path, tmp_path, bot):
     settings.workspace_root = tmp_path / "tasks"
     change = write_change(settings.workspace_root / "2", 2)
     original = "Привет 🌍 OpenSpec\n" * 400
@@ -189,7 +189,7 @@ async def test_upgrade_and_review_redelivery(settings, store, open_store, db_pat
 
 
 @pytest.mark.asyncio
-async def test_legacy_invalid_artifacts_allow_repair(settings, store, db_path, tmp_path):
+async def test_legacy_invalid_artifacts_allow_repair(draft_meta, settings, store, db_path, tmp_path):
     settings.workspace_root = tmp_path
     seed_completed(db_path)
     queue = DraftQueue(store.engine, settings)

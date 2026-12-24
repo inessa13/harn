@@ -1,6 +1,7 @@
 """Capture and validate the exact shared files that will be sent for approval."""
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -10,15 +11,24 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile, ZipInfo
 
+from .interfaces import Blocked
+from .spec_blocks import diagnostics
+from .spec_sync import SyncRejected, archive_change
+
 
 class RevisionError(Exception):
     """A validation error suitable for the task topic."""
+
+
+class RevisionConflict(RevisionError):
+    """A draft problem the current Codex session can correct."""
 
 
 @dataclass(frozen=True)
 class Snapshot:
     data: bytes
     digest: str
+    spec_paths: tuple[str, ...] = ()
 
 
 def binding(run_id: str, revision: int, digest: str) -> str:
@@ -57,7 +67,38 @@ def copy_files(source: Path, destination: Path, root: Path, parents: set[Path]) 
         raise RevisionError(f"Expected a regular file or directory: {source.relative_to(root)}.")
 
 
-def capture(workspace_root: Path, task_id: int) -> Snapshot:
+def validate_change(root: Path, name: str, files: dict[str, bytes], canonical: dict[str, bytes]) -> None:
+    """Only structured OpenSpec content errors qualify for a correction turn."""
+    checked = subprocess.run(
+        ["openspec", "validate", name, "--strict", "--json"], cwd=root, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, errors="replace", timeout=60,
+        env={"PATH": os.environ["PATH"], "HOME": str(root), "OPENSPEC_TELEMETRY": "0", "NO_COLOR": "1"},
+    )
+    try:
+        item, = json.loads(checked.stdout)["items"]
+        if item["id"] != name or item["valid"] != (checked.returncode == 0):
+            raise ValueError
+        if checked.returncode == 1:
+            issues = [f"{issue['path']}: {issue['message']}" for issue in item["issues"]
+                      if issue["level"] != "INFO"]
+            if issues:
+                detail = diagnostics(canonical, files) or "\n".join(issues)
+                raise RevisionConflict(f"OpenSpec strict validation failed. {detail[:1800]}")
+        if checked.returncode:
+            raise ValueError
+    except (ValueError, KeyError, TypeError):
+        raise RevisionError("OpenSpec strict validation did not return a valid report.") from None
+    try:
+        archive_change(f"openspec/changes/{name}", files, canonical, None)
+    except SyncRejected as exc:
+        detail = diagnostics(canonical, files) or exc.diagnostic
+        raise RevisionConflict(f"OpenSpec trial archive failed. {detail[:1800]}") from exc
+    except (Blocked, TimeoutError) as exc:
+        raise RevisionError(str(exc)) from exc
+
+
+def capture(workspace_root: Path, task_id: int, canonical: dict[str, bytes] | None = None) -> Snapshot:
+    canonical = canonical or {}
     name = f"task-{task_id}"
     task = workspace_root.resolve() / str(task_id)
     source = task / "openspec" / "changes" / name
@@ -72,9 +113,12 @@ def capture(workspace_root: Path, task_id: int) -> Snapshot:
             shutil.copyfile(config, root / "openspec/config.yaml")
             copy_files(source, change, source, set())
             paths = sorted(path for path in change.rglob("*") if path.is_file())
+            files = {}
             for path in paths:
                 try:
-                    path.read_text(encoding="utf-8")
+                    contents = path.read_bytes()
+                    contents.decode("utf-8")
+                    files[path.relative_to(change).as_posix()] = contents
                 except UnicodeDecodeError:
                     raise RevisionError(f"File is not UTF-8: {path.relative_to(change)}.") from None
             specs = sorted((change / "specs").glob("**/spec.md"))
@@ -83,23 +127,20 @@ def capture(workspace_root: Path, task_id: int) -> Snapshot:
             for path in [change / "proposal.md", change / "design.md", change / "tasks.md", *specs]:
                 if not path.is_file() or not path.read_text(encoding="utf-8").strip():
                     raise RevisionError(f"Missing or empty artifact: {path.relative_to(change)}.")
-            checked = subprocess.run(
-                ["openspec", "validate", name, "--strict"], cwd=root, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, errors="replace", timeout=60,
-                env={"PATH": os.environ["PATH"], "HOME": tmp, "OPENSPEC_TELEMETRY": "0", "NO_COLOR": "1"},
-            )
-            if checked.returncode:
-                diagnostic = (checked.stderr or checked.stdout).strip().replace(tmp, ".")
-                raise RevisionError(f"OpenSpec strict validation failed. {diagnostic[:1800]}")
+            for relative, data in canonical.items():
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            if any(any(part.casefold() == ".git" for part in path.split("/")) or "\\" in path for path in files):
+                raise RevisionError("The draft contains an invalid Git path.")
+            validate_change(root, name, files, canonical)
             buffer = BytesIO()
             with ZipFile(buffer, "w") as archive:
-                for path in paths:
-                    info = ZipInfo(path.relative_to(change).as_posix())
-                    info.compress_type = ZIP_DEFLATED
-                    with path.open("rb") as src, archive.open(info, "w") as dest:
-                        shutil.copyfileobj(src, dest)
+                for relative, contents in files.items():
+                    archive.writestr(ZipInfo(relative), contents, compress_type=ZIP_DEFLATED)
             data = buffer.getvalue()
-            return Snapshot(data, hashlib.sha256(data).hexdigest())
+            spec_paths = tuple("openspec/" + path.relative_to(change).as_posix() for path in specs)
+            return Snapshot(data, hashlib.sha256(data).hexdigest(), spec_paths)
     except subprocess.TimeoutExpired as exc:
         raise RevisionError("OpenSpec strict validation timed out.") from exc
     except (OSError, UnicodeError, RuntimeError) as exc:

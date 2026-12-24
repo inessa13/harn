@@ -60,3 +60,19 @@ def catalog(monkeypatch):
     loader = Mock(return_value=CATALOG)
     monkeypatch.setattr("harn.telegram.load_catalog", loader)
     return loader
+
+
+@pytest.fixture
+def draft_meta(settings, tmp_path, monkeypatch):
+    """An isolated default branch for tests that launch or adopt drafts."""
+    from tests.test_recording import commit, git
+
+    repo = tmp_path / "draft-meta"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    commit(repo, "README.md", b"Empty canonical base\n")
+    settings.workspace_root = tmp_path / "workspaces"
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{repo.as_uri()}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(settings.meta_repo_url))
+    return repo
