@@ -5,10 +5,11 @@ from time import time
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter
-from aiogram.methods import EditForumTopic, SendMessage
+from aiogram.methods import EditForumTopic, EditMessageText, SendMessage
 
 from harn import artifact_runs, finalization_runs, status, task_topics, topic_titles
 from harn.artifact_deletion import cleanup_one
+from harn.intake import IncomingMessage
 from harn.telegram import deliver_one, edit_title, handle_update
 from tests.fixtures import approval_event, event, release_event
 from tests.test_artifact_deletion import TOPIC, accept, offer, read, seed_task, workspace
@@ -16,6 +17,7 @@ from tests.test_artifact_deletion import TOPIC, accept, offer, read, seed_task, 
 
 pytestmark = pytest.mark.asyncio
 EDIT = EditForumTopic(chat_id=-42, message_thread_id=TOPIC)
+EDIT_ANNOUNCEMENT = EditMessageText(chat_id=-42, message_id=800, text="Cleanup status")
 
 
 async def drain(bot, store):
@@ -26,6 +28,84 @@ async def drain(bot, store):
 
 async def general(bot, settings, store, number, text):
     await handle_update(event(number, text, thread_id=None, is_topic=False), settings, store, bot)
+
+
+async def queue_finalization(store, db_path):
+    seed_task(db_path, "RELEASED")
+    async with store.engine.begin() as conn:
+        await finalization_runs.enqueue(conn, 3, "branch:api", "branch", {})
+        await finalization_runs.enqueue(conn, 3, "spec", "spec", {})
+        await finalization_runs.enqueue(conn, 3, "workspace", "workspace", {})
+        await finalization_runs.announce(conn, 3)
+
+
+async def finish_step(store, step, detail):
+    async with store.engine.begin() as conn:
+        row = (await conn.exec_driver_sql("SELECT * FROM finalization_steps WHERE task_id=3 AND step=?", (step,))).one()
+        await finalization_runs.finish(conn, row, detail)
+
+
+async def test_cleanup_edits_latest_snapshot_across_restart(store, db_path, open_store, bot):
+    await queue_finalization(store, db_path)
+    assert await deliver_one(bot, store)
+    assert "RELEASED to staging" in bot.send_message.await_args.kwargs["text"]
+    assert not bot.send_message.await_args.kwargs.get("reply_markup")
+    await finish_step(store, "branch:api", "Merged task branch removed.")
+    await finish_step(store, "spec", "Specs archived: https://example.invalid/archive")
+    store = await open_store()
+    assert await deliver_one(bot, store)
+    assert not await deliver_one(bot, store)
+    update = bot.edit_message_text.await_args.kwargs
+    assert update["message_id"] == 800 and "Workspace: pending" in update["text"]
+    assert "branch removed" in update["text"] and "example.invalid/archive" in update["text"]
+    assert not update["reply_markup"]
+    await finish_step(store, "workspace", "Workspace removed.")
+    assert await deliver_one(bot, store)
+    update = bot.edit_message_text.await_args.kwargs
+    assert "Release cleanup: complete." in update["text"] and task_topics.WARNING in update["text"]
+    token = update["reply_markup"].inline_keyboard[-1][0].callback_data
+    assert read(db_path, "SELECT token,message_id FROM topic_buttons") == [(token, 800)]
+    assert not await task_topics.claim(store, IncomingMessage(701, -42, TOPIC, 7, ""), 799, token)
+    assert bot.send_message.await_count == 1
+
+
+async def test_cleanup_retries_edits_and_adopts_replacement(store, db_path, open_store, bot):
+    await queue_finalization(store, db_path)
+    await deliver_one(bot, store)
+    await finish_step(store, "branch:api", "Merged task branch removed.")
+    bot.edit_message_text.side_effect = TelegramRetryAfter(method=EDIT_ANNOUNCEMENT, message="Retry later", retry_after=10)
+    assert await deliver_one(bot, store)
+    assert bot.send_message.await_count == 1 and not await deliver_one(bot, store)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE cleanup_announcements SET next_attempt_at=0")
+    bot.edit_message_text.side_effect = TelegramBadRequest(method=EDIT_ANNOUNCEMENT,
+                                                           message="Bad Request: message to edit not found")
+    assert await deliver_one(bot, store)
+    assert bot.send_message.await_count == 1
+    await finish_step(store, "spec", "Specs archived.")
+    bot.send_message.return_value = event(801).message
+    store = await open_store()
+    assert await deliver_one(bot, store)
+    replacement = bot.send_message.await_args.kwargs
+    assert replacement["message_thread_id"] == TOPIC and "Specs archived." in replacement["text"]
+    await finish_step(store, "workspace", "Workspace removed.")
+    bot.edit_message_text.side_effect = None
+    assert await deliver_one(bot, store)
+    assert not await deliver_one(bot, store)
+    assert bot.edit_message_text.await_args.kwargs["message_id"] == 801
+    assert bot.send_message.await_count == 2
+
+
+async def test_cleanup_missing_topic_stops_delivery(store, db_path, open_store, bot):
+    await queue_finalization(store, db_path)
+    await deliver_one(bot, store)
+    await finish_step(store, "branch:api", "Merged task branch removed.")
+    bot.edit_message_text.side_effect = TelegramBadRequest(method=EDIT_ANNOUNCEMENT, message="Bad Request: TOPIC_DELETED")
+    assert await deliver_one(bot, store)
+    assert read(db_path, "SELECT thread_id FROM missing_topics") == [(TOPIC,)]
+    await finish_step(store, "spec", "Specs archived.")
+    assert not await deliver_one(bot, await open_store())
+    assert bot.send_message.await_count == 1
 
 
 async def test_delete_button_binding_and_restart(settings, store, db_path, open_store, bot, workspace):
@@ -152,7 +232,7 @@ async def test_finalization_offers_once_on_completion_and_again_on_request(store
             await finalization_runs.finish(conn, row, "OK")
     await drain(bot, store)
     results = [call.kwargs for call in bot.send_message.await_args_list]
-    assert len(results) == 4 and all("reply_markup" not in r for r in results[:-1])
+    assert len(results) == 1 and "Release cleanup: complete." in results[0]["text"]
     assert task_topics.WARNING in results[-1]["text"]
     assert "Delete topic" in results[-1]["reply_markup"].inline_keyboard[0][0].text
     await general(bot, settings, store, 250, "/status")

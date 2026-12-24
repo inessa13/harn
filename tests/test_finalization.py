@@ -293,11 +293,12 @@ async def blocked_spec_repair(store, settings, db_path, workspace, remote, monke
     assert not await finalization.finalize_one(settings, store)
     async with store.engine.connect() as conn:
         row = await spec_repair_runs.latest(conn, 3)
-        notice = (await conn.exec_driver_sql("SELECT id,reply,markup FROM release_events")).one()
         assert (await conn.exec_driver_sql("SELECT count(*) FROM spec_repair_turns")).scalar_one() == 0
+    notice = await store.next_reply(int(time()))
     assert row.state == "offered" and row.head == head and row.recording == recording
-    assert "conflicts with a live requirement" in notice.reply and "Repair specs with Codex" in notice.markup
-    await store.finish_delivery(PendingReply(notice.id, -42, TOPIC, notice.reply, "release", notice.markup), 800, 1)
+    assert notice.source == "release_cleanup"
+    assert "conflicts with a live requirement" in notice.text and "Repair specs with Codex" in notice.markup
+    await store.finish_delivery(notice, 800, 1)
     return SimpleNamespace(bare=bare, checkout=checkout, head=head, token=row.token, keyboard=json.loads(notice.markup))
 
 

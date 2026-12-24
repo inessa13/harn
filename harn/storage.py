@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import time
 from uuid import uuid4
@@ -12,8 +12,8 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from . import (
-    artifact_runs, draft_runs, publication_runs, rebase_runs, release_controls, release_runs,
-    rollback_runs, spec_recordings, spec_repair_runs, start_modes, task_topics, topic_titles, verification_runs,
+    artifact_runs, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls, release_runs,
+    rollback_runs, session_usage, spec_recordings, spec_repair_runs, start_modes, task_topics, topic_titles, verification_runs,
 )
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage, has_repos_header
@@ -34,6 +34,7 @@ class PendingReply:
     source: str
     markup: str | None = None
     reply_to: int | None = None
+    generation: int | None = None
 
 
 @dataclass(frozen=True)
@@ -195,9 +196,17 @@ class Store:
                 columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(processed_updates)")}
                 if "markup" not in columns:
                     await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
+                await conn.exec_driver_sql("""
+                    CREATE TABLE IF NOT EXISTS usage_pages (
+                        id INTEGER PRIMARY KEY, update_id INTEGER NOT NULL REFERENCES processed_updates(update_id),
+                        reply TEXT NOT NULL, next_attempt_at INTEGER DEFAULT 0
+                    )
+                """)
                 await artifact_runs.migrate(conn)
                 await task_topics.migrate(conn)
+                await session_usage.migrate(conn)
                 await release_runs.migrate_task_states(conn)
+                await finalization_runs.recover_announcements(conn)
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -758,12 +767,19 @@ class Store:
 
     async def next_reply(self, now: int) -> PendingReply | None:
         async with self.engine.connect() as conn:
+            await conn.exec_driver_sql("BEGIN")
             result = await conn.exec_driver_sql(
                 """
                 SELECT id, chat_id, thread_id, reply, event, markup, reply_to FROM (
                     SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at, markup,
                            NULL AS reply_to
                     FROM processed_updates WHERE next_attempt_at <= ?
+                    UNION ALL
+                    SELECT p.id,u.chat_id,u.thread_id,p.reply,'usage_page',p.next_attempt_at,NULL,NULL
+                    FROM usage_pages p JOIN processed_updates u USING(update_id)
+                    WHERE p.next_attempt_at <= ? AND u.next_attempt_at IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM usage_pages prior WHERE prior.update_id=p.update_id AND prior.id<p.id
+                        AND prior.next_attempt_at IS NOT NULL)
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'preparation', e.next_attempt_at, NULL, NULL
                     FROM preparation_events e JOIN tasks t ON t.id = e.task_id
@@ -777,6 +793,9 @@ class Store:
                     UNION ALL
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup, NULL
                     FROM release_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
+                    UNION ALL
+                    SELECT e.task_id,t.chat_id,t.thread_id,'','release_cleanup',e.next_attempt_at,NULL,e.message_id
+                    FROM cleanup_announcements e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
                     SELECT reader.rowid,t.chat_id,t.thread_id,'','close_reader',reader.next_attempt_at,NULL,reader.message_id
                     FROM revision_readers reader JOIN tasks t ON t.id=reader.task_id WHERE reader.next_attempt_at <= ?
@@ -818,10 +837,14 @@ class Store:
                                   AND m.thread_id=outgoing.thread_id)
                 ORDER BY next_attempt_at, event IN ('artifact','publication'), event = 'conversation', event, id LIMIT 1
             """,
-                (now, now, now, now, now, now, now, now, now),
+                (now, now, now, now, now, now, now, now, now, now, now),
             )
             row = result.first()
-            return PendingReply(*row) if row else None
+            reply = PendingReply(*row) if row else None
+            if reply and reply.source == "release_cleanup":
+                generation, text, markup = await finalization_runs.announcement(conn, reply.id)
+                return replace(reply, generation=generation, text=text, markup=markup)
+            return reply
 
     @staticmethod
     async def _schedule_reply(conn: AsyncConnection, reply: PendingReply, timestamp: int | None) -> None:
@@ -833,12 +856,20 @@ class Store:
             sql = "UPDATE artifact_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "release":
             sql = "UPDATE release_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "release_cleanup":
+            await conn.exec_driver_sql("""
+                UPDATE cleanup_announcements SET next_attempt_at=?
+                WHERE task_id=? AND (generation=? OR ? IS NOT NULL)
+            """, (timestamp, reply.id, reply.generation, timestamp))
+            return
         elif reply.source == "rollback":
             sql = "UPDATE rollback_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "receipt":
             sql = "UPDATE cleanup_receipts SET next_attempt_at = ? WHERE update_id = ?"
         elif reply.source == "command":
             sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
+        elif reply.source == "usage_page":
+            sql = "UPDATE usage_pages SET next_attempt_at=? WHERE id=?"
         elif reply.source == "close_reader":
             if timestamp is None:
                 await conn.exec_driver_sql("DELETE FROM revision_readers WHERE rowid=?", (reply.id,))
@@ -851,6 +882,22 @@ class Store:
     async def set_next_attempt(self, reply: PendingReply, timestamp: int | None) -> None:
         async with self.engine.begin() as conn:
             await self._schedule_reply(conn, reply, timestamp)
+
+    @staticmethod
+    async def retire_cleanup_controls(conn, reply, message_id):
+        await conn.exec_driver_sql("DELETE FROM topic_buttons WHERE task_id=? AND message_id=?", (reply.id, message_id))
+        await conn.exec_driver_sql("""
+            DELETE FROM spec_repair_buttons WHERE chat_id=? AND thread_id=? AND message_id=?
+        """, (reply.chat_id, reply.thread_id, message_id))
+
+    async def replace_cleanup_message(self, reply):
+        async with self.engine.begin() as conn:
+            replaced = await conn.exec_driver_sql("""
+                UPDATE cleanup_announcements SET message_id=NULL,delete_token=?,next_attempt_at=0
+                WHERE task_id=? AND message_id=?
+            """, (uuid4().hex, reply.id, reply.reply_to))
+            if replaced.rowcount:
+                await self.retire_cleanup_controls(conn, reply, reply.reply_to)
 
     async def expire_messages(self) -> None:
         async with self.engine.begin() as conn:
@@ -877,6 +924,10 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            if reply.source == "release_cleanup":
+                await conn.exec_driver_sql("UPDATE cleanup_announcements SET message_id=? WHERE task_id=?",
+                                           (message_id, reply.id))
+                await self.retire_cleanup_controls(conn, reply, message_id)
             await task_topics.bind(conn, reply, message_id)
             await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
             await spec_repair_runs.bind(conn, reply, message_id)
@@ -898,7 +949,7 @@ class Store:
                     UPDATE cleanup_prompts SET message_id=?, edit_pending=CASE WHEN state != 'active' THEN 1 ELSE 0 END
                     WHERE update_id=? AND message_id IS NULL
                 """, (message_id, reply.id))
-            elif reply.source not in {"preparation", "command", "rollback", "artifact", "release", "receipt"}:
+            elif reply.source not in {"preparation", "command", "rollback", "artifact", "release_cleanup", "receipt", "usage_page"}:
                 await conn.exec_driver_sql(
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),
@@ -911,6 +962,16 @@ class Store:
                         ON CONFLICT(run_id,kind) DO UPDATE SET next_attempt_at=0
                     """, (reply.id,))
             await self._schedule_reply(conn, reply, None)
+
+    async def queue_usage(self, message: IncomingMessage, pages: list[str]) -> None:
+        async with self.engine.begin() as conn:
+            inserted = await conn.exec_driver_sql("""
+                INSERT INTO processed_updates(update_id,chat_id,thread_id,reply) VALUES (?,?,?,?)
+                ON CONFLICT(update_id) DO NOTHING
+            """, (message.update_id, message.chat_id, message.thread_id, pages[0]))
+            if inserted.rowcount and len(pages) > 1:
+                await conn.exec_driver_sql("INSERT INTO usage_pages(update_id,reply) VALUES (?,?)",
+                                           [(message.update_id, text) for text in pages[1:]])
 
     async def notes_mode(self, chat_id: int, thread_id: int) -> bool:
         async with self.engine.connect() as conn:

@@ -253,6 +253,7 @@ async def finalize_one(settings, store):
     except (OSError, ValueError, RecursionError):
         failed, detail = True, "Check task evidence, permissions, and local Git, Docker or OpenSpec access."
     async with engine.begin() as conn:
-        token = await spec_repair_runs.offer(conn, row.task_id, rejection.recording, rejection) if rejection else None
-        await finalization_runs.finish(conn, row, detail, failed=failed, retryable=retryable, repair_token=token)
+        if rejection:
+            await spec_repair_runs.offer(conn, row.task_id, rejection.recording, rejection)
+        await finalization_runs.finish(conn, row, detail, failed=failed, retryable=retryable)
     return True

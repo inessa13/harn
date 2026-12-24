@@ -268,7 +268,8 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
     task = await store.task(-42, TOPIC)
     assert task.state == "RELEASED" and task.artifact_state == "pending" and task.artifact_links == []
     with sqlite3.connect(db_path) as db:
-        assert db.execute("SELECT count(*) FROM release_events").fetchone() == (7,)
+        assert db.execute("SELECT count(*) FROM release_events").fetchone() == (6,)
+        assert db.execute("SELECT task_id FROM cleanup_announcements").fetchall() == [(8,)]
         assert db.execute("SELECT target FROM publications WHERE alias='api'").fetchone() == ("develop",)
         assert db.execute("SELECT count(*) FROM release_attempts WHERE state='RELEASED'").fetchone() == (2,)
         [gh_notice] = db.execute("SELECT reply FROM release_events WHERE reply LIKE '%Released%Service: api%'").fetchone()
@@ -346,7 +347,7 @@ async def test_both_open(store, settings, services, db_path):
     assert all(len(s.writes) == 1 and s.dispatches == [C] for s in services)
     await asyncio.gather(*(releases.check_releases(settings, store) for _ in range(2)))
     with sqlite3.connect(db_path) as db:
-        assert db.execute("SELECT count(*) FROM release_events WHERE event_key='full:8'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM cleanup_announcements WHERE task_id=8").fetchone() == (1,)
 
 
 async def test_access_stale_cancel(store, settings, services, db_path, monkeypatch, bot):

@@ -71,6 +71,11 @@ async def bind(conn, reply, message_id):
 
 
 async def notice(conn, row, event, detail, markup=None):
+    from .finalization_runs import announce
+
+    await announce(conn, row.task_id)
+    if not event.startswith("spec-repair-question:"):
+        return
     await conn.exec_driver_sql("""
         INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES(?,?,?,?)
     """, (event, row.task_id, f"Task #{row.task_id} · Spec repair\n{detail}", markup))
@@ -110,9 +115,12 @@ async def callback(settings, store, message, message_id, data):
 
 
 async def queue(conn, row, session=None, prompt=None):
+    from .finalization_runs import announce
+
     await conn.exec_driver_sql("UPDATE spec_repairs SET state='running' WHERE token=?", (row.token,))
     await conn.exec_driver_sql("INSERT INTO spec_repair_turns(run_id,token,session,prompt) VALUES(?,?,?,?)",
                                (uuid4().hex, row.token, session, prompt))
+    await announce(conn, row.task_id)
 
 
 async def answer(conn, store, message, reply_to):

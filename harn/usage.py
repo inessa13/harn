@@ -79,9 +79,11 @@ def report(path: Path, task_id: int | None, *, now: datetime | None = None) -> s
         days = max(0, (today - started).days + 1)
         scope = f"Task #{task_id}" if task_id is not None else "Service"
         sections = [f"{scope} usage"]
-        for heading, since in ((f"All time ({days} {'day' if days == 1 else 'days'})", None),
-                               ("This month (UTC)", today.replace(day=1).isoformat()),
-                               ("Today (UTC)", today.isoformat())):
+        periods = (("All time", None),) if task_id is not None else (
+            (f"All time ({days} {'day' if days == 1 else 'days'})", None),
+            ("This month (UTC)", today.replace(day=1).isoformat()), ("Today (UTC)", today.isoformat()),
+        )
+        for heading, since in periods:
             totals = db.execute("""
                 SELECT COUNT(*) AS requests, COUNT(cost_units) AS estimated,
                        COALESCE(SUM(cost_units), 0) AS cost, COUNT(*) - SUM(priced) AS unpriced,

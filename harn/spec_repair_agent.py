@@ -5,7 +5,7 @@ import json
 from dataclasses import dataclass
 from time import time
 
-from . import spec_repair_runs as runs
+from . import session_usage, spec_repair_runs as runs
 from .draft_runs import DraftError
 from .interfaces import Blocked
 from .turns import draft_result, reported_thread
@@ -114,8 +114,8 @@ async def finish(engine, run, data=None, session=None, error=None):
                               "Checking the repaired specs against the unchanged approved change.")
 
 
-async def process(engine, runtime, run):
-    event = await asyncio.to_thread(runtime.observe, run)
+async def process(engine, runtime, run, workspace=None):
+    event = await session_usage.observe(engine, workspace, runtime, run, "spec repair", closing=run.state == "cleanup")
     if run.state == "cleanup":
         if event.status == "running":
             await asyncio.to_thread(runtime.stop, run)
@@ -142,6 +142,6 @@ async def process(engine, runtime, run):
             async with engine.begin() as conn:
                 await conn.exec_driver_sql("UPDATE spec_repair_turns SET state='launched' WHERE run_id=?", (run.run_id,))
         if event.status in ("created", "missing"):
-            await asyncio.to_thread(runtime.start, run)
+            await session_usage.start(engine, workspace, runtime, run, "spec repair")
     except (DraftError, Blocked) as exc:
         await finish(engine, run, error=str(exc))

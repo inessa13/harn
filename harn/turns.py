@@ -8,7 +8,7 @@ from pathlib import Path
 from time import time
 from uuid import UUID
 
-from . import canonical, start_modes
+from . import canonical, session_usage, start_modes
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run, parse_answer, parse_exploration, parse_result, session_rollout
 from .implementation import ImplementationError, parse_implementation, restore_change
@@ -144,6 +144,7 @@ def prepare_question_snapshot(root: Path, run: Run, archive: bytes) -> None:
 
 async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, settings: Settings) -> None:
     if run.state in {"completed", "failed"}:
+        await session_usage.observe(queue.engine, settings.workspace_root, runtime, run, closing=True)
         await asyncio.to_thread(runtime.cleanup, run)
         if run.asking:
             await asyncio.to_thread(remove_question_snapshot, settings.workspace_root, run)
@@ -155,7 +156,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         await queue.cleaned(run)
         return
 
-    event = await asyncio.to_thread(runtime.observe, run)
+    event = await session_usage.observe(queue.engine, settings.workspace_root, runtime, run)
     if run.resumed_chat and event.status in ("missing", "created") and time() < run.deadline:
         if event.status == "created" or run.state == "reserved":
             if run.asking:
@@ -189,7 +190,7 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         await queue.launched(run)
     expired = time() >= run.deadline
     if event.status in ("missing", "created") and not expired:
-        await asyncio.to_thread(runtime.start, run)
+        await session_usage.start(queue.engine, settings.workspace_root, runtime, run)
         return
     if event.status == "running" and run.thread_id and not expired:
         return

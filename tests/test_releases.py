@@ -7,6 +7,7 @@ from harn.deployments import Deployments, Release, Run
 from harn.git_urls import Host
 from harn.git_providers import GitHub
 from harn.interfaces import Failure, ProviderError
+from harn.releases import page
 from harn.rollback_runs import check_rollbacks, recover_rollbacks
 from harn.telegram import deliver_one, handle_update
 from tests.fixtures import approval_event, event, release_event
@@ -17,6 +18,17 @@ A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 def release(i, sha, state="success"):
     return Release(str(i), sha, state, datetime(2026, 12, 20, tzinfo=UTC), f"Commit {i}")
+
+
+async def test_history_displays_new_deployment_description_without_rewriting_older_entries():
+    from harn.git_urls import Repository
+
+    stamp = datetime(2026, 12, 24, tzinfo=UTC)
+    repo = Repository.parse("https://github.com/example/api")
+    entries = [Release("new", A, "success", stamp, "Fix checkout · 3 commits"),
+               Release("old", B, "success", stamp, "Merge pull request #1 from old-branch")]
+    text, _ = await page("api", repo, entries, 1)
+    assert "Fix checkout · 3 commits" in text and "Merge pull request #1 from old-branch" in text
 
 
 @pytest.fixture
