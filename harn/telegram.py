@@ -29,7 +29,8 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, release_controls, release_runs, releases, start_modes, status, task_releases, task_topics, topic_titles
+from . import (artifact_runs, release_controls, release_runs, releases, spec_repair_runs, start_modes, status,
+               task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .cleanup import PERMISSION, can_delete
@@ -222,6 +223,11 @@ async def handle_command(
                         if p.reason:
                             reply += f"\n{p.reason}"
                     markup = release_runs.markup(services, spec_url=task.spec_url, artifact_links=task.artifact_links or ())
+            if command == "details":
+                async with store.engine.connect() as conn:
+                    _, controls = await spec_repair_runs.describe(conn, task.id, markup)
+                if controls:
+                    markup = controls
     await store.queue_reply(incoming, reply, markup=markup)
 
 
@@ -351,6 +357,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                         return
                 else:
                     response = await releases.callback(settings, store, incoming, data)
+            elif (dedicated and client and data.startswith(spec_repair_runs.PREFIX) and message.from_user
+                  and message.from_user.is_bot and message.from_user.id == client.id and not message.forward_origin):
+                incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
+                                           query.from_user.id, "")
+                response = await spec_repair_runs.callback(settings, store, incoming, message.message_id, data)
             elif data.startswith("model:") and message.message_thread_id in (None, 1):
                 chosen = next((model for model in settings.available_models if model_callback(model) == data), None)
                 if chosen is not None:

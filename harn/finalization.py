@@ -6,9 +6,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from . import artifact_runs, finalization_runs, task_releases
+from . import artifact_runs, finalization_runs, spec_repair_files, spec_repair_runs, task_releases
 from .artifact_deletion import remove_workspace, runtime_blocker
-from .finalization_specs import Archive
+from .finalization_specs import Archive, SyncRejected
 from .git_providers import provider_for
 from .git_transport import PushRejected, WorkspaceError, push_verified
 from .git_urls import Repository
@@ -69,12 +69,17 @@ async def clean_branch(settings, task_id, project):
         raise failure or RecordingError("Could not confirm removal of the product task ref.")
 
 
-async def sync_specs(engine, row, binding):
+async def recording_for(engine, task_id, binding):
     async with engine.connect() as conn:
-        recording = await finalization_runs.approved_recording(conn, row.task_id, binding["implementation"],
+        recording = await finalization_runs.approved_recording(conn, task_id, binding["implementation"],
                                                                binding["approval"])
     if not recording or not recording.branch:
         raise Blocked("Could not identify the approved specification recording for the released implementation.")
+    return recording
+
+
+async def sync_specs(engine, row, binding):
+    recording = await recording_for(engine, row.task_id, binding)
     files = approved_files(recording.archive, recording.sha256)
 
     async def save(parent, candidate):
@@ -85,8 +90,103 @@ async def sync_specs(engine, row, binding):
         repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files)
         await repo.initialize()
         archive = Archive(repo, row.task_id, binding["stamp"], recording.commit_sha)
-        commit = await archive.publish(recording.branch, row.parent_sha, row.candidate_sha, save)
+        try:
+            commit = await archive.publish(recording.branch, row.parent_sha, row.candidate_sha, save)
+        except SyncRejected as exc:
+            exc.recording = recording
+            raise
         return f"Specs synced and change archived: {repo.provider.commit_url(commit)}"
+
+
+async def repair_one(settings, engine):
+    async with engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = (await conn.exec_driver_sql("""
+            SELECT r.*,f.binding,f.step,f.parent_sha,f.candidate_sha,f.attempts FROM spec_repairs r
+            JOIN finalization_steps f ON f.task_id=r.task_id AND f.step='spec' AND f.state='blocked'
+            WHERE r.state IN ('preparing','ready','publishing') AND f.next_at<=unixepoch()
+            AND NOT EXISTS (SELECT 1 FROM spec_repair_turns q WHERE q.token=r.token AND NOT q.cleaned)
+            ORDER BY r.rowid LIMIT 1
+        """)).first()
+        dispose = (await conn.exec_driver_sql("""
+            SELECT token FROM spec_repairs r WHERE state IN ('failed','canceled','done') AND NOT disposed
+            AND NOT EXISTS (SELECT 1 FROM spec_repair_turns q WHERE q.token=r.token AND NOT q.cleaned)
+            ORDER BY r.rowid LIMIT 1
+        """)).scalar_one_or_none() if not row else None
+    if not row:
+        if dispose:
+            try:
+                await asyncio.to_thread(spec_repair_files.dispose, settings, dispose)
+            except (OSError, Blocked):
+                return False
+            async with engine.begin() as conn:
+                await conn.exec_driver_sql("UPDATE spec_repairs SET disposed=1 WHERE token=?", (dispose,))
+        return bool(dispose)
+
+    async def save(parent, candidate):
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            claim = await conn.exec_driver_sql("""
+                UPDATE spec_repairs SET state='publishing' WHERE token=? AND state IN ('ready','publishing')
+            """, (row.token,))
+            if not claim.rowcount:
+                raise Blocked("The repair was canceled before publication.")
+            await finalization_runs.checkpoint(conn, row, parent, candidate)
+
+    async def apply(archive, head):
+        return await spec_repair_files.validate(settings, row.token, archive, head)
+
+    try:
+        binding = json.loads(row.binding)
+        recording = await recording_for(engine, row.task_id, binding)
+        if (recording.branch, recording.commit_sha) != (row.branch, row.recording):
+            raise Blocked("The approved recording changed; restart cleanup against the saved branch.")
+        files = approved_files(recording.archive, recording.sha256)
+        with TemporaryDirectory(prefix="harn-meta-repair-") as directory:
+            repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files)
+            await repo.initialize()
+            archive = Archive(repo, row.task_id, binding["stamp"], recording.commit_sha)
+            if row.state == "preparing":
+                ref = f"refs/heads/{row.branch}"
+                await repo.git("check-ref-format", ref)
+                head = await repo.fetch(ref)
+                if head != row.head or not await repo.includes(row.recording, head):
+                    raise Blocked("The saved meta-repository branch changed. Use /delete to retry on fresh state.")
+                await repo.verify_tree(row.recording)
+                await repo.verify_tree(head)
+                await archive.check_directories(head)
+                if await archive.entry(head, archive.destination):
+                    raise Blocked("The approved archive path is occupied; repair cannot proceed.")
+                originals = {path: await archive.spec_bytes(head, path) for path in archive.spec_paths}
+                await asyncio.to_thread(spec_repair_files.populate, settings, row, archive, originals)
+                async with engine.begin() as conn:
+                    await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                    state = (await conn.exec_driver_sql("SELECT state FROM spec_repairs WHERE token=?",
+                                                        (row.token,))).scalar_one()
+                    if state == "preparing":
+                        await spec_repair_runs.queue(conn, row)
+                return True
+            parent, candidate = (row.parent_sha, row.candidate_sha) if row.state == "publishing" else (None, None)
+            commit = await archive.publish(row.branch, parent, candidate, save, repair_base=row.head, repair=apply)
+            detail = f"Repaired specs synced and change archived: {repo.provider.commit_url(commit)}"
+    except (Blocked, RecordingError, RevisionError, TimeoutError, OSError, ValueError) as exc:
+        detail = str(exc) if isinstance(exc, (Blocked, RevisionError, RecordingError)) else "Repair validation was interrupted."
+        async with engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            state = (await conn.exec_driver_sql("SELECT state FROM spec_repairs WHERE token=?", (row.token,))).scalar_one()
+            if state in ("ready", "publishing") and isinstance(exc, (RecordingError, TimeoutError)) and row.attempts < 4:
+                await conn.exec_driver_sql("""
+                    UPDATE finalization_steps SET attempts=attempts+1,next_at=unixepoch()+5,detail=?
+                    WHERE task_id=? AND step='spec'
+                """, (detail, row.task_id))
+            elif state != "canceled":
+                await spec_repair_runs.finish(conn, row, "failed", f"{detail} Use /delete to retry cleanup.")
+        return True
+
+    async with engine.begin() as conn:
+        await spec_repair_runs.finish(conn, row, "done", "validated and published")
+        await finalization_runs.finish(conn, row, detail)
+    return True
 
 
 async def clean_workspace(settings, engine, task_id):
@@ -97,7 +197,8 @@ async def clean_workspace(settings, engine, task_id):
             OR EXISTS (SELECT 1 FROM verification_requests q JOIN verification_runs r USING(implementation_id)
                        WHERE q.task_id=? AND r.cleaned=0)
             OR EXISTS (SELECT 1 FROM rebases WHERE task_id=? AND cleaned=0)
-        """, (task_id, task_id, task_id))).scalar_one()
+            OR EXISTS (SELECT 1 FROM spec_repairs WHERE task_id=? AND requester IS NOT NULL AND NOT disposed)
+        """, (task_id, task_id, task_id, task_id))).scalar_one()
     if not idle or pending:
         raise RecordingError("Wait for the task's workers and their runtime cleanup to finish.")
     if reason := await runtime_blocker(settings, task_id):
@@ -113,11 +214,14 @@ async def clean_workspace(settings, engine, task_id):
 
 async def finalize_one(settings, store):
     engine = store.engine
+    if await repair_one(settings, engine):
+        return True
     async with engine.connect() as conn:
         row = await finalization_runs.pending(conn)
     if row is None:
         return False
     failed = retryable = False
+    rejection = None
     try:
         binding = json.loads(row.binding)
         if row.kind == "branch":
@@ -126,6 +230,8 @@ async def finalize_one(settings, store):
             detail = await sync_specs(engine, row, binding)
         else:
             detail = await clean_workspace(settings, engine, row.task_id)
+    except SyncRejected as exc:
+        failed, detail, rejection = True, str(exc), exc
     except (Blocked, PushRejected, RevisionError) as exc:
         failed, detail = True, str(exc)
     except ProviderError as exc:
@@ -138,5 +244,6 @@ async def finalize_one(settings, store):
     except (OSError, ValueError, RecursionError):
         failed, detail = True, "Check task evidence, permissions, and local Git, Docker or OpenSpec access."
     async with engine.begin() as conn:
-        await finalization_runs.finish(conn, row, detail, failed=failed, retryable=retryable)
+        token = await spec_repair_runs.offer(conn, row.task_id, rejection.recording, rejection) if rejection else None
+        await finalization_runs.finish(conn, row, detail, failed=failed, retryable=retryable, repair_token=token)
     return True

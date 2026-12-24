@@ -4,10 +4,11 @@ import json
 from hashlib import sha256
 from time import time
 
-from . import task_topics
+from . import spec_repair_runs, task_topics
 
 
 async def migrate(conn):
+    await spec_repair_runs.migrate(conn)
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS finalization_steps (
             task_id INTEGER NOT NULL REFERENCES tasks(id), step TEXT NOT NULL,
@@ -64,10 +65,16 @@ async def enqueue(conn, task_id, step, kind, binding):
 
 
 async def retry(conn, task_id):
+    await conn.exec_driver_sql("UPDATE spec_repairs SET state='expired' WHERE task_id=? AND state='offered'", (task_id,))
     await conn.exec_driver_sql("""
         UPDATE finalization_steps SET state='queued',attempts=0,next_at=0,detail=NULL
         WHERE task_id=? AND state='blocked'
+        AND (step!='spec' OR NOT EXISTS (SELECT 1 FROM spec_repairs r WHERE r.task_id=finalization_steps.task_id
+            AND r.state IN ('preparing','running','waiting','ready','publishing')))
     """, (task_id,))
+    repair = await spec_repair_runs.latest(conn, task_id)
+    if repair and repair.state in spec_repair_runs.ACTIVE:
+        return f"Task #{task_id} spec repair is active. See /details for progress; no competing spec retry was started."
     state, _ = await describe(conn, task_id)
     return f"Task #{task_id} release cleanup: {state}. See /details for individual steps."
 
@@ -86,7 +93,10 @@ async def describe(conn, task_id):
         label = (f"Product branch ({row.step.removeprefix('branch:')})" if row.step.startswith("branch:")
                  else "Meta-repository" if row.step == "spec" else "Workspace")
         lines.append(f"{label}: {row.detail or ('complete' if row.state == 'done' else 'pending')}")
-    if status == "blocked":
+    repair, controls = await spec_repair_runs.describe(conn, task_id)
+    if repair:
+        lines.append(f"Spec repair: {repair}")
+    if status == "blocked" and not controls:
         lines.append("Resolve the blocker, then use /delete to retry incomplete release cleanup.")
     return status, "\n".join(lines)
 
@@ -106,7 +116,7 @@ async def checkpoint(conn, row, parent, candidate):
     """, (parent, candidate, row.task_id, row.step))
 
 
-async def finish(conn, row, detail, *, failed=False, retryable=False):
+async def finish(conn, row, detail, *, failed=False, retryable=False, repair_token=None):
     attempts = row.attempts + 1
     state = "done" if not failed else "queued" if retryable and attempts < 5 else "blocked"
     await conn.exec_driver_sql("""
@@ -115,10 +125,13 @@ async def finish(conn, row, detail, *, failed=False, retryable=False):
           detail if state != "queued" else f"Retry pending: {detail}", row.task_id, row.step))
     if state != "queued":
         outcome, report = await describe(conn, row.task_id)
-        text, markup = await task_topics.offer(conn, row.task_id, f"Task #{row.task_id}\n{report}")
+        markup = spec_repair_runs.keyboard(repair_token) if repair_token else None
+        if repair_token:
+            report += "\nUse the button to start a scoped Codex repair."
+        text, markup = await task_topics.offer(conn, row.task_id, f"Task #{row.task_id}\n{report}", markup)
         if outcome in ("complete", "blocked"):
             await task_topics.finish_receipt(conn, row.task_id, outcome)
-        key = sha256(f"{row.step}:{state}:{detail}".encode()).hexdigest()
+        key = sha256(f"{row.step}:{state}:{detail}{':' + repair_token if repair_token else ''}".encode()).hexdigest()
         await conn.exec_driver_sql("""
             INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
         """, (f"finalization:{row.task_id}:{key}", row.task_id, text, markup))

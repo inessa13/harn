@@ -1,21 +1,27 @@
+import asyncio
+import json
 import sqlite3
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from zipfile import ZipFile
 
 import pytest
+import pytest_asyncio
 
-from harn import finalization, finalization_runs
-from harn.finalization_specs import Archive
+from harn import finalization, finalization_runs, spec_repair_agent, spec_repair_files, spec_repair_runs
+from harn.finalization_specs import Archive, repair_diagnostic
 from harn.git_urls import Repository
-from harn.interfaces import Blocked, Inspection, PullRequest, PullState
+from harn.intake import IncomingMessage
+from harn.interfaces import Blocked, Inspection, PullRequest, PullState, RunEvent
 from harn.recording import RecordingError, RecordingRepository
+from harn.storage import PendingReply
 from harn.telegram import handle_update
-from tests.fixtures import event
+from tests.fixtures import event, release_event
 from tests.test_artifact_deletion import seed_task, workspace
 from tests.test_publication import Remotes, verified
 from tests.test_recording import TASK_PATH, TOPIC, commit, git, remote
@@ -262,3 +268,193 @@ async def test_no_change_task_does_not_finalize(store, settings, tmp_path):
         assert (await conn.exec_driver_sql("SELECT count(*) FROM finalization_steps")).scalar_one() == 0
         assert (await conn.exec_driver_sql("SELECT count(*) FROM artifact_prompts")).scalar_one() == 1
     assert not await finalization.finalize_one(settings, store)
+
+
+@pytest_asyncio.fixture
+async def blocked_spec_repair(store, settings, db_path, workspace, remote, monkeypatch):
+    bare, checkout, recording = seed_meta(remote)
+    duplicate = CANONICAL + "\n" + requirement("ADD", "add something")
+    commit(checkout, BASE_SPEC, duplicate.encode())
+    git(checkout, "push", str(bare), "develop")
+    head = git(bare, "rev-parse", "develop").decode().strip()
+    monkeypatch.setattr(finalization, "runtime_blocker", AsyncMock(return_value=None))
+    monkeypatch.setattr(finalization, "clean_branch", AsyncMock(side_effect=AssertionError("branch already cleaned")))
+    config = SimpleNamespace(repo_url=META, branch="develop", commit_sha=recording, archive=None, sha256=None)
+    monkeypatch.setattr(finalization, "recording_for", AsyncMock(return_value=config))
+    monkeypatch.setattr(finalization, "approved_files", lambda *_: FILES)
+    seed_task(db_path, "DONE")
+    async with store.engine.begin() as conn:
+        await finalization_runs.enqueue(conn, 3, "branch:api", "branch", {})
+        await conn.exec_driver_sql("UPDATE finalization_steps SET state='done' WHERE kind='branch'")
+        await finalization_runs.enqueue(conn, 3, "spec", "spec", {"stamp": STAMP})
+        await finalization_runs.enqueue(conn, 3, "workspace", "workspace", {})
+    assert await finalization.finalize_one(settings, store)
+    assert not await finalization.finalize_one(settings, store)
+    async with store.engine.connect() as conn:
+        row = await spec_repair_runs.latest(conn, 3)
+        notice = (await conn.exec_driver_sql("SELECT id,reply,markup FROM release_events")).one()
+        assert (await conn.exec_driver_sql("SELECT count(*) FROM spec_repair_turns")).scalar_one() == 0
+    assert row.state == "offered" and row.head == head and row.recording == recording
+    assert "conflicts with a live requirement" in notice.reply and "Repair specs with Codex" in notice.markup
+    await store.finish_delivery(PendingReply(notice.id, -42, TOPIC, notice.reply, "release", notice.markup), 800, 1)
+    return SimpleNamespace(bare=bare, checkout=checkout, head=head, token=row.token, keyboard=json.loads(notice.markup))
+
+
+async def start_repair(store, settings, job):
+    start = f"specrepair:start:{job.token}"
+    assert await spec_repair_runs.callback(settings, store, IncomingMessage(700, -42, TOPIC, 7, ""), 800, start) == (
+        "Spec repair requested."
+    )
+    assert await finalization.finalize_one(settings, store)
+    return await spec_repair_agent.next_turn(store.engine, int(time()), 600)
+
+
+def worker_output(session, result):
+    return ("\n".join(json.dumps(event) for event in (
+        {"type": "thread.started", "thread_id": session},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(result)}},
+        {"type": "turn.completed"},
+    )) + "\n").encode()
+
+
+async def worker_result(store, turn, result):
+    session = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    runtime = Mock()
+    runtime.observe.return_value = RunEvent("finished", worker_output(session, result))
+    await spec_repair_agent.process(store.engine, runtime, turn)
+    cleanup = await spec_repair_agent.next_turn(store.engine, int(time()), 600)
+    assert cleanup.state == "cleanup"
+    await spec_repair_agent.process(store.engine, runtime, cleanup)
+    runtime.cleanup.assert_called_once()
+    return session
+
+
+async def test_opt_in_repair_asks_and_recovers_lost_publication(store, settings, workspace, bot, blocked_spec_repair,
+                                                              monkeypatch, open_store):
+    job = blocked_spec_repair
+    start = f"specrepair:start:{job.token}"
+    for update, user, message in [(701, 42, 800), (702, 7, 801)]:
+        forged = release_event(update, start, job.keyboard["inline_keyboard"], actor=user, message_id=message)
+        await handle_update(forged, settings, store, bot)
+        assert "unavailable" in bot.answer_callback_query.await_args.kwargs["text"]
+    trigger = release_event(703, start, job.keyboard["inline_keyboard"], message_id=800)
+    await handle_update(trigger, settings, store, bot)
+    assert bot.answer_callback_query.await_args.kwargs["text"] == "Spec repair requested."
+    await handle_update(trigger, settings, store, bot)
+    assert bot.answer_callback_query.await_args.kwargs["text"] == "This repair action is unavailable."
+    assert await finalization.finalize_one(settings, store)
+    turn = await spec_repair_agent.next_turn(store.engine, int(time()), 600)
+    mounts = spec_repair_files.mounts(settings, turn)
+    assert {mount["Target"] for mount in mounts if not mount["ReadOnly"]} == {"/task/.codex", f"/task/canonical/{BASE_SPEC}"}
+    question = {"question": "Is this requirement already reflected?", "options": ["It is", "It differs"],
+                "recommendation": "Confirm the live text is identical."}
+    session = await worker_result(store, turn, question)
+    async with store.engine.begin() as conn:
+        assert "active" in await finalization_runs.retry(conn, 3)
+        report, _ = await spec_repair_runs.describe(conn, 3)
+        assert report == "Question waiting for delivery."
+        notice = (await conn.exec_driver_sql("SELECT id,reply,markup FROM release_events WHERE event_key LIKE 'spec-repair-question:%'")).one()
+    assert "Reply to continue" in notice.reply
+    await store.finish_delivery(PendingReply(notice.id, -42, TOPIC, notice.reply, "release", notice.markup), 810, 1)
+    assert workspace.exists() and not await finalization.finalize_one(settings, store)
+    store = await open_store()
+    other = IncomingMessage(720, -42, TOPIC + 1, 7, "Wrong topic")
+    assert not await store.route_topic_text(other, 820, 810)
+    answers = await asyncio.gather(*(store.route_topic_text(IncomingMessage(update, -42, TOPIC, 7, "It is"), update, 810)
+                                     for update in (721, 722)))
+    assert sum(answers) == 1
+    continuation = await spec_repair_agent.next_turn(store.engine, int(time()), 600)
+    assert continuation.resume_thread == session and "It is" in continuation.input
+    folder = spec_repair_files.workspace(settings, job.token)
+    (folder / "canonical" / BASE_SPEC).write_text(CANONICAL, encoding="utf-8")
+    await worker_result(store, continuation, {"summary": "Reconciled the already-present addition."})
+
+    fetch = RecordingRepository.fetch
+
+    async def lost_acknowledgement(self, ref):
+        result = await fetch(self, ref)
+        if result != job.head:
+            raise RecordingError("Lost acknowledgement while fetching the published result.")
+        return result
+
+    with monkeypatch.context() as transient:
+        transient.setattr(RecordingRepository, "fetch", lost_acknowledgement)
+        assert await finalization.finalize_one(settings, store)
+    candidate = git(job.bare, "rev-parse", "develop").decode().strip()
+    assert candidate != job.head and workspace.exists()
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE finalization_steps SET next_at=0 WHERE step='spec'")
+    assert await finalization.finalize_one(settings, await open_store())
+    assert git(job.bare, "rev-parse", "develop").decode().strip() == candidate
+    assert git(job.bare, "rev-list", "--count", f"{job.head}..develop") == b"1\n"
+    assert git(job.bare, "ls-tree", "develop", "--", TASK_PATH) == b""
+    assert git(job.bare, "show", f"develop:openspec/changes/archive/2026-12-23-task-3/specs/group/example/spec.md") == DELTA.encode()
+    assert b"retain Preserve" in git(job.bare, "show", f"develop:{BASE_SPEC}")
+    assert await finalization.finalize_one(settings, store) and not folder.exists()
+    assert await finalization.finalize_one(settings, store) and not workspace.exists()
+
+
+@pytest.mark.parametrize("problem", ["unchanged", "out-of-scope", "unrelated", "unsafe-file", "new-head", "canceled"])
+async def test_repair_leaves_cleanup_blocked_without_publication(store, settings, workspace, blocked_spec_repair, problem):
+    job = blocked_spec_repair
+    turn = await start_repair(store, settings, job)
+    folder = spec_repair_files.workspace(settings, job.token)
+    canonical = folder / "canonical" / BASE_SPEC
+    if problem == "canceled":
+        markup = spec_repair_runs.keyboard(job.token, "cancel")
+        await store.finish_delivery(PendingReply(777, -42, TOPIC, "Repair started", "command", markup), 801, 1)
+        cancel = f"specrepair:cancel:{job.token}"
+        assert await spec_repair_runs.callback(settings, store, IncomingMessage(777, -42, TOPIC, 7, ""), 801, cancel) == (
+            "Spec repair canceled."
+        )
+        cleanup = await spec_repair_agent.next_turn(store.engine, int(time()), 600)
+        runtime = Mock()
+        runtime.observe.return_value = RunEvent("running")
+        await spec_repair_agent.process(store.engine, runtime, cleanup)
+        runtime.stop.assert_called_once()
+    else:
+        if problem == "out-of-scope":
+            (folder / "canonical/unrelated.md").write_text("Not an allowed path", encoding="utf-8")
+        if problem == "unrelated":
+            canonical.write_text(CANONICAL.replace("retain Preserve", "remove unrelated behavior"), encoding="utf-8")
+        if problem == "unsafe-file":
+            canonical.unlink()
+            canonical.symlink_to(folder / "inputs/live" / BASE_SPEC)
+        if problem == "new-head":
+            canonical.write_text(CANONICAL, encoding="utf-8")
+            commit(job.checkout, "keep.txt", b"New upstream work.\n")
+            git(job.checkout, "push", str(job.bare), "develop")
+        await worker_result(store, turn, {"summary": "Attempted repair."})
+    head = git(job.bare, "rev-parse", "develop")
+    assert await finalization.finalize_one(settings, store)
+    assert git(job.bare, "rev-parse", "develop") == head and workspace.exists()
+    async with store.engine.connect() as conn:
+        row = await spec_repair_runs.latest(conn, 3)
+        assert row.state == ("canceled" if problem == "canceled" else "failed")
+        assert (await conn.exec_driver_sql("SELECT state FROM finalization_steps WHERE step='spec'")).scalar_one() == "blocked"
+
+
+async def test_manual_retry_invalidates_old_repair_offer(store, settings, blocked_spec_repair):
+    job = blocked_spec_repair
+    async with store.engine.begin() as conn:
+        await finalization_runs.retry(conn, 3)
+    assert await finalization.finalize_one(settings, store)
+    start = f"specrepair:start:{job.token}"
+    assert "unavailable" in await spec_repair_runs.callback(settings, store, IncomingMessage(731, -42, TOPIC, 7, ""),
+                                                            800, start)
+    async with store.engine.connect() as conn:
+        row = await spec_repair_runs.latest(conn, 3)
+        assert row.state == "offered" and row.token != job.token
+
+
+@pytest.mark.parametrize("code", ["archive_error", "archive_target_exists", "archive_validation_failed", "archive_spec_update_failed"])
+async def test_non_repairable_diagnostics_are_not_forwarded(code):
+    report = {"archive": None, "status": [{"code": code, "message": "Permission denied: secret-token"}]}
+    assert repair_diagnostic(report) is None
+
+
+async def test_repair_cannot_bypass_a_live_scenario_conflict():
+    live = CANONICAL.replace("retain Modify.", "retain Modify.\n\n#### Scenario: Parallel addition\n- **WHEN** used\n- **THEN** preserved")
+    synced = CANONICAL.replace("retain Modify", "change the retained text")
+    with pytest.raises(Blocked, match="drop existing scenarios"):
+        spec_repair_files.verify_scenarios(BASE_SPEC, live.encode(), synced.encode(), DELTA.encode())
