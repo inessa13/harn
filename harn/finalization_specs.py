@@ -11,6 +11,40 @@ from .interfaces import Blocked, full_sha
 from .recording import RecordingError
 
 
+class SyncRejected(Blocked):
+    def __init__(self, head, diagnostic, *, advanced=False):
+        context = "A target spec advanced during finalization. " if advanced else ""
+        super().__init__(f"{context}OpenSpec rejected sync or archive: {diagnostic}")
+        self.head = head
+        self.diagnostic = diagnostic
+
+
+def repair_diagnostic(report):
+    if not isinstance(report, dict) or report.get("archive", False) is not None:
+        return None
+    statuses = report.get("status")
+    if not isinstance(statuses, list) or len(statuses) != 1 or not isinstance(statuses[0], dict):
+        return None
+    status = statuses[0]
+    message = status.get("message")
+    if status.get("code") == "archive_spec_validation_failed":
+        return "A rebuilt canonical spec failed validation."
+    if status.get("code") == "archive_spec_update_failed" and isinstance(message, str):
+        for prefix, diagnostic in (
+            ("ADDED", "An approved addition conflicts with a live requirement."),
+            ("MODIFIED", "An approved modification could not match the live requirement."),
+            ("REMOVED", "An approved removal could not match the live requirement."),
+            ("RENAMED", "An approved rename conflicts with live requirement names."),
+        ):
+            if f" {prefix} failed for header " in message:
+                return diagnostic
+        if ": target spec does not exist;" in message:
+            return "An approved operation targets a missing canonical spec."
+        if ": target spec is structurally invalid and cannot be updated until fixed:" in message:
+            return "A live canonical spec has invalid structure."
+    return None
+
+
 class Archive:
     def __init__(self, repo, task_id, stamp, recording):
         if type(stamp) is not int or not full_sha(recording):
@@ -44,7 +78,7 @@ class Archive:
         archive = await self.entry(head, self.destination)
         return bool(active and archive and active.partition(b"\t")[0] == archive.partition(b"\t")[0])
 
-    async def inputs(self, parent, root):
+    async def inputs(self, parent, root, repair=None):
         for path, data in self.repo.files.items():
             target = root / self.active / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -52,7 +86,7 @@ class Archive:
         for path in self.spec_paths:
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            data = await self.spec_bytes(parent, path)
+            data = repair[path] if repair is not None and path in repair else await self.spec_bytes(parent, path)
             if data is not None:
                 target.write_bytes(data)
 
@@ -65,10 +99,10 @@ class Archive:
         blob = entry.partition(b"\t")[0].split()[-1].decode("ascii")
         return await self.repo.git("cat-file", "blob", blob)
 
-    async def apply(self, parent):
+    async def apply(self, parent, repair=None):
         with TemporaryDirectory(prefix="harn-spec-sync-") as directory:
             root = Path(directory)
-            await self.inputs(parent, root)
+            await self.inputs(parent, root, repair)
             name = Path(self.active).name
             process = await asyncio.create_subprocess_exec(
                 "openspec", "archive", name, "--yes", "--json", cwd=root,
@@ -86,9 +120,16 @@ class Archive:
                 await process.communicate()
                 raise
             try:
-                report = json.loads(stdout)["archive"]
+                payload = json.loads(stdout)
+                if process.returncode == 1 and (diagnostic := repair_diagnostic(payload)):
+                    raise SyncRejected(parent, diagnostic)
+                report = payload["archive"]
                 if (process.returncode or report["change"] != name or "totals" not in report
                         or (root / self.active).exists()):
+                    raise ValueError
+                archives = list((root / "openspec/changes/archive").glob(f"*-{name}"))
+                if len(archives) != 1 or any(not (archives[0] / path).is_file() or
+                    (archives[0] / path).read_bytes() != data for path, data in self.repo.files.items()):
                     raise ValueError
             except (ValueError, KeyError, TypeError):
                 raise Blocked("OpenSpec rejected sync or archive. Check the live canonical specs against the approved deltas.") from None
@@ -102,6 +143,10 @@ class Archive:
         try:
             planned = await self.apply(parent)
             rebuilt = await self.apply(head)
+        except SyncRejected as exc:
+            if exc.head == head and changed:
+                raise SyncRejected(head, exc.diagnostic, advanced=True) from None
+            raise Blocked(diagnostic) from None
         except Blocked:
             raise Blocked(diagnostic) from None
         for path in changed:
@@ -152,13 +197,16 @@ class Archive:
         parents = (await self.repo.git("show", "-s", "--format=%P", commit)).decode().split()
         if len(parents) == 1:
             parent, = parents
-            if (not await self.entry(commit, self.active) and await self.archive_matches(commit)
-                    and await self.repo.git("rev-parse", f"{commit}^{{tree}}") ==
-                    (await self.build_tree(parent) + "\n").encode()):
-                return commit
+            try:
+                if (not await self.entry(commit, self.active) and await self.archive_matches(commit)
+                        and await self.repo.git("rev-parse", f"{commit}^{{tree}}") ==
+                        (await self.build_tree(parent) + "\n").encode()):
+                    return commit
+            except SyncRejected:
+                pass
         raise Blocked("The approved archive exists, but its associated spec sync could not be verified.")
 
-    async def publish(self, branch, parent, candidate, save):
+    async def publish(self, branch, parent, candidate, save, *, repair_base=None, repair=None):
         repo = self.repo
         ref = f"refs/heads/{branch}"
         await repo.git("check-ref-format", ref, failure="The saved meta-repository branch is invalid.")
@@ -174,10 +222,20 @@ class Archive:
                 if active or not await self.archive_matches(head):
                     raise Blocked("The synced archive was changed or restored after the push.")
                 return candidate
+            if repair_base is not None and head != repair_base:
+                raise Blocked("The saved meta-repository branch advanced during repair. Use /delete to retry on fresh state.")
             if not active:
+                if repair_base is not None:
+                    raise Blocked("The approved active change is missing; repair cannot proceed.")
                 return await self.prior_archive(head)
             specs = None
-            if parent and head != parent:
+            if repair_base is not None:
+                await self.check_directories(head)
+                if await self.entry(head, self.destination):
+                    raise Blocked("The approved archive path is occupied; repair cannot proceed.")
+                await repo.verify_tree(head)
+                specs = await repair(self, head)
+            elif parent and head != parent:
                 if await repo.git("diff", "--name-only", parent, head, "--", self.active,
                                   self.destination):
                     raise Blocked("The change or archive advanced during finalization. Review the saved branch.")

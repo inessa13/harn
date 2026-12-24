@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 
 from . import (
     artifact_runs, draft_runs, publication_runs, rebase_runs, release_controls, release_runs,
-    rollback_runs, spec_recordings, start_modes, task_topics, topic_titles, verification_runs,
+    rollback_runs, spec_recordings, spec_repair_runs, start_modes, task_topics, topic_titles, verification_runs,
 )
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .intake import IncomingMessage, has_repos_header
@@ -519,6 +519,8 @@ class Store:
     async def route_topic_text(self, message: IncomingMessage, message_id: int, reply_to: int | None) -> bool:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if reply_to and await spec_repair_runs.answer(conn, self, message, reply_to):
+                return True
             mode = (await conn.exec_driver_sql("SELECT notes, ask FROM topic_modes WHERE chat_id=? AND thread_id=?",
                                                (message.chat_id, message.thread_id))).first()
             if mode and mode.notes:
@@ -813,6 +815,7 @@ class Store:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
             await task_topics.bind(conn, reply, message_id)
             await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
+            await spec_repair_runs.bind(conn, reply, message_id)
             if reply.source == "release":
                 await conn.exec_driver_sql("""
                     UPDATE rebase_turns SET message_id=? WHERE message_id IS NULL AND 'question:'||run_id=(

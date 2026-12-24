@@ -17,7 +17,7 @@ from docker.types import LogConfig, Mount
 from requests.exceptions import RequestException
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_agent, start_modes
+from . import rebase_agent, spec_repair_agent, spec_repair_files, start_modes
 from .config import Settings
 from .draft_runs import DraftError, DraftQueue, Run
 from .interfaces import RunEvent
@@ -31,9 +31,10 @@ from .workspace import WorkspaceError, checkout_path, repository_identity
 
 log = logging.getLogger(__name__)
 RUN_SECONDS = 30 * 60
+AgentTurn = rebase_agent.Turn | spec_repair_agent.Turn
 
 
-def codex_command(run: Run | rebase_agent.Turn) -> list[str]:
+def codex_command(run: Run | AgentTurn) -> list[str]:
     if run.model is None:
         raise DraftError("The Codex reservation has no saved model.")
     command = ["exec", "--sandbox", "danger-full-access"]
@@ -46,7 +47,7 @@ def codex_command(run: Run | rebase_agent.Turn) -> list[str]:
                     "-c", 'model_providers.harn.wire_api="responses"'])
     if run.resume_thread:
         command.append(run.resume_thread)
-    if isinstance(run, rebase_agent.Turn):
+    if isinstance(run, AgentTurn):
         return [*command, "--", run.input]
     if run.implementing:
         return [*command, "--", implementation_prompt(run)]
@@ -116,16 +117,20 @@ class RuntimeRunner:
         self.settings = settings
         self.user = user if user is not None else f"{os.getuid()}:{os.getgid()}"
 
-    def find(self, run: Run | rebase_agent.Turn):
+    def find(self, run: Run | AgentTurn):
         try:
             return self.client.containers.get(f"harn-draft-{run.run_id}")
         except NotFound:
             return None
 
-    def create(self, run: Run | rebase_agent.Turn):
+    def create(self, run: Run | AgentTurn):
         try:
-            mounts = (rebase_agent.mounts(self.settings, run) if isinstance(run, rebase_agent.Turn)
-                      else worker_mounts(self.settings, run))
+            if isinstance(run, spec_repair_agent.Turn):
+                mounts = spec_repair_files.mounts(self.settings, run)
+            elif isinstance(run, rebase_agent.Turn):
+                mounts = rebase_agent.mounts(self.settings, run)
+            else:
+                mounts = worker_mounts(self.settings, run)
         except (OSError, WorkspaceError) as exc:
             raise DraftError("The prepared workspace could not be mounted.") from exc
         network = self.settings.implementation_network if run.implementing else self.settings.worker_network
@@ -203,12 +208,12 @@ class DockerTurn:
     runner: RuntimeRunner
     container: object | None = None
 
-    def observe(self, run: Run | rebase_agent.Turn) -> RunEvent:
+    def observe(self, run: Run | AgentTurn) -> RunEvent:
         self.container = container = self.runner.find(run)
         if container is None:
             return RunEvent("missing")
         status = container.status
-        if status == "created" or (status == "running" and run.thread_id):
+        if status == "created" or (status == "running" and (run.thread_id or isinstance(run, spec_repair_agent.Turn))):
             return RunEvent(status)
         output = container.logs(stderr=False)
         if status not in {"exited", "dead"}:
@@ -274,14 +279,18 @@ async def schedule(settings: Settings, queue: DraftQueue) -> None:
             run = None
             try:
                 await adopt_review(settings, queue)
-                run = await queue.next_run(int(time()), RUN_SECONDS)
+                run = await spec_repair_agent.next_turn(queue.engine, int(time()), RUN_SECONDS)
+                if not run:
+                    run = await queue.next_run(int(time()), RUN_SECONDS)
                 if not run:
                     run = await rebase_agent.next_turn(queue.engine, int(time()), RUN_SECONDS)
                 if run:
                     if client is None:
                         client = await asyncio.to_thread(docker.from_env)
                     runner = RuntimeRunner(client, settings)
-                    if isinstance(run, rebase_agent.Turn):
+                    if isinstance(run, spec_repair_agent.Turn):
+                        await spec_repair_agent.process(queue.engine, DockerTurn(runner), run)
+                    elif isinstance(run, rebase_agent.Turn):
                         await rebase_agent.process(queue.engine, DockerTurn(runner), run)
                     else:
                         await process_run(queue, runner, run)

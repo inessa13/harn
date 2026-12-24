@@ -70,6 +70,8 @@ Each General `/status` rechecks the titles of all registered topics with unfinis
 
 Released tasks normally clean up automatically. Use `/delete` to inspect or retry [release cleanup](releases.md#finalize-a-task-release), including for a task fully released before the upgrade. A partially released task retains its shared change and workspace until every published change is released. Active or unresolved releases cannot be discarded.
 
+If OpenSpec rejects a sync or archive in a way that canonical spec edits can resolve, the first failure report and `/details` offer **Repair specs with Codex**. An allowlisted member can start it in the original task topic. If Codex asks a question, use Telegram **Reply** on the current prompt; the first eligible answer resumes that repair. Ordinary messages do not advance it. The requester can cancel before publication. A validated repair resumes cleanup automatically; otherwise `/details` reports the blocker and next action.
+
 For an eligible unreleased `DONE` or idle `FAILED` task, `/delete` instead offers to discard the active change and local workspace without updating the canonical specs. Review the task and branches before confirming. Only the requester can confirm, in the original topic within 10 minutes. Acceptance disables task `/retry` and prevents a competing release. Confirm only if any unpublished local work can be lost. See [workspace cleanup](workspace.md#delete-a-task-workspace-and-recorded-change).
 
 `/status` and `/details` report cleanup separately from execution and release progress. `/delete` does not delete Telegram history or require message-deletion permission. Task registration, review and release history, and PRs are retained.
