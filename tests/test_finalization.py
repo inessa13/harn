@@ -459,3 +459,28 @@ async def test_repair_cannot_bypass_a_live_scenario_conflict():
     synced = CANONICAL.replace("retain Modify", "change the retained text")
     with pytest.raises(Blocked, match="drop existing scenarios"):
         spec_repair_files.verify_scenarios(BASE_SPEC, live.encode(), synced.encode(), DELTA.encode())
+
+
+@pytest.mark.parametrize("tamper", ["edit", "duplicate", "invent", "remove", "preamble", "move"])
+async def test_repair_rejects_altered_or_duplicate_preservation(tamper):
+    omitted = "#### Scenario: Concurrent update\n- **WHEN** deployed\n- **THEN** keep this exact line"
+    live = CANONICAL.replace("retain Modify.", "retain Modify.\n\n" + omitted).encode()
+    delta = DELTA.encode()
+    staged = spec_repair_files.reconstruct(BASE_SPEC, live, delta)
+    assert staged.count(omitted.encode()) == 1
+    assert b"### Requirement: Preserved scenarios for Modify" in staged
+    spec_repair_files.verify_scope(BASE_SPEC, live, staged, delta)
+    if tamper == "edit":
+        staged = staged.replace(b"keep this exact line", b"change the behavior")
+    elif tamper == "duplicate":
+        staged += b"\n" + omitted.encode()
+    elif tamper == "invent":
+        staged += requirement("Invented", "change unrelated behavior").encode()
+    elif tamper == "remove":
+        staged = staged.replace(omitted.encode(), b"")
+    elif tamper == "preamble":
+        staged = staged.replace(b"An example", b"Another example")
+    elif tamper == "move":
+        staged = staged.replace(b"Preserved scenarios for Modify", b"Preserved scenarios for Remove")
+    with pytest.raises(Blocked):
+        spec_repair_files.verify_scope(BASE_SPEC, live, staged, delta)

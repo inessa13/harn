@@ -7,6 +7,7 @@ Set `HARN_WORKSPACE_ROOT` to an absolute path on the Docker daemon host. Compose
 | Worker path | Access |
 | --- | --- |
 | `/task/repos/<alias>` for each registered project | Read-only before implementation, read and write during implementation |
+| `/task/openspec/specs/` | Read-only canonical specifications during drafting, including corrections and clarification replies |
 | `/task/openspec/config.yaml` | Read-only during drafting, review and implementation. Omitted for Explore and pre-draft Ask. |
 | `/task/openspec/changes/task-<id>` | Writable during drafting and implementation, read-only saved snapshot during review Ask, not mounted in pre-draft conversations |
 | `/task/.codex` | Read and write, persisted for continuation |
@@ -35,7 +36,15 @@ The scheduler stores the effective model with each reservation and uses it for b
 
 ## Validate and deliver a revision
 
-After a successful summary, the orchestrator copies the task's change and runs OpenSpec 2.4.1 strict validation on the copy. It requires a nonempty proposal, design, tasks and delta specs, and every file in the copy must be UTF-8. Validation failures are recorded against the task and explained in its topic. The SQLite revision stores the archive, SHA-256 and summary. Card delivery, the Telegram reader and approval all use these saved bytes. Pending ZIP reviews receive a card with their existing revision number and SHA-256.
+Before every new `SPEC_DRAFTING` turn, harn fetches `HARN_META_REPO_BRANCH` from `HARN_META_REPO_URL`. A blank branch selects the remote HEAD. Only regular canonical `openspec/specs/**/spec.md` files reach the worker. Other changes, archives, Git metadata and service credentials stay outside this mount. A missing specs directory on a readable branch is an empty baseline. If Git access fails, the topic explains the failure and offers `/retry`.
+
+Use the mounted canonical requirements as the baseline. Project specs provide behavioral context. Write the complete final requirement under `ADDED` when it exists only in a project. For `MODIFIED`, use the current canonical heading and full requirement, including all existing scenarios.
+
+After Codex returns a summary, harn checks UTF-8 files and requires a nonempty proposal, design, tasks and delta specs. It runs `openspec validate task-<id> --strict --json` with the canonical specs. It then runs `openspec archive task-<id> --yes --json` on another temporary copy using the release sync code. OpenSpec 2.4.1 can report a missing target at INFO level during strict validation and reject it at archive time. Before publishing, harn refreshes the saved branch and repeats validation if an affected spec changed. Continued changes stop the attempt.
+
+A conflict triggers a topic notice and one correction in the same Codex thread. A second conflict leaves the task in `FAILED` without an approval card. Git failures, timeouts and infrastructure errors bypass automatic correction. A member can send `/retry` to start a fresh attempt with a new baseline and one correction available.
+
+SQLite retains the URL, resolved branch and initial SHA in `draft_runs.meta_url`, `meta_branch` and `meta_sha`. It retains the input files until worker cleanup for restart recovery. `auto_corrected` tracks the correction budget through clarification. `checked_sha` identifies the branch tip checked for the review. The approved ZIP contains only the change files. The summary, reader and approval use this saved revision and its SHA-256. Recording uses the reviewed repository and branch even if configuration changes. Older reviews without a recorded baseline retain the prior configuration fallback.
 
 On upgrade, the scheduler processes the latest completed run for each task still in `SPEC_DRAFTING`. A saved summary uses the files currently in its workspace. A saved question goes to its topic. Both reuse the existing run and Codex thread. A task with no run still waits for its topic's `/retry`.
 

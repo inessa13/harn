@@ -20,7 +20,7 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest_asyncio.fixture
-async def review(settings, store, db_path, tmp_path, bot):
+async def review(draft_meta, settings, store, db_path, tmp_path, bot):
     settings.workspace_root = tmp_path
     write_change(tmp_path / "2", 2)
     seed_completed(db_path)

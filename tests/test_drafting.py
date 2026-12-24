@@ -94,7 +94,7 @@ def test_rejects_invalid_draft(message):
 
 @pytest.mark.parametrize("resource", ["image", "network"])
 @pytest.mark.asyncio
-async def test_missing_docker_resource_names_the_setting(resource, store, settings, catalog, monkeypatch):
+async def test_missing_docker_resource_names_the_setting(draft_meta, resource, store, settings, catalog, monkeypatch):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)
@@ -152,7 +152,7 @@ async def test_retry_old_failed_launch_after_upgrade(settings, store, open_store
     ("completed", None), ("lost", "missing"), ("nonzero", "code 7"),
     ("bad", "invalid JSON"), ("timeout", "timed out"), ("late", "timed out"),
 ])
-async def test_restart_and_collection(ending, error, settings, store, catalog, open_store, db_path):
+async def test_restart_and_collection(draft_meta, ending, error, settings, store, catalog, open_store, db_path):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)
@@ -215,7 +215,7 @@ async def test_restart_and_collection(ending, error, settings, store, catalog, o
 
 
 @pytest.mark.asyncio
-async def test_lost_create_response_reuses_container(store, settings, catalog):
+async def test_lost_create_response_reuses_container(draft_meta, store, settings, catalog):
     await handle_update(event(1), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)

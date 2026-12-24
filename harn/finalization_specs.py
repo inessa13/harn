@@ -1,48 +1,13 @@
 """Build and reconcile the meta-repository sync and archive as one Git commit."""
 
 import asyncio
-import json
-import os
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .interfaces import Blocked, full_sha
 from .recording import RecordingError
-
-
-class SyncRejected(Blocked):
-    def __init__(self, head, diagnostic, *, advanced=False):
-        context = "A target spec advanced during finalization. " if advanced else ""
-        super().__init__(f"{context}OpenSpec rejected sync or archive: {diagnostic}")
-        self.head = head
-        self.diagnostic = diagnostic
-
-
-def repair_diagnostic(report):
-    if not isinstance(report, dict) or report.get("archive", False) is not None:
-        return None
-    statuses = report.get("status")
-    if not isinstance(statuses, list) or len(statuses) != 1 or not isinstance(statuses[0], dict):
-        return None
-    status = statuses[0]
-    message = status.get("message")
-    if status.get("code") == "archive_spec_validation_failed":
-        return "A rebuilt canonical spec failed validation."
-    if status.get("code") == "archive_spec_update_failed" and isinstance(message, str):
-        for prefix, diagnostic in (
-            ("ADDED", "An approved addition conflicts with a live requirement."),
-            ("MODIFIED", "An approved modification could not match the live requirement."),
-            ("REMOVED", "An approved removal could not match the live requirement."),
-            ("RENAMED", "An approved rename conflicts with live requirement names."),
-        ):
-            if f" {prefix} failed for header " in message:
-                return diagnostic
-        if ": target spec does not exist;" in message:
-            return "An approved operation targets a missing canonical spec."
-        if ": target spec is structurally invalid and cannot be updated until fixed:" in message:
-            return "A live canonical spec has invalid structure."
-    return None
+from .spec_sync import SyncRejected, archive_change, delta_paths, repair_diagnostic as repair_diagnostic
 
 
 class Archive:
@@ -55,11 +20,7 @@ class Archive:
         self.recording = recording
         self.active = repo.path
         self.destination = f"openspec/changes/archive/{datetime.fromtimestamp(stamp, UTC).date()}-task-{task_id}"
-        deltas = [path for path in repo.files if path.startswith("specs/") and path.endswith("/spec.md")]
-        if not deltas or any(len(path.split("/")) < 3 or any(part.startswith(".") for part in path.split("/"))
-                             for path in deltas):
-            raise Blocked("The approved OpenSpec change does not have a supported delta layout.")
-        self.spec_paths = sorted("openspec/" + path for path in deltas)
+        self.spec_paths = delta_paths(repo.files)
 
     async def entry(self, head, path):
         return await self.repo.git("ls-tree", "-z", head, "--", path, env={"GIT_LITERAL_PATHSPECS": "1"})
@@ -78,18 +39,6 @@ class Archive:
         archive = await self.entry(head, self.destination)
         return bool(active and archive and active.partition(b"\t")[0] == archive.partition(b"\t")[0])
 
-    async def inputs(self, parent, root, repair=None):
-        for path, data in self.repo.files.items():
-            target = root / self.active / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(data)
-        for path in self.spec_paths:
-            target = root / path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            data = repair[path] if repair is not None and path in repair else await self.spec_bytes(parent, path)
-            if data is not None:
-                target.write_bytes(data)
-
     async def spec_bytes(self, parent, path):
         entry = await self.entry(parent, path)
         if not entry:
@@ -100,40 +49,11 @@ class Archive:
         return await self.repo.git("cat-file", "blob", blob)
 
     async def apply(self, parent, repair=None):
-        with TemporaryDirectory(prefix="harn-spec-sync-") as directory:
-            root = Path(directory)
-            await self.inputs(parent, root, repair)
-            name = Path(self.active).name
-            process = await asyncio.create_subprocess_exec(
-                "openspec", "archive", name, "--yes", "--json", cwd=root,
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-                env={"PATH": os.environ["PATH"], "HOME": directory, "OPENSPEC_TELEMETRY": "0", "NO_COLOR": "1"},
-            )
-            try:
-                stdout, _stderr = await asyncio.wait_for(process.communicate(), 60)
-            except (TimeoutError, asyncio.CancelledError):
-                if process.returncode is None:
-                    try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
-                await process.communicate()
-                raise
-            try:
-                payload = json.loads(stdout)
-                if process.returncode == 1 and (diagnostic := repair_diagnostic(payload)):
-                    raise SyncRejected(parent, diagnostic)
-                report = payload["archive"]
-                if (process.returncode or report["change"] != name or "totals" not in report
-                        or (root / self.active).exists()):
-                    raise ValueError
-                archives = list((root / "openspec/changes/archive").glob(f"*-{name}"))
-                if len(archives) != 1 or any(not (archives[0] / path).is_file() or
-                    (archives[0] / path).read_bytes() != data for path, data in self.repo.files.items()):
-                    raise ValueError
-            except (ValueError, KeyError, TypeError):
-                raise Blocked("OpenSpec rejected sync or archive. Check the live canonical specs against the approved deltas.") from None
-            return {path: (root / path).read_bytes() for path in self.spec_paths if (root / path).is_file()}
+        specs = dict(repair or {})
+        for path in self.spec_paths:
+            if path not in specs:
+                specs[path] = await self.spec_bytes(parent, path)
+        return await asyncio.to_thread(archive_change, self.active, self.repo.files, specs, parent)
 
     async def compatible_specs(self, parent, head):
         changed = [path for path in self.spec_paths if await self.entry(parent, path) != await self.entry(head, path)]

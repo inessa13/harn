@@ -64,7 +64,7 @@ async def test_registration_chooser_is_durable_and_selection_is_atomic(settings,
 
 
 @pytest.mark.parametrize("mode", ["Explore first", "Ask"])
-async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(mode, settings, store, open_store, bot, projects, tmp_path):
+async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_meta, mode, settings, store, open_store, bot, projects, tmp_path):
     del projects["api"]["verification_image"], projects["api"]["verification_command"]
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)
