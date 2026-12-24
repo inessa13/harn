@@ -124,7 +124,7 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
             if version is not None:
                 token = await releases.save_preview(conn, row, project, version, preview)
                 message += "\n\n" + preview_text
-                markup = release.confirmation(token)
+                markup = release.confirmation(token, preview["action"] == "rebase", preview)
         await journal.notice(conn, result, message, markup)
 
 
@@ -214,6 +214,16 @@ async def prepare(settings, store, row):
         )
         if (candidate == source) != data["current"]:
             raise Blocked("Git ancestry differs from the confirmed preview.")
+    if context and not solutions and row.phase != "ANSWERED":
+        expected = data.get("replay")
+        if expected in (None, "clean", "unavailable"):
+            await stop(store, row, "Replay conflicts require explicit approval before starting Codex.",
+                       preview=dict(data, replay=context["digest"]), settings=settings)
+            return
+        if expected != context["digest"]:
+            raise Blocked("The replay conflict changed. Open a fresh preview before resolution.")
+    if not context and not solutions and data.get("replay") not in (None, "clean", "unavailable"):
+        raise Blocked("The previously approved conflict was not reproduced. Open a fresh preview.")
     if context:
         await asyncio.to_thread(rebase_git.prepare_context, settings.workspace_root, row.token, context, files)
     async with store.engine.begin() as conn:

@@ -90,7 +90,7 @@ async def test_toggle_scope_and_text_routing(reviewed, settings, store, db_path,
     texts = await drain(bot, store)
     assert "Turn off /notes before enabling /ask." in texts
     assert "Turn off /ask before enabling /notes." in texts
-    assert "Task #2 · WAITING_APPROVAL" in texts
+    assert any(text.startswith("Task #2 · WAITING_APPROVAL\nRevision v1:") for text in texts)
     assert sum("Ask mode is on." in text for text in texts) == 1
     assert sum("Ask mode is off." in text for text in texts) == 1
     with sqlite3.connect(db_path) as db:

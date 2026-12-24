@@ -109,9 +109,13 @@ async def test_upgrade_and_review_redelivery(settings, store, open_store, db_pat
     await handle_update(approval_event(12, read_v1.callback_data), settings, store, bot)
     listing = bot.send_message.await_args.kwargs
     assert listing["message_thread_id"] == 55
-    assert "specs/shared/spec-workflow/spec.md" in listing["text"]
-    view = listing
+    shortcuts = {item.text: item for row in listing["reply_markup"].inline_keyboard for item in row}
+    assert shortcuts.keys() == {"Proposal", "Design", "Tasks", "More", "Cancel"}
+    await handle_update(approval_event(12, shortcuts["More"].callback_data, message_id=802), settings, store, bot)
+    view = bot.edit_message_text.await_args.kwargs
+    assert "specs/shared/spec-workflow/spec.md" in view["text"]
     large = next(item for row in view["reply_markup"].inline_keyboard for item in row if "large.txt" in item.text)
+    bot.edit_message_text.reset_mock()
     await handle_update(approval_event(13, large.callback_data), settings, store, bot)
     await handle_update(approval_event(13, large.callback_data, message_id=802, actor=9), settings, store, bot)
     bot.edit_message_text.assert_not_awaited()
@@ -246,6 +250,9 @@ async def test_upgrade_zip_delivery(settings, store, open_store, db_path, bot, d
     bot.send_message.return_value = event(804).message
     await handle_update(approval_event(32, read_v2.callback_data, message_id=803), settings, store, bot)
     listing = bot.send_message.await_args.kwargs
+    more = next(item for row in listing["reply_markup"].inline_keyboard for item in row if item.text == "More")
+    await handle_update(approval_event(32, more.callback_data, message_id=804), settings, store, bot)
+    listing = bot.edit_message_text.await_args.kwargs
     assert "notes/binary (unreadable)" in listing["text"]
     previous = next(item for row in listing["reply_markup"].inline_keyboard for item in row
                     if item.text == "Previous revision")

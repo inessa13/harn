@@ -216,8 +216,11 @@ async def finalize_one(settings, store):
     engine = store.engine
     if await repair_one(settings, engine):
         return True
-    async with engine.connect() as conn:
+    async with engine.begin() as conn:
         row = await finalization_runs.pending(conn)
+        if row is not None:
+            await conn.exec_driver_sql("UPDATE tasks SET state='CLEANING_UP' WHERE id=? AND state='RELEASED'",
+                                       (row.task_id,))
     if row is None:
         return False
     failed = retryable = False

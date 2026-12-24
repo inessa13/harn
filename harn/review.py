@@ -34,14 +34,14 @@ def card(revision) -> tuple[str, InlineKeyboardMarkup | None]:
     except RevisionError as exc:
         return f"{text}\n\n{exc} Reply to this card to request a new revision.", None
     unreadable = [path for path, contents in files.items() if contents is None]
-    buttons = [read_button(revision)]
+    buttons = [read_button(revision)] if getattr(revision, "readable", True) else []
     if revision.pending and not unreadable:
         buttons.append(button(f"Approve v{revision.revision}", f"approve:{revision.approval_key}"))
     if unreadable:
         notice = f"\n\nUnreadable as UTF-8:\n" + "\n".join(unreadable)
         text += shorten(notice, 3650)
         text += "\n\nOpen Files to see their paths. Reply to this card to request edits."
-    return text, InlineKeyboardMarkup(inline_keyboard=[buttons])
+    return text, InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 
 
 def paginate(contents: str, budget: int) -> list[str]:
@@ -95,11 +95,18 @@ def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMar
         return button(label, f"view:{revision.approval_key}:{index}:{position}")
 
     rows = []
-    if file_index == -1 and 0 <= page < len(file_pages):
+    if file_index == -2 and page == 0:
+        text, count = "Choose a file", 1
+        rows.append([action(label, paths.index(path), 0) for label, path in
+                     (("Proposal", "proposal.md"), ("Design", "design.md"), ("Tasks", "tasks.md")) if path in files])
+        rows = [row for row in rows if row]
+        rows.append([action("More", -1, 0)])
+    elif file_index == -1 and 0 <= page < len(file_pages):
         entries = file_pages[page]
         count = len(file_pages)
         text = "Files" + ("\n" + "\n".join(line for _, line in entries) if entries else "\nNo files.")
         rows.extend([action(shorten(f"{index + 1}. {paths[index]}", 55), index, 0)] for index, _ in entries)
+        rows.append([action("Review menu", -2, 0)])
         if revision.previous_key:
             rows.append([button("Previous revision", f"view:{revision.previous_key}:-1:0")])
     elif 0 <= file_index < len(paths):
@@ -129,5 +136,6 @@ def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMar
         navigation.append(action("Next", file_index, page + 1))
     if navigation:
         rows.insert(0, navigation)
+    rows.append([button("Cancel", "reader:cancel")])
     text = f"{heading(revision)} · {page + 1}/{count}\n\n{text}"
     return text, InlineKeyboardMarkup(inline_keyboard=rows)

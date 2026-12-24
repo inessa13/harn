@@ -147,14 +147,14 @@ async def outcome(conn, task_id, attempt, error=None, verification_summary=None)
     else:
         if not rows or any(r.phase != "confirmed" or not r.pr_url for r in rows):
             raise RuntimeError("Cannot complete an unconfirmed publication.")
-        state, failure = "DONE", None
+        state, failure = "IMPLEMENTED", None
         run_id = (await conn.exec_driver_sql(
             "SELECT implementation_id FROM publication_batches WHERE task_id=?", (task_id,))).scalar_one()
         summary = verification_summary or await verification_runs.details(conn, run_id)
     links = "".join(f"\n{r.alias}: {r.pr_url}" for r in rows if r.pr_url)
     await conn.exec_driver_sql("UPDATE tasks SET state=?,latest_failure=? WHERE id=?", (state, failure, task_id))
     await conn.exec_driver_sql("UPDATE publication_batches SET state=?,token=NULL WHERE task_id=?",
-                               (state.lower(), task_id))
+                               ("failed" if error else "done", task_id))
     services = await release_runs.published(conn, task_id)
     if services:
         links += "\n\n" + release_runs.progress(services)

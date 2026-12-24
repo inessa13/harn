@@ -40,6 +40,9 @@ async def migrate(conn):
             reason TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_previews)")}
+    if "origin_update" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE release_previews ADD COLUMN origin_update INTEGER")
     await conn.exec_driver_sql("""
         CREATE INDEX IF NOT EXISTS latest_release ON release_attempts(task_id,alias,id)
     """)
@@ -97,7 +100,8 @@ async def published(conn, task_id):
     batch = (await conn.exec_driver_sql("""
         SELECT b.implementation_id,b.approval,t.projects FROM publication_batches b JOIN tasks t ON t.id=b.task_id
         JOIN verification_requests q USING(implementation_id)
-        WHERE t.id=? AND t.state='DONE' AND b.state='done' AND q.state='passed' AND q.task_id=t.id
+        WHERE t.id=? AND t.state IN ('IMPLEMENTED','RELEASED','CLEANING_UP','DONE')
+        AND b.state='done' AND q.state='passed' AND q.task_id=t.id
     """, (task_id,))).first()
     if not batch:
         return []
@@ -145,7 +149,37 @@ def progress(rows):
     return f"Release progress: {sum(p.state == 'RELEASED' for p in rows)}/{len(rows)}"
 
 
-def markup(rows, url=None, spec_url=None, artifact_links=()):
+async def migrate_task_states(conn):
+    for task_id in (await conn.exec_driver_sql("""
+        SELECT t.id FROM tasks t JOIN publication_batches b ON t.id=b.task_id
+        WHERE t.state='DONE' AND b.state='done' AND NOT EXISTS (
+            SELECT 1 FROM artifact_jobs j WHERE j.task_id=t.id AND j.state='done')
+        AND NOT EXISTS (SELECT 1 FROM task_topics tt WHERE tt.id=t.id AND tt.complete)
+    """)).scalars():
+        projects = await published(conn, task_id)
+        if projects and all(project.state == "RELEASED" and not project.broken for project in projects):
+            await finalization_runs.schedule(conn, task_id, projects)
+            outcome, _ = await finalization_runs.describe(conn, task_id)
+            if outcome == "complete":
+                continue
+            started = (await conn.exec_driver_sql("""
+                SELECT EXISTS(SELECT 1 FROM finalization_steps WHERE task_id=? AND kind!='branch' AND attempts>0)
+            """, (task_id,))).scalar_one()
+            state = "CLEANING_UP" if started else "RELEASED"
+        else:
+            state = "IMPLEMENTED"
+        await conn.exec_driver_sql("UPDATE tasks SET state=? WHERE id=?", (state, task_id))
+        await conn.exec_driver_sql("""
+            UPDATE publication_events SET reply=replace(reply,?,?), markup=?
+            WHERE task_id=? AND next_attempt_at IS NOT NULL
+        """, (f"Task #{task_id} · DONE\n", f"Task #{task_id} · IMPLEMENTED\n", markup(projects), task_id))
+    await conn.exec_driver_sql("""
+        UPDATE tasks SET state='CLEANING_UP' WHERE state IN ('IMPLEMENTED','DONE','FAILED') AND EXISTS (
+            SELECT 1 FROM artifact_jobs j WHERE j.task_id=tasks.id AND j.state IN ('queued','running','failed','protected'))
+    """)
+
+
+def markup(rows, url=None, spec_url=None, artifact_links=(), *, behind=()):
     buttons = [[dict(text="View deployment", url=url)]] if url else []
     for p in rows:
         if p.broken:
@@ -156,7 +190,7 @@ def markup(rows, url=None, spec_url=None, artifact_links=()):
             continue
         if not p.busy and p.state in ("PENDING", "FAILED"):
             label = "Retry deployment" if p.candidate else "Release"
-            actions = [] if p.candidate or p.merge_sha else [
+            actions = [] if p.candidate or p.merge_sha or p.selection not in behind else [
                 dict(text=f"🔄 Rebase {p.alias}", callback_data=f"rel:b:{p.selection}")]
             buttons.append(actions + [dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
     if spec_url:
@@ -170,13 +204,13 @@ async def preview(store, message, project, version, snapshot):
         return await save_preview(conn, message, project, version, snapshot)
 
 
-async def save_preview(conn, message, project, version, snapshot):
+async def save_preview(conn, message, project, version, snapshot, *, origin_update=None):
     token = token_hex(16)
     await conn.exec_driver_sql("""
-        INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot)
-        VALUES (?,?,?,?,?,?,?,?,?)
+        INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot,origin_update)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
     """, (token, project.task_id, project.alias, message.chat_id, message.thread_id, message.user_id,
-          service(project.repository), version, json.dumps(snapshot)))
+          service(project.repository), version, json.dumps(snapshot), origin_update))
     return token
 
 
@@ -194,6 +228,8 @@ async def consume_locked(conn, message, token, confirm):
     if not confirm or not row:
         return row
     if await discard_accepted(conn, row.task_id):
+        return None
+    if (await conn.exec_driver_sql("SELECT state FROM tasks WHERE id=?", (row.task_id,))).scalar_one() != "IMPLEMENTED":
         return None
     projects = await published(conn, row.task_id)
     project = next((p for p in projects if p.alias == row.alias), None)
@@ -306,9 +342,11 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             await conn.exec_driver_sql("""
                 INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
             """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url)))
-            if state == "RELEASED" and services and all(p.state == "RELEASED" for p in services):
+            if state == "RELEASED" and services and all(p.state == "RELEASED" and not p.broken for p in services):
+                await conn.exec_driver_sql("UPDATE tasks SET state='RELEASED' WHERE id=? AND state='IMPLEMENTED'",
+                                           (row.task_id,))
                 await conn.exec_driver_sql("""
                     INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
-                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} fully released to staging.\n"
+                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} · RELEASED to staging.\n"
                       "Release cleanup: spec sync, archive and workspace cleanup queued."))
         return row

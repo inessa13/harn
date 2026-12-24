@@ -4,11 +4,16 @@ import asyncio
 import fcntl
 import json
 import logging
+import subprocess
 from dataclasses import replace
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 
-from . import release_controls as controls
+from . import rebase_git, release_controls as controls
 from . import release_runs as journal
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .deployments import Deployments, Run
@@ -16,7 +21,7 @@ from .git_providers import merge_token, provider_for
 from .git_transport import WorkspaceError
 from .git_urls import Host, Repository
 from .interfaces import Blocked, Failure, ProviderError, PullState, full_sha
-from .revision_labels import label, labels
+from .revision_labels import label, labels, short
 from .status import checkpoint, retrying
 
 log = logging.getLogger(__name__)
@@ -28,7 +33,8 @@ RETRY = "Use /details to review a new attempt."
 async def lookup(store, topic, *, alias=None, selection=None, attempt=None):
     async with store.engine.connect() as conn:
         task_id = (await conn.exec_driver_sql(
-            "SELECT id FROM tasks WHERE chat_id=? AND thread_id=?", (topic.chat_id, topic.thread_id)
+            "SELECT id FROM tasks WHERE chat_id=? AND thread_id=? AND (? OR state='IMPLEMENTED')",
+            (topic.chat_id, topic.thread_id, attempt is not None)
         )).scalar_one_or_none()
         if attempt is None and await journal.discard_accepted(conn, task_id):
             raise Blocked("Artifact discard was already accepted for this task.")
@@ -106,6 +112,27 @@ async def source_tip(api, source):
         raise Blocked(f"Cannot confirm {source} through Git. Check remote access.") from None
 
 
+async def rebase_needed(settings, project):
+    try:
+        async with asyncio.timeout(6):
+            api, _ = await adapters(settings, project)
+            live = await inspect(api, project, discover=True)
+            if live.pr.state != PullState.OPEN or live.draft:
+                return False
+            head, master = await asyncio.gather(source_tip(api, live.pr.source), source_tip(api, "master"))
+            return (head == live.pr.sha and master == live.master and
+                    not await api.ancestor(live.master, live.pr.sha))
+    except (Blocked, CatalogUnavailable, ProviderError, OSError, TimeoutError, ValueError):
+        return False
+
+
+def classify(repository, task, head, master):
+    with TemporaryDirectory(prefix="harn-release-preview-") as directory:
+        row = SimpleNamespace(task_id=task, head=head, master=master, token=uuid4().hex)
+        _, context = rebase_git.replay(Path(directory), row, Repository.parse(repository), ())
+        return context["digest"] if context else "clean"
+
+
 async def proposal(settings, project, *, standalone=False, waiting=False, preview=False):
     api, ci = await adapters(settings, project)
     discover = not project.candidate and not project.merge_sha
@@ -178,6 +205,12 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             snapshot["external_head"] = pr.sha
         if replacement:
             snapshot["previous_pr"] = dict(number=project.pr_number, url=project.pr_url)
+        if preview and not current:
+            try:
+                snapshot["replay"] = await asyncio.to_thread(classify, project.repository, project.task_id, pr.sha,
+                                                              live.master)
+            except (Blocked, WorkspaceError, OSError, subprocess.SubprocessError):
+                snapshot["replay"] = "unavailable"
     return snapshot, api, live
 
 
@@ -216,38 +249,53 @@ async def describe(data, settings, live=None):
     text += "\n"
     if data["action"] in ("rebase", "update", "merge"):
         steps = []
+        replay = data.get("replay")
         if not data["current"]:
-            steps.extend(("Rebase onto master and resolve any conflicts", "Run saved tests",
-                          "Push the verified commit to the task branch"))
+            if replay in (None, "unavailable"):
+                return text + "Rebase required. The replay could not be checked safely. Refresh the preview after checking the task branch and master."
+            if replay == "clean":
+                text += "Rebase required. No conflicts detected for these revisions.\n\n"
+                steps.append("Rebase onto master")
+            else:
+                text += "Rebase required. Conflicts detected. Resolve conflicts starts Codex.\n\n"
+                steps.append("Resolve the conflicts using the approved specification")
+            steps.extend(("Run saved tests", "Push the verified commit to the task branch"))
         elif external:
-            text += "Branch is already up to date.\n\n"
+            text += "No rebase needed. The external head still needs verification.\n\n"
             steps.extend(("Run saved tests", f"Mark {revisions[external]} as verified"))
-        elif standalone:
-            text += "Already current. No branch update or tests needed.\n\n"
+        else:
+            text += "No rebase needed.\n\n"
         if previous:
             steps.append(f"Use PR #{data['number']} for this task")
-        if not standalone:
+        conflict = not data["current"] and replay != "clean"
+        if not standalone and not conflict:
             steps.extend(("Merge into master after required checks pass", "Deploy the merge commit to staging"))
         if steps:
             text += "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
         if standalone:
             return text.rstrip() + "\n\nUse Release when ready to merge and deploy."
-        if not data["current"]:
-            text += "\n\nAny conflict requires fresh release confirmation after resolution."
+        if conflict:
+            text += "\n\nA fresh release confirmation is required after the verified update. No merge or deployment will start from this action."
     elif data["action"] == "retry":
-        text += f"Retry deployment of {revisions[data['candidate']]}. No merge will occur."
+        text += f"No rebase needed. Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
         later = ", including later changes" if data["candidate"] != data["merge"] else ""
-        text += f"Already merged. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
+        text += f"Already merged. No rebase needed. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
     if data["warning"]:
         text += "\n⚠️ Deployment could remove changes from the current staging revision."
     return text
 
 
-def confirmation(token, standalone=False):
-    buttons = [[dict(text="Confirm rebase" if standalone else "Confirm release", callback_data=f"rel:c:{token}"),
-                dict(text="Cancel", callback_data=f"rel:x:{token}")]]
-    return json.dumps(dict(inline_keyboard=buttons))
+def confirmation(token, standalone=False, data=None):
+    replay = (data or {}).get("replay")
+    current = standalone and data and data.get("current") and not (data.get("external_head") or data.get("previous_pr"))
+    buttons = []
+    if replay not in (None, "clean", "unavailable"):
+        buttons.append(dict(text="Resolve conflicts", callback_data=f"rel:z:{token}"))
+    elif replay != "unavailable" and not current:
+        buttons.append(dict(text="Confirm rebase" if standalone else "Confirm release", callback_data=f"rel:c:{token}"))
+    buttons.append(dict(text="Cancel", callback_data=f"rel:x:{token}"))
+    return json.dumps(dict(inline_keyboard=[buttons]))
 
 
 def compare(expected, observed):
@@ -262,9 +310,12 @@ def compare(expected, observed):
             if before == after:
                 raise Blocked("Staging deployment or CI configuration changed. Review the latest deployment.")
         if full_sha(before) and full_sha(after):
-            raise Blocked(f"{label} changed. Expected: {before}\nObserved: {after}\nReview the new revision.")
+            reason = " (same short label)" if short(before) == short(after) else ""
+            raise Blocked(f"{label} changed{reason}. Expected: {short(before)}\nObserved: {short(after)}\nReview the new revision.")
         raise Blocked(f"{label} changed. Review the latest task state.")
-    if observed != expected:
+    if {key: value for key, value in observed.items() if key != "replay"} != {
+        key: value for key, value in expected.items() if key != "replay"
+    }:
         raise Blocked(STALE)
 
 
@@ -297,8 +348,9 @@ async def callback(settings, store, message, action, key, *, click=None):
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 if await journal.generation(conn, journal.service(project.repository)) != version:
                     raise Blocked("Service reservation changed during preview. Review the latest status.")
-                token = await journal.save_preview(conn, message, project, version, data)
-                markup = confirmation(token, action == "b")
+                token = await journal.save_preview(conn, message, project, version, data,
+                                                   origin_update=click.update_id if click else None)
+                markup = confirmation(token, action == "b", data)
                 if click:
                     await controls.finish(conn, click, text, markup)
                 else:
@@ -307,20 +359,35 @@ async def callback(settings, store, message, action, key, *, click=None):
                     """, (message.update_id, message.chat_id, message.thread_id, text, markup))
             return None
         preview = await journal.pending(store, message, key)
-        if action not in ("c", "x") or not preview:
+        if action not in ("c", "z", "x") or not preview:
             if click:
                 raise Blocked("This confirmation expired or was already handled. Check the latest service status.")
             return STALE
         expected = json.loads(preview.snapshot)
-        if action == "c":
+        restore_project = None
+        behind = False
+        if action in ("c", "z"):
+            replay = expected.get("replay")
+            if ((action == "z") != (replay not in (None, "clean", "unavailable")) or replay == "unavailable"
+                    or (expected.get("current") is False and replay is None)
+                    or (expected["action"] == "rebase" and expected.get("current")
+                        and not (expected.get("external_head") or expected.get("previous_pr")))):
+                raise Blocked("This action does not match the checked replay. Open a fresh preview.")
             project, version = await lookup(store, message, alias=preview.alias)
             if version != preview.generation:
                 raise Blocked("The service reservation changed. Review the latest release status.")
             data, _, _ = await proposal(settings, project, standalone=expected["action"] == "rebase")
             compare(expected, data)
+        elif click:
+            try:
+                restore_project, restore_version = await lookup(store, message, alias=preview.alias)
+                if not restore_project.candidate and not restore_project.merge_sha:
+                    behind = await rebase_needed(settings, restore_project)
+            except Blocked:
+                pass
         async with store.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            if not await journal.consume_locked(conn, message, key, action == "c"):
+            if not await journal.consume_locked(conn, message, key, action in ("c", "z")):
                 if click:
                     await controls.refuse(conn, click, "The confirmation is stale. Check the service reservation.")
                 return STALE
@@ -328,13 +395,18 @@ async def callback(settings, store, message, action, key, *, click=None):
             text = (f"{operation} cancelled." if action == "x" else
                     f"{operation} requested. Follow progress here or in /details.")
             if click:
-                await controls.finish(conn, click, text + (" Use /details for fresh actions." if action == "x" else ""))
+                markup = None
+                if (restore_project and not await journal.discard_accepted(conn, restore_project.task_id)
+                        and restore_version == await journal.generation(conn, journal.service(restore_project.repository))):
+                    actions = journal.markup([restore_project], behind={restore_project.selection} if behind else set())
+                    markup = await controls.restore(conn, click, preview, actions)
+                await controls.finish(conn, click, text, markup)
             return text
     except OperationalError:
         raise
     except Exception as exc:
         if not click:
-            if action == "c":
+            if action in ("c", "z"):
                 await journal.consume(store, message, key, False)
             raise
         async with store.engine.begin() as conn:

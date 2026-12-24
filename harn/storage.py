@@ -69,6 +69,7 @@ class Task:
     artifact_links: list[tuple[str, str]] | None = None
     start_mode: str | None = None
     conversation_pending: bool = False
+    progress: str | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +170,10 @@ class Store:
                         PRIMARY KEY(task_id, message_id)
                     )
                 """)
+                reader_columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(revision_readers)")}
+                if "closing" not in reader_columns:
+                    await conn.exec_driver_sql("ALTER TABLE revision_readers ADD COLUMN closing INTEGER NOT NULL DEFAULT 0")
+                    await conn.exec_driver_sql("ALTER TABLE revision_readers ADD COLUMN next_attempt_at INTEGER")
                 await conn.exec_driver_sql("""
                     UPDATE preparation_events AS e SET reply = 'Task #' || task_id || ' · SPEC_DRAFTING' ||
                         char(10) || CASE WHEN EXISTS (SELECT 1 FROM draft_runs WHERE task_id = e.task_id)
@@ -192,6 +197,7 @@ class Store:
                     await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
                 await artifact_runs.migrate(conn)
                 await task_topics.migrate(conn)
+                await release_runs.migrate_task_states(conn)
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -344,14 +350,40 @@ class Store:
             projects = json.loads(row.projects)
             verification = (await verification_runs.details(conn, row.implementation_id, settings, projects)
                             if row.implementation_id else None)
+            publication = await publication_runs.details(conn, row.id)
+            progress = None
+            if row.state == "VERIFYING" and row.implementation_id:
+                checks = await verification_runs.progress(conn, row.implementation_id)
+                active = [f"{check.alias} ({'running' if check.state == 'launched' else 'queued'})"
+                          for check in checks if check.state != 'passed']
+                progress = f"Verification: {sum(check.state == 'passed' for check in checks)}/{len(checks)} passed"
+                if active:
+                    progress += " · " + ", ".join(active)
+            elif row.state == "PUBLISHING":
+                pending = (await conn.exec_driver_sql("""
+                    SELECT alias,phase FROM publications WHERE task_id=? ORDER BY rowid
+                """, (row.id,))).all()
+                if pending:
+                    progress = f"Publication: {sum(project.phase == 'confirmed' for project in pending)}/{len(pending)} confirmed"
+                    active = [f"{project.alias} ({project.phase})" for project in pending if project.phase != 'confirmed']
+                    if active:
+                        progress += " · " + ", ".join(active)
+            elif row.state == "CLEANING_UP":
+                counts = (await conn.exec_driver_sql("""
+                    SELECT COUNT(*) AS total,COALESCE(SUM(state='done'),0) AS complete
+                    FROM finalization_steps WHERE task_id=?
+                """, (row.id,))).one()
+                if counts.total:
+                    progress = f"Cleanup: {counts.complete}/{counts.total} steps complete"
             return Task(row.id, row.state, row.description, projects, row.created_at,
                         failure, row.drafting, bool(row.prompt_sent), row.revision, bool(row.card_sent),
                         row.approved_revision, bool(row.recording_scheduled), row.candidate_sha,
                         row.commit_sha, row.commit_url, row.implementation, row.implementation_notice,
                         verification,
-                        await publication_runs.details(conn, row.id), *await artifact_runs.describe(conn, row.id),
+                        publication, *await artifact_runs.describe(conn, row.id),
                         start_mode=row.start_mode,
-                        conversation_pending=row.state in start_modes.CONVERSATIONS and await start_modes.pending(conn, row.id))
+                        conversation_pending=row.state in start_modes.CONVERSATIONS and await start_modes.pending(conn, row.id),
+                        progress=progress)
 
     async def history(self, task_id: int) -> list[str]:
         async with self.engine.connect() as conn:
@@ -593,7 +625,9 @@ class Store:
                         AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
                                         ORDER BY rowid DESC LIMIT 1)
                         AND NOT EXISTS (SELECT 1 FROM draft_approvals a
-                                        WHERE a.task_id = v.task_id AND a.revision = v.revision)) AS pending
+                                        WHERE a.task_id = v.task_id AND a.revision = v.revision)) AS pending,
+                       NOT EXISTS (SELECT 1 FROM draft_approvals a WHERE a.task_id=v.task_id
+                                   AND a.revision>=v.revision) AS readable
                 FROM draft_events e JOIN draft_revisions v ON v.run_id = e.run_id
                 JOIN tasks t ON t.id = v.task_id
                 JOIN draft_events target ON target.run_id = v.run_id
@@ -608,18 +642,32 @@ class Store:
                              AND p.revision < v.revision ORDER BY p.revision DESC LIMIT 1) AS previous_key
                 FROM draft_revisions v JOIN tasks t ON t.id = v.task_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND v.approval_key = ?
-                  AND ((? AND EXISTS (SELECT 1 FROM draft_events
+                  AND ((? AND NOT EXISTS (SELECT 1 FROM draft_approvals a
+                                           WHERE a.task_id=t.id AND a.revision>=v.revision)
+                    AND EXISTS (SELECT 1 FROM draft_events
                                       WHERE run_id = v.run_id AND kind = 'card' AND message_id = ?))
                     OR (NOT ? AND EXISTS (SELECT 1 FROM revision_readers
-                                          WHERE task_id = t.id AND message_id = ?)))
+                                          WHERE task_id = t.id AND message_id = ? AND NOT closing)))
             """, (chat_id, topic, key, opening, message_id, opening, message_id))).first()
 
-    async def track_reader(self, task_id: int, chat_id: int, topic: int, message_id: int, sent_at: int) -> None:
+    async def track_reader(self, task_id: int, chat_id: int, topic: int, message_id: int, sent_at: int,
+                           revision: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, chat_id, topic, message_id, sent_at)
             await conn.exec_driver_sql("""
-                INSERT INTO revision_readers(task_id, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING
-            """, (task_id, message_id))
+                INSERT INTO revision_readers(task_id,message_id,closing,next_attempt_at)
+                SELECT ?,?,closed,CASE WHEN closed THEN 0 END FROM
+                    (SELECT EXISTS (SELECT 1 FROM draft_approvals WHERE task_id=? AND revision>=?) AS closed)
+                WHERE true ON CONFLICT DO NOTHING
+            """, (task_id, message_id, task_id, revision))
+
+    async def close_reader(self, chat_id: int, topic: int, message_id: int) -> bool:
+        async with self.engine.begin() as conn:
+            result = await conn.exec_driver_sql("""
+                UPDATE revision_readers SET closing=1,next_attempt_at=0 WHERE NOT closing AND message_id=?
+                AND task_id=(SELECT id FROM tasks WHERE chat_id=? AND thread_id=?)
+            """, (message_id, chat_id, topic))
+            return bool(result.rowcount)
 
     async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
                       message_id: int, key: str, settings: Settings) -> bool | str:
@@ -660,7 +708,15 @@ class Store:
                 "UPDATE tasks SET state = 'RECORDING_SPEC' WHERE id = ?", (review.task_id,)
             )
             await spec_recordings.enqueue(conn, review.task_id, review.revision, settings)
-            await self.retire_button(conn, review.run_id)
+            await conn.exec_driver_sql("""
+                INSERT INTO draft_events(run_id,kind,reply) SELECT e.run_id,'retire_card',''
+                FROM draft_events e JOIN draft_runs r USING(run_id) WHERE r.task_id=? AND e.kind='card'
+                AND e.message_id IS NOT NULL
+                ON CONFLICT(run_id,kind) DO UPDATE SET next_attempt_at=0
+            """, (review.task_id,))
+            await conn.exec_driver_sql("""
+                UPDATE revision_readers SET closing=1,next_attempt_at=0 WHERE task_id=? AND NOT closing
+            """, (review.task_id,))
             return True
 
     async def was_processed(self, update_id: int) -> bool:
@@ -722,6 +778,9 @@ class Store:
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup, NULL
                     FROM release_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
+                    SELECT reader.rowid,t.chat_id,t.thread_id,'','close_reader',reader.next_attempt_at,NULL,reader.message_id
+                    FROM revision_readers reader JOIN tasks t ON t.id=reader.task_id WHERE reader.next_attempt_at <= ?
+                    UNION ALL
                     SELECT e.id, r.chat_id, r.thread_id, e.reply, 'rollback', e.next_attempt_at, e.markup, NULL
                     FROM rollback_events e JOIN rollbacks r USING(token)
                     WHERE e.next_attempt_at <= ?
@@ -759,7 +818,7 @@ class Store:
                                   AND m.thread_id=outgoing.thread_id)
                 ORDER BY next_attempt_at, event IN ('artifact','publication'), event = 'conversation', event, id LIMIT 1
             """,
-                (now, now, now, now, now, now, now, now),
+                (now, now, now, now, now, now, now, now, now),
             )
             row = result.first()
             return PendingReply(*row) if row else None
@@ -780,6 +839,11 @@ class Store:
             sql = "UPDATE cleanup_receipts SET next_attempt_at = ? WHERE update_id = ?"
         elif reply.source == "command":
             sql = "UPDATE processed_updates SET next_attempt_at = ? WHERE update_id = ?"
+        elif reply.source == "close_reader":
+            if timestamp is None:
+                await conn.exec_driver_sql("DELETE FROM revision_readers WHERE rowid=?", (reply.id,))
+                return
+            sql = "UPDATE revision_readers SET next_attempt_at=? WHERE rowid=?"
         else:
             sql = "UPDATE draft_events SET next_attempt_at = ? WHERE id = ?"
         await conn.exec_driver_sql(sql, (timestamp, reply.id))
@@ -839,6 +903,13 @@ class Store:
                     "UPDATE draft_events SET message_id = ? WHERE id = ? AND message_id IS NULL",
                     (message_id, reply.id),
                 )
+                if reply.source == "card":
+                    await conn.exec_driver_sql("""
+                        INSERT INTO draft_events(run_id,kind,reply) SELECT v.run_id,'retire_card',''
+                        FROM draft_events e JOIN draft_revisions v USING(run_id) WHERE e.id=? AND EXISTS (
+                            SELECT 1 FROM draft_approvals a WHERE a.task_id=v.task_id AND a.revision>=v.revision)
+                        ON CONFLICT(run_id,kind) DO UPDATE SET next_attempt_at=0
+                    """, (reply.id,))
             await self._schedule_reply(conn, reply, None)
 
     async def notes_mode(self, chat_id: int, thread_id: int) -> bool:

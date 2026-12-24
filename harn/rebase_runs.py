@@ -151,7 +151,7 @@ async def notice(conn, row, text, markup=None, key=None):
         (
             key or f"rebase:{row.token}:{row.phase}",
             row.task_id,
-            f"Task #{row.task_id} · DONE · {row.alias}\n{text}",
+            f"Task #{row.task_id} · IMPLEMENTED · {row.alias}\n{text}",
             markup,
         ),
     )
@@ -162,7 +162,7 @@ async def answer(conn, message, reply_to):
         await conn.exec_driver_sql(
             """
         SELECT q.run_id,r.token,r.task_id FROM rebase_turns q JOIN rebases r USING(token)
-        JOIN tasks t ON t.id=r.task_id WHERE t.chat_id=? AND t.thread_id=? AND t.state='DONE'
+        JOIN tasks t ON t.id=r.task_id WHERE t.chat_id=? AND t.thread_id=? AND t.state='IMPLEMENTED'
             AND r.phase='WAITING' AND q.message_id=? AND q.answer IS NULL
     """,
             (message.chat_id, message.thread_id, reply_to),

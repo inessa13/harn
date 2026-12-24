@@ -17,6 +17,7 @@ from harn.deployments import Deployments
 from harn.git_providers import provider_for
 from harn.git_urls import Repository
 from harn.interfaces import Blocked, ProviderError
+from harn.revision_labels import display_commits
 from harn.telegram import handle_update
 from tests.fixtures import CATALOG, event, release_event
 from tests.test_publication import Remotes, verified
@@ -28,6 +29,16 @@ from tests.test_releases import A, B, C
 pytestmark = pytest.mark.asyncio
 D = "d" * 40
 NOW = "2026-12-20T10:00:00Z"
+
+
+async def test_short_commit_display_preserves_links_and_checksums():
+    checksum = "a" * 64
+    link = f"https://github.com/example/project/commit/{A}"
+    assert display_commits(f"Commit: {A}\n{link}\nSHA-256: {checksum}") == f"Commit: {A[:7]}\n{link}\nSHA-256: {checksum}"
+    changed = A[:7] + "d" * 33
+    with pytest.raises(Blocked, match="same short label") as error:
+        releases.compare({"master": A}, {"master": changed})
+    assert A not in str(error.value) and changed not in str(error.value)
 
 
 class Service(Remote):
@@ -190,7 +201,7 @@ async def test_identical_rebase_preview(store, settings, services, index):
     svc = services[index]
     svc.base = svc.tip = svc.p.sha
     text, _ = await preview(store, settings, svc, action="b")
-    assert "0 behind / 0 ahead\n\nAlready current." in text
+    assert "0 behind / 0 ahead\n\nNo rebase needed." in text
     assert "Old dest" not in text and svc.count_requests == 0
 
 
@@ -201,15 +212,17 @@ async def test_optional_counts_and_full_rebase_revisions(store, settings, servic
     text, token = await preview(store, settings, svc, action="b")
     assert f"Current master: v2.0.0 ({A[:7]})" in text and A not in text
     assert "behind/ahead unavailable" in text and "Old dest" not in text
-    assert "Already current" in text
+    assert "No rebase needed" in text
     saved = json.loads((await release_runs.pending(store, actor, token)).snapshot)
     assert saved["master"] == A and saved["head"] == svc.p.sha and "counts" not in saved
+    assert "cancelled" in await releases.callback(settings, store, actor, "x", token)
+    _, token = await preview(store, settings, svc, 501)
     svc.base = svc.tip = A[:7] + "d" * 33
     with pytest.raises(Blocked, match="Master changed"):
         await releases.callback(settings, store, actor, "c", token)
     assert not await release_runs.pending(store, actor, token)
-    _, token = await preview(store, settings, svc, 501, action="b")
-    assert "requested" in await releases.callback(settings, store, actor, "c", token)
+    _, token = await preview(store, settings, svc, 502, action="b")
+    assert "cancelled" in await releases.callback(settings, store, actor, "x", token)
     assert svc.count_requests == (0 if svc.github else 2)
     assert not svc.writes and not svc.dispatches
 
@@ -226,7 +239,7 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
     gh.merged, gh.tip = True, D
     gh.tags["v1.2.3"] = D
     text, key = await preview(store, settings, gh)
-    assert text.endswith(f"Already merged. Deploy current master at v1.2.3 ({D[:7]}), including later changes. No merge will occur.")
+    assert text.endswith(f"Already merged. No rebase needed. Deploy current master at v1.2.3 ({D[:7]}), including later changes. No merge will occur.")
     assert D not in text
     gh.tags["v1.2.4"] = D
     await releases.callback(settings, store, actor, "c", key)
@@ -248,12 +261,12 @@ async def test_restart_retry(store, settings, services, open_store, db_path):
     bb.report = bb.result = "success"
     text = await start(store, settings, bb, 502)
     assert f"Current master: {D[:7]}\n" in text
-    assert text.endswith(f"Retry deployment of {C[:7]}. No merge will occur.")
+    assert text.endswith(f"No rebase needed. Retry deployment of {C[:7]}. No merge will occur.")
     await releases.check_releases(settings, store)
     await releases.check_releases(settings, store)
     assert bb.dispatches == [C, C] and len(bb.writes) == 1
     task = await store.task(-42, TOPIC)
-    assert task.state == "DONE" and task.artifact_state == "pending" and task.artifact_links == []
+    assert task.state == "RELEASED" and task.artifact_state == "pending" and task.artifact_links == []
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT count(*) FROM release_events").fetchone() == (7,)
         assert db.execute("SELECT target FROM publications WHERE alias='api'").fetchone() == ("develop",)
@@ -344,7 +357,7 @@ async def test_access_stale_cancel(store, settings, services, db_path, monkeypat
         f"Confirm release\n\nTask: #8\nService: api\nEnvironment: staging\nPull request: #7 {gh.p.pr_url}\n"
         f"Branch: ai/task-8 → master\nVerified commit: {gh.p.sha[:7]}\n"
         f"Current master: {A[:7]}\nCurrent staging: {B[:7]}\n\n"
-        "Next steps\n1. Merge into master after required checks pass\n2. Deploy the merge commit to staging\n"
+        "No rebase needed.\n\nNext steps\n1. Merge into master after required checks pass\n2. Deploy the merge commit to staging\n"
         "⚠️ Deployment could remove changes from the current staging revision."
     )
     keyboard = json.loads(releases.confirmation(key))["inline_keyboard"]
@@ -513,7 +526,7 @@ async def test_outbox_restart(store, settings, services, bot, open_store):
         sent = bot.send_message.await_args.kwargs
         assert sent["message_thread_id"] == TOPIC and sent["chat_id"] == -42
         assert label in sent["text"] and sent["reply_markup"].inline_keyboard[0][0].text == "View deployment"
-    assert "1/2" in sent["text"] and [b.text for b in sent["reply_markup"].inline_keyboard[1]] == ["🔄 Rebase ui", "🚀 Release ui"]
+    assert "1/2" in sent["text"] and [b.text for b in sent["reply_markup"].inline_keyboard[1]] == ["🚀 Release ui"]
     assert gh.dispatches == [C] and len(gh.writes) == 1
 
 

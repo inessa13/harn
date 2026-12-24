@@ -36,7 +36,7 @@ from .catalog import CatalogUnavailable, load_catalog
 from .cleanup import PERMISSION, can_delete
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
-    repository_details, repository_page, task_details,
+    repository_details, repository_page, task_details, task_progress,
 )
 from .config import Settings
 from .delivery import dispatch
@@ -44,7 +44,7 @@ from .interfaces import Delivery, ProviderError
 from .intake import IncomingMessage, InvalidRequest, TaskRequest, has_repos_header
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
-from .revision_labels import labels
+from .revision_labels import display_commits, labels
 from .storage import Store
 
 log = logging.getLogger(__name__)
@@ -179,16 +179,25 @@ async def handle_command(
             reply = f"Task #{task.id} · {task.state}"
             if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
                 reply += " · waiting for start selection"
-            if task.artifact_state:
-                reply += f"\nArtifact cleanup: {task.artifact_state}."
+            for line in task_progress(task):
+                reply += "\n" + line
         else:
             reply = task_details(task)
             markup = release_runs.markup([], spec_url=task.spec_url, artifact_links=task.artifact_links or ())
-        if task and task.state == "DONE":
+        if task and task.state in {"IMPLEMENTED", "RELEASED", "CLEANING_UP", "DONE"}:
             async with store.engine.connect() as conn:
                 services = await release_runs.published(conn, task.id)
             if services:
                 reply += "\n" + release_runs.progress(services)
+                if command == "status" and task.state == "IMPLEMENTED":
+                    for project in services:
+                        if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
+                            extra = " · reply to the current question" if project.rebase.phase == "WAITING" else ""
+                            reply += f"\n{project.alias}: rebase {project.rebase.phase.lower()}{extra}."
+                        elif project.state != "RELEASED":
+                            progress = {"PENDING": "waiting for release", "FAILED": "release failed; see /details for recovery",
+                                        "UNKNOWN": "outcome uncertain; reconcile before retry", "MERGED": "merged; awaiting deployment"}
+                            reply += f"\n{project.alias}: {progress.get(project.state, project.state.lower())}."
                 if command == "details":
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
@@ -222,7 +231,8 @@ async def handle_command(
                             reply += f"\n{p.run_url}"
                         if p.reason:
                             reply += f"\n{p.reason}"
-                    markup = release_runs.markup(services, spec_url=task.spec_url, artifact_links=task.artifact_links or ())
+                    markup = release_runs.markup(services if task.state == "IMPLEMENTED" else [],
+                                                 spec_url=task.spec_url, artifact_links=task.artifact_links or ())
             if command == "details":
                 async with store.engine.connect() as conn:
                     _, controls = await spec_repair_runs.describe(conn, task.id, markup)
@@ -235,7 +245,7 @@ async def show_revision(client: Bot, store: Store, message: Message, data: str) 
     action, key, *position = data.split(":")
     opening = action == "read"
     try:
-        file_index, page = (-1, 0) if opening else map(int, position)
+        file_index, page = (-2, 0) if opening else map(int, position)
     except ValueError:
         raise RevisionError("This review page is unavailable.") from None
     saved = await store.read_revision(message.chat.id, message.message_thread_id, message.message_id, key,
@@ -248,7 +258,7 @@ async def show_revision(client: Bot, store: Store, message: Message, data: str) 
     if opening:
         sent = await client.send_message(**payload, message_thread_id=message.message_thread_id)
         await store.track_reader(saved.task_id, message.chat.id, message.message_thread_id,
-                                 sent.message_id, int(sent.date.timestamp()))
+                                 sent.message_id, int(sent.date.timestamp()), saved.revision)
     else:
         try:
             await client.edit_message_text(**payload, message_id=message.message_id)
@@ -352,7 +362,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
+                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
                 else:
@@ -388,6 +398,9 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                                            query.from_user.id, "")
                 response = await artifact_runs.confirm(store.engine, incoming, message.message_id, data[4:],
                                                        lambda task_id: runtime_blocker(settings, task_id))
+            elif dedicated and data == "reader:cancel":
+                closed = await store.close_reader(message.chat.id, message.message_thread_id, message.message_id)
+                response = None if closed else "This review page is unavailable."
             elif dedicated and client and data.startswith(("read:", "view:")):
                 try:
                     await show_revision(client, store, message, data)
@@ -399,7 +412,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                     response = "This review page is unavailable."
         if client:
             try:
-                await client.answer_callback_query(query.id, text=response)
+                await client.answer_callback_query(query.id, text=display_commits(response) if response else None)
             except TelegramAPIError as exc:
                 log.info("Could not answer callback update_id=%s (%s)", update.update_id, type(exc).__name__)
         return
@@ -511,7 +524,15 @@ class TelegramNotifier:
 
     async def deliver(self, reply) -> Delivery:
         bot, store = self.bot, self.store
+        text = display_commits(reply.text)
         try:
+            if reply.source == "close_reader":
+                try:
+                    await bot.delete_message(chat_id=reply.chat_id, message_id=reply.reply_to)
+                except TelegramBadRequest as exc:
+                    if "message to delete not found" not in exc.message.lower():
+                        raise
+                return Delivery()
             destination = {"chat_id": reply.chat_id}
             if reply.thread_id != 1:
                 destination["message_thread_id"] = reply.thread_id
@@ -521,7 +542,7 @@ class TelegramNotifier:
             if reply.source in {"retire", "retire_card"}:
                 revision = await store.revision_delivery(reply.id)
                 keyboard = None
-                if reply.source == "retire_card":
+                if reply.source == "retire_card" and revision.readable:
                     keyboard = InlineKeyboardMarkup(inline_keyboard=[[read_button(revision)]])
                 try:
                     await bot.edit_message_reply_markup(chat_id=reply.chat_id, message_id=revision.message_id,
@@ -535,8 +556,8 @@ class TelegramNotifier:
                 text, keyboard = card(revision)
                 sent = await bot.send_message(**destination, text=text, reply_markup=keyboard,
                                               link_preview_options=LinkPreviewOptions(is_disabled=True))
-            elif len(reply.text.encode("utf-16-le")) > TEXT_LIMIT * 2:
-                document = BufferedInputFile(reply.text.encode("utf-8"), filename="harn-reply.txt")
+            elif len(text.encode("utf-16-le")) > TEXT_LIMIT * 2:
+                document = BufferedInputFile(text.encode("utf-8"), filename="harn-reply.txt")
                 if reply.markup:
                     destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
                 if reply.markup and task_topics.DELETE_PREFIX in reply.markup:
@@ -545,7 +566,7 @@ class TelegramNotifier:
             else:
                 if reply.markup:
                     destination["reply_markup"] = InlineKeyboardMarkup.model_validate_json(reply.markup)
-                sent = await bot.send_message(**destination, text=reply.text)
+                sent = await bot.send_message(**destination, text=text)
         except TelegramAPIError as exc:
             if reply.thread_id > 1 and missing_topic(exc):
                 async with store.engine.begin() as conn:
@@ -563,14 +584,53 @@ class TelegramNotifier:
         return Delivery(sent.message_id, int(sent.date.timestamp()))
 
 
-async def deliver_one(bot: Bot, store: Store) -> bool:
-    return await release_controls.edit(bot, store) or await dispatch(store, TelegramNotifier(bot, store), int(time()))
+async def prepare_release_keyboard(settings, store, reply):
+    if not reply.markup or '"rel:s:' not in reply.markup:
+        return reply
+    keyboard = json.loads(reply.markup)
+    selections = {button["callback_data"].split(":")[2] for row in keyboard["inline_keyboard"] for button in row
+                  if (button.get("callback_data") or "").startswith("rel:s:")}
+    async with store.engine.connect() as conn:
+        task_id = (await conn.exec_driver_sql("""
+            SELECT id FROM tasks WHERE chat_id=? AND thread_id=? AND state='IMPLEMENTED'
+        """, (reply.chat_id, reply.thread_id))).scalar_one_or_none()
+        projects = [] if await release_runs.discard_accepted(conn, task_id) else await release_runs.published(conn, task_id)
+    eligible = {str(project.selection): project for project in projects if str(project.selection) in selections
+                and not project.broken and not project.busy and project.state in {"FAILED", "PENDING"}}
+    check = {key: project for key, project in eligible.items() if not project.candidate and not project.merge_sha}
+    needed = await asyncio.gather(*(task_releases.rebase_needed(settings, project) for project in check.values()))
+    behind = {key for key, result in zip(check, needed) if result}
+    rows = []
+    for row in keyboard["inline_keyboard"]:
+        buttons = []
+        for button in row:
+            data = button.get("callback_data") or ""
+            if data.startswith("rel:b:"):
+                continue
+            if data.startswith("rel:s:"):
+                selection = data.split(":")[2]
+                if selection not in eligible:
+                    continue
+                if selection in behind:
+                    buttons.append(dict(text=f"🔄 Rebase {eligible[selection].alias}", callback_data="rel:b:" + data[6:]))
+            buttons.append(button)
+        if buttons:
+            rows.append(buttons)
+    return replace(reply, markup=json.dumps(dict(inline_keyboard=rows)) if rows else None)
 
 
-async def deliver_replies(bot: Bot, store: Store) -> None:
+async def deliver_one(bot: Bot, store: Store, settings: Settings | None = None) -> bool:
+    async def prepare(reply):
+        return await prepare_release_keyboard(settings, store, reply) if settings is not None else reply
+
+    return await release_controls.edit(bot, store) or await dispatch(
+        store, TelegramNotifier(bot, store), int(time()), prepare=prepare)
+
+
+async def deliver_replies(bot: Bot, store: Store, settings: Settings | None = None) -> None:
     while True:
         try:
-            delivered = await deliver_one(bot, store)
+            delivered = await deliver_one(bot, store, settings)
             status.checkpoint(recover=False)
             if not delivered:
                 await asyncio.sleep(1)

@@ -80,6 +80,41 @@ def repository_page(catalog: dict[str, dict], requested: str) -> str:
     return f"Repositories ({number}/{total})\n{listing}{footer}"
 
 
+def task_progress(task: Task) -> list[str]:
+    lines = []
+    if task.progress:
+        lines.append(task.progress)
+    elif task.state == "PREPARING":
+        lines.append("Preparing the workspace.")
+    elif task.state in start_modes.CONVERSATIONS:
+        lines.append("A conversation turn is queued or running." if task.conversation_pending else "Waiting for your message.")
+    elif task.state == "SPEC_DRAFTING":
+        lines.append({"queued": "Drafting is queued.", "reserved": "Drafting is starting.",
+                      "launched": "Drafting is running.", "completed": "Draft is saved."}.get(
+                          task.drafting, "Use /retry to start drafting."))
+    elif task.state == "WAITING_CLARIFICATION":
+        lines.append("Reply to the current question." if task.prompt_sent else "The question is waiting for delivery.")
+    elif task.state == "WAITING_APPROVAL":
+        review = f"Revision v{task.revision}" if task.revision is not None else "Specification review"
+        lines.append(f"{review}: " + ("waiting for approval." if task.card_sent else "waiting for delivery."))
+    elif task.state == "RECORDING_SPEC":
+        lines.append("Recording the approved specification." if task.recording_scheduled else "Use /retry to record the approval.")
+    elif task.state == "IMPLEMENTING":
+        lines.append({"queued": "Implementation is queued.", "reserved": "Implementation is starting.",
+                      "launched": "Implementation is running."}.get(task.implementation, "Use /retry to start implementation."))
+    elif task.state in {"VERIFYING", "PUBLISHING"}:
+        lines.append("Waiting for independent checks." if task.state == "VERIFYING" else "Preparing publication.")
+    elif task.state == "FAILED" and task.failure:
+        failure = task.failure
+        summary = " ".join(failure.reason.split())
+        suffix = f" · {failure.project}" if failure.project else ""
+        lines.append(f"Blocked at {failure.stage}{suffix}: {summary[:277]}{'…' if len(summary) > 277 else ''}")
+    if task.artifact_state:
+        recovery = " Use /delete to retry." if task.artifact_state in {"blocked", "failed"} else ""
+        lines.append(f"Artifact cleanup: {task.artifact_state}.{recovery}")
+    return lines
+
+
 def task_details(task: Task) -> str:
     fields = [
         f"Task #{task.id} · {task.state}",

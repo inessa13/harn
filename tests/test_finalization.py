@@ -188,7 +188,7 @@ async def test_product_branch_cleanup_uses_atomic_lease(settings, remote, monkey
 
 
 async def test_workspace_waits_for_remote_and_runtime(store, settings, db_path, workspace, monkeypatch):
-    seed_task(db_path, "DONE")
+    seed_task(db_path, "RELEASED")
     async with store.engine.begin() as conn:
         await finalization_runs.enqueue(conn, 3, "branch:api", "branch", {})
         await finalization_runs.enqueue(conn, 3, "spec", "spec", {})
@@ -200,6 +200,7 @@ async def test_workspace_waits_for_remote_and_runtime(store, settings, db_path, 
     monkeypatch.setattr(finalization, "sync_specs", sync)
     monkeypatch.setattr(finalization, "runtime_blocker", runtime)
     assert await finalization.finalize_one(settings, store)
+    assert (await store.task(-42, TOPIC)).state == "CLEANING_UP"
     assert await finalization.finalize_one(settings, store)
     assert not await finalization.finalize_one(settings, store)
     assert workspace.exists()

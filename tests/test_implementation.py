@@ -346,7 +346,7 @@ async def test_failure_rolls_back_entire_handoff(table, store, settings, db_path
     notices = [c.kwargs for c in bot.send_message.await_args_list if "See existing report" in c.kwargs["text"]]
     assert len(notices) == 2  # One notice and one /details reply.
     assert all(m["message_thread_id"] == TOPIC for m in notices)
-    assert any(c.kwargs["text"] == "Task #3 · VERIFYING" for c in bot.send_message.await_args_list)
+    assert any(c.kwargs["text"].startswith("Task #3 · VERIFYING\nVerification:") for c in bot.send_message.await_args_list)
 
 
 @pytest.mark.parametrize("oom, reason", [(True, "out-of-memory"), (False, "before completing")])

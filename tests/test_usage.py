@@ -2,6 +2,7 @@ import gzip
 import json
 import sqlite3
 import tomllib
+from datetime import UTC, datetime
 from time import time
 
 import pytest
@@ -68,7 +69,7 @@ async def test_usage_includes_resumed_ask_turn(reviewed, settings, store, bot, t
     assert "Task #2" in task and "Service" in general
     for report in (task, general):
         assert "Input tokens: 20 (cached: 2)" in report and "Output tokens: 3" in report
-        assert "USD 0.000181" in report
+        assert report.count("Estimated cost: 0.00$") == 3
 
 
 @pytest.mark.asyncio
@@ -116,11 +117,32 @@ async def test_telegram_usage_scopes_and_missing_metrics(tmp_path, settings, sto
             reports.append(bot.send_message.await_args.kwargs["text"])
     first, second, general, unknown = reports
     assert "Task #1" in first and "Input tokens: 40 (cached: 5)" in first and "Output tokens: 5" in first
-    assert "USD 0.000181" in first and "Excluded from cost: 2. Missing rates: 1" in first
+    assert "Estimated cost: 0.00$" in first and "Excluded from cost: 2. Missing rates: 1" in first
     assert "cached input 1" in first and "Requests without a task: 1" in first
-    assert "Task #2" in second and "USD 0.0000575" in second and "Excluded" not in second
-    assert "Service" in general and "Input tokens: 60 (cached: 10)" in general and "USD 0.0002385" in general
+    assert "Task #2" in second and "Estimated cost: 0.00$" in second and "Excluded" not in second
+    assert "Service" in general and "Input tokens: 60 (cached: 10)" in general and "Estimated cost: 0.00$" in general
     assert "Missing rates: 2" in general and "Requests without a task: 1" in general
     assert "registered task topic" in unknown
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM responses").fetchone() == (5,)
+
+
+def test_usage_calendar_and_rounding(tmp_path):
+    path = tmp_path / "usage.db"
+    usage.initialize(path)
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE accounting_start SET started='2026-11-28'")
+        db.executemany("""
+            INSERT INTO responses(task_id,input_tokens,cached_tokens,output_tokens,cost_units,priced,recorded_at)
+            VALUES (?,?,?,?,?,1,?)
+        """, [(1, 270145, 223915, 1180, 1266515000, "2026-12-01 00:00:00"),
+              (1, 999950, 999, 5, 0, "2026-11-30 23:59:59"),
+              (2, 1050, 0, 1000, 0, "2026-12-02 00:00:00")])
+    now = datetime(2026, 12, 2, tzinfo=UTC)
+    _, lifetime, month, today = usage.report(path, 1, now=now).split("\n\n")
+    assert lifetime.startswith("All time (5 days)\nRequests: 2")
+    assert month == ("This month (UTC)\nRequests: 1\nInput tokens: 270.1k (cached: 223.9k)\n"
+                     "Output tokens: 1.2k\nEstimated cost: 0.13$")
+    assert "Requests: 0" in today and "Estimated cost: 0.00$" in today
+    assert "Today (UTC)\nRequests: 1\nInput tokens: 1.1k (cached: 0)" in usage.report(path, None, now=now)
+    assert [usage.compact(count) for count in (999, 1000, 999949, 999950)] == ["999", "1.0k", "999.9k", "1.0M"]

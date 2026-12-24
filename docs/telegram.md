@@ -14,7 +14,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, exploration, drafting, specification recording, implementation, verification or publication. It does not bypass the start chooser. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next Codex reservation uses the new choice, including Explore and Ask turns. |
-| `/usage` | Registered task topic or General | Show cumulative token usage and estimated cost for the task or the whole service. |
+| `/usage` | Registered task topic or General | Show all-time, current UTC month and current UTC day token usage and estimated cost. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic | Leave pre-draft Explore or Ask and show the start choices again. During draft review, toggle questions about the saved revision instead. |
@@ -54,6 +54,8 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Explore, pre-draft Ask and review questions all count toward the task. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
 
+The all-time heading counts calendar days since service accounting began, including idle days. The month and day use UTC boundaries. Each section shows requests, input with cached tokens, output and estimated cost. Token totals use rounded `k` or `M` labels when applicable; USD estimates are rounded to cents after summing.
+
 The report counts requests without a task separately. Only General includes their tokens and costs. Available token counts still contribute when rates or other counts are missing. The report lists excluded requests and missing counts by category. A request may have several gaps. Requests still in progress can appear as gaps until the proxy receives their final metrics.
 
 ## Read task titles and forum status
@@ -72,7 +74,7 @@ Released tasks normally clean up automatically. Use `/delete` to inspect or retr
 
 If OpenSpec rejects a sync or archive in a way that canonical spec edits can resolve, the first failure report and `/details` offer **Repair specs with Codex**. An allowlisted member can start it in the original task topic. If Codex asks a question, use Telegram **Reply** on the current prompt; the first eligible answer resumes that repair. Ordinary messages do not advance it. The requester can cancel before publication. A validated repair resumes cleanup automatically; otherwise `/details` reports the blocker and next action.
 
-For an eligible unreleased `DONE` or idle `FAILED` task, `/delete` instead offers to discard the active change and local workspace without updating the canonical specs. Review the task and branches before confirming. Only the requester can confirm, in the original topic within 10 minutes. Acceptance disables task `/retry` and prevents a competing release. Confirm only if any unpublished local work can be lost. See [workspace cleanup](workspace.md#delete-a-task-workspace-and-recorded-change).
+For an eligible unreleased `IMPLEMENTED` or idle `FAILED` task, `/delete` instead offers to discard the active change and local workspace without updating the canonical specs. A no-change `DONE` task can also discard remaining local artifacts. Review the task and branches before confirming. Only the requester can confirm, in the original topic within 10 minutes. Acceptance disables task `/retry` and prevents a competing release. Confirm only if any unpublished local work can be lost. See [workspace cleanup](workspace.md#delete-a-task-workspace-and-recorded-change).
 
 `/status` and `/details` report cleanup separately from execution and release progress. `/delete` does not delete Telegram history or require message-deletion permission. Task registration, review and release history, and PRs are retained.
 
@@ -86,11 +88,11 @@ Deleting a topic in Telegram leaves task data and artifacts intact. In General, 
 
 ## Review a specification
 
-In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with the snapshot's SHA-256. Tap **Read vN** to open the relative paths in a separate message in the same topic. Tap a file to read it. **Previous**, **Next** and **Files** update that message in place. **Previous revision** in the file list opens the preceding saved revision, including ones originally sent as ZIP files.
+In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with the snapshot's SHA-256. Tap **Read vN** to open a separate message with **Proposal**, **Design** and **Tasks** shortcuts. **More** opens the full file list, and **Cancel** deletes the reader message and all its buttons. **Previous**, **Next** and **Files** update the message in place. **Previous revision** in the file list opens the preceding saved revision, including ones originally sent as ZIP files.
 
 To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
-Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot in the configured meta-repository branch and posts the revision, full commit SHA and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
+Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. Approval removes **Read** and **Approve** from the card and deletes the open readers. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot in the configured meta-repository branch and posts the revision, short commit label and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
 
 ### Ask about the draft without requesting edits
 
@@ -114,15 +116,15 @@ Use `/status` for the current state. In `/details`, **Agent tests** comes from C
 
 ## Follow publication
 
-`/status` reports the saved state even if the provider is unavailable. `/details` lists each verified SHA and check result, the recorded revision link and each project's target, phase and PR link when confirmed. For example, `api → main: confirmed` is followed by the PR link. An unchanged project appears as `ui → main: unchanged`.
+`/status` reports the saved state, current progress and any waiting or blocked work even if the provider is unavailable. `/details` lists each verified commit and check result, the recorded revision link and each project's target, phase and PR link when confirmed. The bot displays seven-character Git commit labels; permanent links and review checksums remain intact.
 
 If one publication fails, the topic receives the available PR links, affected alias, operation and reason. For a branch conflict, compare both full SHAs before taking action. For an uncertain PR creation, check the provider for an existing PR. After correcting the issue, send `/retry` once in the original topic. The bot acknowledges with a message such as `Task #3 · PUBLISHING · Resuming publication.` It checks the existing results and continues unfinished work. No Codex run, check or fresh approval is scheduled. Repeated commands during publication or after completion report the current state.
 
-A successful publication ends with `Task #3 · DONE` for task 3, followed by all independent verification results and one PR link per changed project. Delivery resumes after an interruption. The summary shows `Release progress: 0/2` for two published projects and a **🔄 Rebase** and **🚀 Release** pair for each published open PR. The task stays `DONE`.
+A successful publication ends with `Task #3 · IMPLEMENTED`, followed by independent verification results and one PR link per changed project. An eligible open PR gets **🚀 Release** and only gets **🔄 Rebase** when its branch is proven behind master. After all published services release, the task becomes `RELEASED`, then `CLEANING_UP` when finalization starts. It becomes `DONE` only after cleanup is complete. Verified no-change tasks can skip release.
 
 ### Update a published PR
 
-Selecting **🔄 Rebase api** or **🚀 Release api** immediately removes both api buttons from that message for everyone, even if the preview fails. The text, other projects and **View deployment** stay visible. Confirm and Cancel also disappear together after the requester uses either one. Repeated taps on an old keyboard have no effect. Use `/details` for fresh eligible actions.
+Selecting **🔄 Rebase api** or **🚀 Release api** immediately removes the api actions from that message for everyone. The text, other projects and **View deployment** stay visible. Cancelling restores the currently eligible actions with fresh controls. Repeated taps on an old keyboard have no effect. If a preview fails, use `/details` for fresh eligible actions.
 
 For example, select **🔄 Rebase harn** on task #11 to review the task branch and current master for PR #8.
 
@@ -138,8 +140,10 @@ Current master: 5d492aa
 Old dest: dc3bd3e
 10 behind / 1 ahead
 
+Rebase required. No conflicts detected for these revisions.
+
 Next steps
-1. Rebase onto master and resolve any conflicts
+1. Rebase onto master
 2. Run saved tests
 3. Push the verified commit to the task branch
 
@@ -148,11 +152,11 @@ Use Release when ready to merge and deploy.
 
 The preview shows the first seven characters of each SHA. `Old dest` appears only when the PR reports an [older destination](releases.md#when-a-pr-reports-an-older-destination). Here, the task branch lacks ten commits from live master and has one commit of its own. Identical tips show `0 behind / 0 ahead`. If exact counts are unavailable, you can still confirm after all required checks pass. The preview then says `behind/ahead unavailable`.
 
-Only the requester can select **Confirm rebase** or **Cancel** in the original topic. Confirmation checks the full SHAs. If the previously verified head already contains master, the result says **Already current**. Otherwise harn replays the changes, runs the saved check and updates PR #8 only on success. Rebase alone never merges or deploys.
+Only the requester can select **Confirm rebase**, **Resolve conflicts** or **Cancel** in the original topic. Confirmation checks the full SHAs. An already current branch needs no rebase. A clean replay runs the saved check and updates PR #8 only on success. A conflicting replay needs **Resolve conflicts** before Codex starts. Rebase alone never merges or deploys.
 
 Codex uses the approved specification and both sides of a conflict. If a decision is needed, the bot explains the conflict, lists the alternatives and gives a recommendation. Use Telegram Reply directly on that project's latest question. Any allowlisted personal account in the topic can answer. The first answer wins. Further questions can follow after restart. The requester can use **Cancel rebase** while waiting. Turn off notes mode to send an answer.
 
-Use `/details` for the current stage, candidate, last verified commit, check result and next action. A failed test leaves the PR unchanged. After correcting the cause, select the desired action and confirm a new attempt. For an unknown push outcome, [check the remote evidence](releases.md#recover-a-task-branch-update). A completed task stays `DONE` throughout.
+Use `/status` for the current stage and `/details` for the candidate, last verified commit and check result. A failed test leaves the PR unchanged. After correcting the cause, select the desired action and confirm a new attempt. For an unknown push outcome, [check the remote evidence](releases.md#recover-a-task-branch-update). The task stays `IMPLEMENTED` until all projects are released.
 
 For example, if live readings disagree, the original topic receives a report like this one. Revisions are abbreviated here.
 
@@ -182,9 +186,9 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 
 | Task branch | Rebase | Release |
 | --- | --- | --- |
-| Verified and current | No work | Merge and deploy |
+| Verified and current | Not offered | Merge and deploy |
 | Verified and behind | Replay, test and push | Replay, test, push, merge and deploy |
-| External and current | Test and accept the commit | Test, accept, merge and deploy |
+| External and current | Not offered | Test, accept, merge and deploy |
 | External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
 
 A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. Any replay conflict requires a fresh release confirmation after resolution. Required provider checks still apply.
@@ -194,6 +198,8 @@ A current manual rebase stays on the server throughout verification. harn only r
 Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
 
 Select **🚀 Release harn** to review the release.
+
+The preview says either no rebase is needed, a clean rebase will run the saved tests, or conflicts must be resolved. **Resolve conflicts** starts Codex but does not authorize merge or deployment. After the tested update, review and confirm Release again. If the isolated preview cannot determine the replay outcome, refresh it after resolving the reported blocker.
 
 ```text
 Confirm release
@@ -207,6 +213,8 @@ Verified commit: dcdd0ea
 Current master: c7570f0
 Current staging: c7570f0
 
+No rebase needed.
+
 Next steps
 1. Merge into master after required checks pass
 2. Deploy the merge commit to staging
@@ -214,7 +222,7 @@ Next steps
 
 Every release preview shows the first seven characters of each SHA, including an older PR destination or a deployment candidate. Confirmation checks the full SHAs.
 
-- Review any warning about removing staging changes. If the verified head lacks master, confirmation includes rebase and tests. A clean replay continues automatically once the updated PR passes provider checks. After any conflict, review the resolution and select **Confirm release** in the fresh preview for the new head. Only the resulting merge commit is deployed.
+- Review any warning about removing staging changes. For a clean replay, confirmation includes rebase and tests and continues automatically once the updated PR passes provider checks. After any conflict, use **Resolve conflicts**, review the resolution, and select **Confirm release** in the fresh preview for the new head. Only the resulting merge commit is deployed.
 - After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
 - After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
 
@@ -222,7 +230,7 @@ Follow **View deployment**. A success reports the deployed SHA and updated progr
 
 History pages show ten entries in UTC including manual deployments. **Current** marks the latest success. Page and rollback buttons from history respect the current topic scope. Standalone `/rollback project [SHA]` still works for any available project. Both operations share an exclusive staging reservation across tasks and aliases.
 
-Application revisions display a verified version tag alongside the seven-character commit ID, for example `v1.2.3 (abc1234)`. Untagged revisions and revisions whose tag cannot be verified display only `abc1234`. Publication conflicts show the full expected and observed SHAs for diagnosis. A rollback button selects the exact deployed commit. The standalone command accepts a commit SHA or a sufficiently long, unambiguous prefix.
+Application revisions display a verified version tag alongside the seven-character commit ID, for example `v1.2.3 (abc1234)`. Untagged revisions and revisions whose tag cannot be verified display only `abc1234`. Publication conflicts show short labels for the expected and observed commits; compare the full SHAs in Git when diagnosing a conflict. A rollback button selects the exact deployed commit. The standalone command accepts a commit SHA or a sufficiently long, unambiguous prefix.
 
 ## Verify approval in a test forum
 
@@ -230,9 +238,9 @@ For the Compose commands, live proxy probe and controlled delivery restart on th
 
 1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. For a new task, choose **Draft specification** after registration. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
 2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
-3. On a phone, tap **Read v1**, open the long file, and use **Next**, **Previous** and **Files**. Switch to another file. Check that each action updates the same reader message and leaves the card in place.
+3. On a phone, tap **Read v1**, open the long file from **More**, and use **Next**, **Previous** and **Files**. Switch to another file, then tap **Cancel**. Check that navigation updates the same reader and cancellation leaves the card intact.
 4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
-5. Tap **Approve v2** on the phone. Restart `harn` again, then use `/status` to check for `IMPLEMENTING`, `VERIFYING`, `PUBLISHING` or `DONE` after the commit notice arrives. Open the link and compare the full SHA with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
+5. Tap **Approve v2** on the phone. Verify **Read** and the open readers disappear. Restart `harn` again, then use `/status` to check for `IMPLEMENTING`, `VERIFYING`, `PUBLISHING`, `IMPLEMENTED` or `DONE` after the commit notice arrives. Open the link and compare its commit prefix with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
 
 Substitute the actual task ID and the path read in Telegram in this check.
 
@@ -252,7 +260,7 @@ task_id = int(sys.argv[1])
 path = sys.argv[2]
 with sqlite3.connect("/var/lib/harn/orchestrator.db") as db:
     state, = db.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    assert state in {"IMPLEMENTING", "VERIFYING", "PUBLISHING", "DONE"}
+    assert state in {"IMPLEMENTING", "VERIFYING", "PUBLISHING", "IMPLEMENTED", "DONE"}
     approval, = db.execute(
         "SELECT revision, sha256, user_id, approved_at FROM draft_approvals WHERE task_id = ?", (task_id,)
     ).fetchall()
@@ -300,7 +308,7 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
    WHERE description = 'Verify task intake';
    ```
 
-4. Restart the process with the same database. With Compose, run `docker compose restart harn`. Send the same message in the same topic and confirm that the reply contains the original ID. Repeat the query from step 3 and verify that the topic still has one row.
+4. Restart the process with the same database. With Compose, run `docker compose restart harn`. Send the same message in the same topic and confirm that the reply contains the original ID. Repeat the query from step 3 and verify that the task still has one row.
 
 ## Verify the upgrade in the test forum
 

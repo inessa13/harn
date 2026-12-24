@@ -109,7 +109,7 @@ async def test_confirm_and_clean_local_only(store, open_store, settings, db_path
     assert not workspace.exists() and neighbor.is_dir()
     assert not await cleanup_one(settings, restarted)
     task = await restarted.task(settings.chat_id, TOPIC)
-    assert (task.id, task.state, task.artifact_state) == (3, state, "complete")
+    assert (task.id, task.state, task.artifact_state) == (3, "DONE", "complete")
     assert "skipped (no saved recordings)" in task.artifact_details
     assert read(db_path, "SELECT count(*) FROM artifact_events") == [(1,)]
     await handle_update(event(103, "/delete", thread_id=TOPIC), settings, restarted, bot)

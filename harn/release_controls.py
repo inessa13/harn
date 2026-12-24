@@ -2,6 +2,7 @@
 
 import json
 from time import time
+from uuid import uuid4
 
 from aiogram.exceptions import (
     TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
@@ -28,6 +29,10 @@ async def migrate(conn):
     await conn.exec_driver_sql("""
         CREATE INDEX IF NOT EXISTS pending_release_edits ON release_messages(edit_at) WHERE edit_at IS NOT NULL
     """)
+    columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_messages)")}
+    if "restore_update" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN restore_update INTEGER")
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN restore_markup TEXT")
 
 
 def callbacks(markup):
@@ -43,10 +48,10 @@ async def bind(conn, chat, thread, mid, markup):
 
 def group(data):
     parts = (data or "").split(":")
-    if len(parts) == 3 and parts[0] == "rel":
-        if parts[1] in ("b", "s"):
-            return "project:" + parts[2]
-        if parts[1] in ("c", "x"):
+    if len(parts) >= 3 and parts[0] == "rel":
+        if parts[1] in ("b", "s") and len(parts) in (3, 4):
+            return "project:" + ":".join(parts[2:])
+        if parts[1] in ("c", "z", "x") and len(parts) == 3:
             return "preview:" + parts[2]
 
 
@@ -58,7 +63,7 @@ async def claim(store, msg, source, data):
     if data not in callbacks(markup):
         return None
     chat, thread, mid = msg.chat_id, msg.thread_id, source.message_id
-    _, action, key, *_ = data.split(":")
+    _, action, key, *nonce = data.split(":")
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         saved = (await conn.exec_driver_sql("""
@@ -86,10 +91,10 @@ async def claim(store, msg, source, data):
         if not control or thread <= 1:
             return None
         token = None
-        if action in ("c", "x"):
+        if action in ("c", "z", "x"):
             token = key
             preview = (await conn.exec_driver_sql("""
-                SELECT * FROM release_previews WHERE token=? AND chat_id=? AND thread_id=? AND user_id=?
+                SELECT * FROM release_previews WHERE token=? AND chat_id=? AND thread_id=? AND user_id=? AND NOT consumed
             """, (token, chat, thread, msg.user_id))).first()
             if not preview:
                 return None
@@ -101,6 +106,8 @@ async def claim(store, msg, source, data):
             task, alias, number = preview.task_id, preview.alias, snapshot["number"]
             standalone = snapshot["action"] == "rebase"
         else:
+            if nonce and not saved:
+                return None
             project = (await conn.exec_driver_sql("""
                 SELECT p.task_id,p.alias,COALESCE((
                     SELECT json_extract(v.snapshot,'$.number') FROM rebases r JOIN release_previews v USING(token)
@@ -125,6 +132,31 @@ async def claim(store, msg, source, data):
                 UPDATE release_messages SET revision=revision+1,edit_at=0 WHERE chat_id=? AND message_id=?
             """, (chat, mid))
         return click
+
+
+async def restore(conn, click, preview, markup):
+    if not markup:
+        return None
+    origin = (await conn.exec_driver_sql("""
+        SELECT m.*,c.control FROM release_clicks c JOIN release_messages m USING(chat_id,message_id)
+        WHERE c.update_id=? AND m.close_update IS NULL
+    """, (preview.origin_update,))).first()
+    if not origin:
+        return markup
+    nonce = uuid4().hex[:12]
+    replacement = json.loads(markup)["inline_keyboard"]
+    for line in replacement:
+        for button in line:
+            if (button.get("callback_data") or "").startswith(("rel:b:", "rel:s:")):
+                button["callback_data"] += ":" + nonce
+    rows = [[button for button in line if group(button.get("callback_data")) != origin.control]
+            for line in json.loads(origin.markup)["inline_keyboard"]]
+    await conn.exec_driver_sql("""
+        UPDATE release_messages SET markup=?,revision=revision+1,edit_at=0,restore_update=?,restore_markup=?
+        WHERE chat_id=? AND message_id=?
+    """, (json.dumps(dict(inline_keyboard=[line for line in rows if line] + replacement)), click.update_id, markup,
+          origin.chat_id, origin.message_id))
+    return None
 
 
 async def finish(conn, click, text, markup=None):
@@ -191,13 +223,22 @@ async def edit(bot, store, chat=None, mid=None):
                 keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
                 await bot.edit_message_reply_markup(**target, reply_markup=keyboard)
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
-            error = not any(s in exc.message.lower() for s in ("message is not modified", "message to edit not found"))
+            error = ("message is not modified" not in exc.message.lower() and
+                     (row.restore_update is not None or "message to edit not found" not in exc.message.lower()))
         except TelegramAPIError as exc:
             retry = int(time()) + (exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30)
         async with store.engine.begin() as conn:
             result = await conn.exec_driver_sql("""
-                UPDATE release_messages SET edit_at=? WHERE chat_id=? AND message_id=? AND revision=?
-            """, (retry, row.chat_id, row.message_id, row.revision))
+                UPDATE release_messages SET edit_at=?,restore_update=CASE WHEN ? IS NOT NULL THEN restore_update END,
+                    restore_markup=CASE WHEN ? IS NOT NULL THEN restore_markup END
+                WHERE chat_id=? AND message_id=? AND revision=?
+            """, (retry, retry, retry, row.chat_id, row.message_id, row.revision))
+            if result.rowcount and error and row.restore_update is not None:
+                await conn.exec_driver_sql("""
+                    INSERT INTO release_events(event_key,task_id,reply,markup)
+                    SELECT 'restored:'||update_id,task_id,'Current release actions:',?
+                    FROM release_clicks WHERE update_id=? ON CONFLICT(event_key) DO NOTHING
+                """, (row.restore_markup, row.restore_update))
             if result.rowcount and error and row.close_update is not None:
                 await conn.exec_driver_sql("""
                     UPDATE processed_updates SET reply=?,next_attempt_at=0 WHERE update_id=?

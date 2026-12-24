@@ -1,6 +1,7 @@
 """Version-aware labels without changing the underlying revision identifiers."""
 
 import asyncio
+import re
 from collections import defaultdict
 
 from .git_providers import provider_for
@@ -10,6 +11,13 @@ from .interfaces import ProviderError
 
 def short(sha):
     return sha[:7]
+
+
+COMMIT_LABEL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s<>]+|(?<![\w/])([0-9a-f]{40})(?![\w/])", re.IGNORECASE)
+
+
+def display_commits(text):
+    return COMMIT_LABEL.sub(lambda match: short(match[1]) if match[1] is not None else match[0], text)
 
 
 async def labels(settings, repo, shas):
