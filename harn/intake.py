@@ -48,17 +48,22 @@ class TaskRequest:
 
     @classmethod
     def parse(cls, text: str) -> TaskRequest:
-        header, _, description = text.partition("\n")
-        if not has_repos_header(header):
+        header, newline, body = text.partition("\n")
+        legacy = has_repos_header(header)
+        if legacy:
+            header = header[len(REPOS_HEADER):]
+        aliases_text, colon, inline = header.partition(":")
+        if not (legacy or colon or newline):
             raise InvalidRequest(
-                "Start the first line with 'repos:' followed by comma-separated project aliases.",
-                log_reason="missing 'repos:' header",
+                "Enter project aliases followed by a description, for example 'api: Verify the API response'.",
+                log_reason="missing alias or description separator",
             )
-        aliases = [item.strip() for item in header[len(REPOS_HEADER):].split(",")]
+        aliases = [item.strip() for item in aliases_text.split(",")]
+        description = (inline.lstrip() + (newline + body if newline else "")).lstrip("\n") if colon else body
         if not all(aliases):
-            raise InvalidRequest("Enter a project alias after 'repos:' and after each comma.", log_reason="empty project alias")
+            raise InvalidRequest("Enter a project alias before the description and after each comma.", log_reason="empty project alias")
         if not description.strip():
-            raise InvalidRequest("Add a task description starting on the second line.", log_reason="missing task description")
+            raise InvalidRequest("Add a task description after a colon or on the next line.", log_reason="missing task description")
         return cls(tuple(dict.fromkeys(aliases)), description)
 
     def projects(self, catalog: dict[str, dict]) -> dict[str, str]:

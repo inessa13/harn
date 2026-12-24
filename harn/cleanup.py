@@ -64,11 +64,16 @@ async def cleanup_one(bot: Bot, store: Store) -> bool:
     if prompt:
         try:
             await bot.edit_message_text(chat_id=prompt.chat_id, message_id=prompt.message_id,
-                                        text=f"Cleanup {prompt.state}.", reply_markup=None)
-        except (TelegramBadRequest, TelegramNotFound):
-            pass
-        except TelegramAPIError:
-            return False
+                                        text=prompt.result or f"Cleanup {prompt.state}.", reply_markup=None)
+        except (TelegramBadRequest, TelegramNotFound, TelegramForbiddenError) as exc:
+            if "message is not modified" not in exc.message.lower():
+                log.warning("Cannot edit cleanup prompt update_id=%s message_id=%s (%s)",
+                            prompt.update_id, prompt.message_id, type(exc).__name__)
+        except TelegramAPIError as exc:
+            delay = exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30
+            await store.retry_cleanup_prompt_edit(prompt.update_id, delay)
+            log.warning("Retrying cleanup prompt edit for update_id=%s after %s", prompt.update_id, type(exc).__name__)
+            return True
         await store.finish_cleanup_prompt_edit(prompt.update_id)
         return True
     job = await store.next_cleanup()

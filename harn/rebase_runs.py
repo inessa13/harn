@@ -75,8 +75,9 @@ async def project(conn, publication, implementation):
         await conn.exec_driver_sql(
             """
         SELECT r.*,p.snapshot,c.state AS checked,c.exit_code,c.sha AS tested,c.reason AS failure,
-            (SELECT message_id FROM rebase_turns WHERE token=r.token ORDER BY rowid DESC LIMIT 1) AS delivered
+            q.message_id AS delivered, q.run_id AS question_run, json_extract(q.result,'$.question') AS question
         FROM rebases r JOIN release_previews p USING(token) LEFT JOIN rebase_checks c USING(token)
+        LEFT JOIN rebase_turns q ON q.rowid=(SELECT rowid FROM rebase_turns WHERE token=r.token ORDER BY rowid DESC LIMIT 1)
         WHERE r.task_id=? AND r.alias=? ORDER BY r.rowid
     """,
             (publication.task_id, publication.alias),

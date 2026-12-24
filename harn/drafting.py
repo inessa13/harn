@@ -58,8 +58,8 @@ def codex_command(run: Run | AgentTurn) -> list[str]:
             f"Answer the member's question in English about the reviewed revision v{run.revision} "
             f"in openspec/changes/task-{run.task_id}/. Use its read-only contents, the selected project "
             "sources and the saved conversation. This is a question turn, not drafting or implementation. "
-            "Do not edit files or start work. If asked for edits, explain how to turn /ask off and reply "
-            'to the current review to request a revision. Return only JSON: {"answer":"..."}.\n\n'
+            "Do not edit files or start work. If asked for edits, explain how to turn /ask off and send "
+            'ordinary feedback in the topic to request a revision. Return only JSON: {"answer":"..."}.\n\n'
             f"Member's question:\n{run.input}"
         )
         return [*command, "--", prompt]

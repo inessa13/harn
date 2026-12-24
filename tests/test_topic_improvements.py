@@ -110,8 +110,35 @@ async def test_context_report_is_durable_and_deduplicated(settings, store, open_
     while await deliver_one(bot, store):
         pass
     texts = [call.kwargs['text'] for call in bot.send_message.await_args_list]
-    assert texts.count('Context window occupied: 20%.') == 1
-    assert 'What scope?' in texts
+    assert not any(text.startswith('Context window') for text in texts)
+    assert sum(text.startswith('What scope?') and text.endswith('Context window occupied: 20%.') for text in texts) == 1
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+async def test_upgrade_folds_legacy_pending_context_into_pending_content(settings, store, open_store, bot, catalog,
+                                                                         delivered):
+    from harn.draft_runs import DraftQueue
+
+    await handle_update(event(1), settings, store)
+    await select_draft(store, 10)
+    await store.finish_preparation(await store.claim_preparation(), None)
+    queue = DraftQueue(store.engine, settings)
+    run = await queue.next_run(int(time()), 600)
+    await queue.finish(run, error="Incomplete result")
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("""
+            UPDATE draft_events SET reply='Incomplete result', message_id=?, next_attempt_at=? WHERE run_id=?
+        """, (801 if delivered else None, None if delivered else 0, run.run_id))
+        await conn.exec_driver_sql("""
+            INSERT INTO draft_events(run_id,kind,reply) VALUES(?,'context','Context window occupancy: unavailable.')
+        """, (run.run_id,))
+    await store.engine.dispose()
+    store = await open_store()
+    while await deliver_one(bot, store):
+        pass
+    texts = [call.kwargs["text"] for call in bot.send_message.await_args_list]
+    assert not any(text.startswith("Context window") for text in texts)
+    assert ("Incomplete result\n\nContext window occupancy: unavailable." in texts) != delivered
 
 
 async def test_confirmation_and_cancellation_race(settings, store, bot):

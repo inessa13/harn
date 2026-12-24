@@ -155,10 +155,11 @@ async def describe(conn, task_id, markup=None):
               "ready": "waiting for validation", "publishing": "validating or publishing"}
     text = row.detail or labels.get(row.state, row.state)
     if row.state == "waiting":
-        delivered = (await conn.exec_driver_sql("""
-            SELECT message_id FROM spec_repair_turns WHERE token=? ORDER BY rowid DESC LIMIT 1
-        """, (row.token,))).scalar_one_or_none()
-        text = "Reply to the latest repair question." if delivered else "Question waiting for delivery."
+        prompt = (await conn.exec_driver_sql("""
+            SELECT run_id,message_id,question FROM spec_repair_turns WHERE token=? ORDER BY rowid DESC LIMIT 1
+        """, (row.token,))).first()
+        text = (f"Answer the repair question ({prompt.run_id[:12]}): {prompt.question}"
+                if prompt and prompt.message_id else "Question waiting for delivery.")
     controls = keyboard(row.token, markup=markup) if row.state == "offered" else None
     if row.state in CANCELABLE:
         controls = keyboard(row.token, "cancel", markup)

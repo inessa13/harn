@@ -40,7 +40,9 @@ async def test_registration_chooser_is_durable_and_selection_is_atomic(settings,
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)
     keys = buttons(bot)
-    assert tuple(keys) == ("Draft specification", "Explore first", "Ask")
+    assert tuple(keys) == ("Explore", "Ask")
+    bypass = keys["Ask"].rsplit(":", 1)[0] + ":DRAFT"
+    await pick(bot, store, settings, 11, bypass)
     for number, where in enumerate(({"actor": 8}, {"topic": 11}, {"chat": -9}, {"is_bot": True}), 2):
         await pick(bot, store, settings, number, keys["Ask"], **where)
     await handle_update(event(6, "/retry"), settings, store)
@@ -51,11 +53,11 @@ async def test_registration_chooser_is_durable_and_selection_is_atomic(settings,
     await handle_update(event(7, "repos: ui\nDo not replace this task"), settings, store)
     await deliver_all(bot, store)
     assert buttons(bot) == keys and list((await store.task(-42, 10)).projects) == ["api"]
-    await asyncio.gather(pick(bot, store, settings, 8, keys["Explore first"]),
+    await asyncio.gather(pick(bot, store, settings, 8, keys["Explore"]),
                          pick(bot, store, settings, 9, keys["Ask"]))
     job = await store.claim_preparation()
     assert job.mode in start_modes.CONVERSATIONS
-    await pick(bot, store, settings, 10, keys["Draft specification"])
+    await pick(bot, store, settings, 10, bypass)
     await store.finish_preparation(job, None)
     await store.finish_preparation(job, None)
     with sqlite3.connect(settings.database_path) as db:
@@ -63,7 +65,7 @@ async def test_registration_chooser_is_durable_and_selection_is_atomic(settings,
         assert db.execute("SELECT count(*) FROM preparation_events").fetchone() == (1,)
 
 
-@pytest.mark.parametrize("mode", ["Explore first", "Ask"])
+@pytest.mark.parametrize("mode", ["Explore", "Ask"])
 async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_meta, mode, settings, store, open_store, bot, projects, tmp_path):
     del projects["api"]["verification_image"], projects["api"]["verification_command"]
     await handle_update(event(1), settings, store)
@@ -76,7 +78,7 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
     assert base.verification_command == "" and not (root / "openspec").exists()
     queue = DraftQueue(store.engine, settings)
     first = await queue.next_run(int(time()), 60)
-    assert first.stage == {"Explore first": start_modes.EXPLORE, "Ask": start_modes.ASK}[mode]
+    assert first.stage == {"Explore": start_modes.EXPLORE, "Ask": start_modes.ASK}[mode]
     assert first.resume_thread is None and first.input == "Sample request" and first.revision is None
     mounts = {mount["Target"]: mount["ReadOnly"] for mount in worker_mounts(settings, first)}
     assert mounts == {"/task/.codex": False, "/task/repos/api": True}
@@ -85,29 +87,28 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
     assert 'model_providers.harn.http_headers.X-Harn-Task-Id="1"' in command
 
     thread = str(uuid4())
-    revision_free_result = {"questions": ["Which project?", "What outcome?"]} if mode == "Explore first" else {"answer": "First answer"}
+    revision_free_result = {"questions": ["Which project?", "What outcome?"]} if mode == "Explore" else {"answer": "First answer"}
     runtime = Mock()
     runtime.observe.return_value = RunEvent("finished", output=output(thread, json.dumps(revision_free_result)))
     await process_turn(queue, runtime, first, settings)
     await queue.cleaned(first)
     assert (await store.task(-42, 10)).revision is None
     await deliver_all(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Context window occupancy: unavailable."
-    reply = bot.send_message.await_args_list[-2].kwargs
-    if mode == "Explore first":
+    reply = bot.send_message.await_args.kwargs
+    assert reply["text"].endswith("\n\nContext window occupancy: unavailable.")
+    if mode == "Explore":
         assert "Which project?\n2. What outcome?" in reply["text"]
-        shortcut = reply["reply_markup"].inline_keyboard[0][0].callback_data
     else:
-        assert reply["text"] == "First answer"
-        shortcut = None
+        assert reply["text"].startswith("First answer\n")
+    shortcut = reply["reply_markup"].inline_keyboard[0][0].callback_data
 
     await handle_update(event(3, "/notes"), settings, store)
     assert not await store.notes_mode(-42, 10)
     await handle_update(event(30, "RePoS: api\nKeep the original task"), settings, store)
-    await handle_update(event(4, "No Telegram Reply needed"), settings, store)
+    await handle_update(event(4, "Decision: no Telegram Reply needed"), settings, store)
     await handle_update(event(5, "Optional reply", reply_to_message=event(800).message), settings, store)
     followup = await queue.next_run(int(time()), 60)
-    assert followup.resume_thread == thread and followup.input == "No Telegram Reply needed"
+    assert followup.resume_thread == thread and followup.input == "Decision: no Telegram Reply needed"
     sessions = root / ".codex/sessions/2026/12/22"
     sessions.mkdir(parents=True)
     rollout = sessions / f"rollout-test-{thread}.jsonl"
@@ -115,8 +116,7 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
     runtime.observe.return_value = RunEvent("missing")
     await process_turn(queue, runtime, followup, settings)
     runtime.start.assert_called_once_with(followup)
-    if shortcut:
-        await pick(bot, store, settings, 6, shortcut)
+    await pick(bot, store, settings, 6, shortcut)
     await handle_update(event(7, "/ask"), settings, store)
     await handle_update(event(8, "Do not queue this during exit"), settings, store)
     await store.engine.dispose()
@@ -142,17 +142,22 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
     assert await queue.next_run(int(time()), 60) is None
     await deliver_all(bot, store)
     texts = [call.kwargs["text"] for call in bot.send_message.await_args_list]
-    assert texts.count("Context window occupied: 32%.") == 1
-    assert texts.index("Follow-up answered") < texts.index("Context window occupied: 32%.") < texts.index("Last answer")
+    measured = "Follow-up answered\n\nContext window occupied: 32%."
+    assert texts.count(measured) == 1
+    assert texts.index(measured) < texts.index("Last answer\n\nContext window occupancy: unavailable.")
     fresh = buttons(bot)
     assert fresh.keys() == initial.keys() and fresh != initial
     assert (await store.task(-42, 10)).start_mode == start_modes.CHOICE
-    await pick(bot, store, settings, 9, initial["Explore first"])
+    await pick(bot, store, settings, 9, initial["Explore"])
     assert await store.claim_preparation() is None
-    await pick(bot, store, settings, 12, fresh["Ask"])
-    assert (await store.task(-42, 10)).state == start_modes.ASK
-    assert await queue.next_run(int(time()), 60) is None
-    await handle_update(event(13, "/ask"), settings, store)
+    await pick(bot, store, settings, 12, fresh[mode])
+    if mode == "Ask":
+        assert await queue.next_run(int(time()), 60) is None
+        await handle_update(event(13, "One more question"), settings, store)
+    handoff = await queue.next_run(int(time()), 60)
+    assert handoff.resume_thread == thread
+    await queue.finish(handoff, result={"answer": "Ready to draft."})
+    await queue.cleaned(handoff)
     await deliver_all(bot, store)
     fresh = buttons(bot)
 
@@ -184,7 +189,7 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
 async def test_explore_without_questions_keeps_chat_open_and_offers_draft(settings, store, bot, catalog):
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)
-    await pick(bot, store, settings, 2, buttons(bot)["Explore first"])
+    await pick(bot, store, settings, 2, buttons(bot)["Explore"])
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)
     first = await queue.next_run(int(time()), 60)
@@ -203,8 +208,8 @@ async def test_explore_without_questions_keeps_chat_open_and_offers_draft(settin
     await queue.cleaned(followup)
     await deliver_all(bot, store)
     assert await queue.next_run(int(time()), 60) is None
-    reply = bot.send_message.await_args_list[-2].kwargs
-    assert reply["text"] == "Here are the trade-offs."
+    reply = bot.send_message.await_args.kwargs
+    assert reply["text"].startswith("Here are the trade-offs.\n")
     await pick(bot, store, settings, 5, reply["reply_markup"].inline_keyboard[0][0].callback_data)
     assert (await store.claim_preparation()).mode == start_modes.DRAFT
 
@@ -212,7 +217,7 @@ async def test_explore_without_questions_keeps_chat_open_and_offers_draft(settin
 async def test_notes_suppress_chooser_and_prevent_conversation_retry(settings, store, bot, catalog):
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)
-    explore = buttons(bot)["Explore first"]
+    explore = buttons(bot)["Explore"]
     await handle_update(event(2, "/notes"), settings, store)
     await deliver_all(bot, store)
     await handle_update(event(3, "Keep this private"), settings, store)
@@ -238,7 +243,7 @@ async def test_notes_suppress_chooser_and_prevent_conversation_retry(settings, s
 async def test_failed_explore_cannot_reopen_after_cleanup(settings, store, bot, catalog):
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)
-    await pick(bot, store, settings, 2, buttons(bot)["Explore first"])
+    await pick(bot, store, settings, 2, buttons(bot)["Explore"])
     await store.finish_preparation(await store.claim_preparation(), None)
     queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 60)
@@ -262,26 +267,39 @@ async def test_stale_start_from_missing_topic_does_not_dispatch(settings, store,
     await handle_update(event(2, "/ask"), settings, store)
     async with store.engine.begin() as conn:
         await task_topics.mark_missing(conn, -42, 10)
-    await pick(bot, store, settings, 3, keys["Draft specification"])
+    await pick(bot, store, settings, 3, keys["Explore"])
     assert await store.claim_preparation() is None
     assert not await deliver_one(bot, store)
 
 
-async def test_direct_draft_button_is_single_use_across_restart(settings, store, open_store, bot, catalog):
+async def test_draft_handoff_is_single_use_across_restart(settings, store, open_store, bot, catalog):
     await handle_update(event(1, "RePoS: api\nDraft this"), settings, store)
     await deliver_all(bot, store)
     keys = buttons(bot)
-    await pick(bot, store, settings, 2, keys["Draft specification"])
+    await pick(bot, store, settings, 2, keys["Ask"])
+    await store.finish_preparation(await store.claim_preparation(), None)
+    queue = DraftQueue(store.engine, settings)
+    conversation = await queue.next_run(int(time()), 60)
+    thread = str(uuid4())
+    assert await queue.launched(conversation)
+    await queue.thread(conversation, thread)
+    await queue.finish(conversation, result={"answer": "Ready to draft."})
+    await queue.cleaned(conversation)
+    await deliver_all(bot, store)
+    shortcut = buttons(bot)["Draft specification"]
     await store.engine.dispose()
     store = await open_store()
-    await pick(bot, store, settings, 2, keys["Draft specification"])
-    await pick(bot, store, settings, 3, keys["Ask"])
+    assert (await store.task(-42, 10)).draft_action
+    await pick(bot, store, settings, 3, shortcut)
+    await pick(bot, store, settings, 3, shortcut)
+    await pick(bot, store, settings, 4, shortcut)
+    await pick(bot, store, settings, 5, keys["Ask"])
     job = await store.claim_preparation()
     assert job.mode == start_modes.DRAFT
     await store.finish_preparation(job, None)
     queue = DraftQueue(store.engine, settings)
     run = await queue.next_run(int(time()), 60)
-    assert (run.stage, run.input, run.resume_thread) == ("SPEC_DRAFTING", "Draft this", None)
+    assert (run.stage, run.input, run.resume_thread) == ("SPEC_DRAFTING", "Draft this", thread)
     await queue.finish(run, result={"questions": ["Which output?"]})
     await queue.cleaned(run)
     assert await queue.next_run(int(time()), 60) is None

@@ -64,7 +64,7 @@ def implementation_prompt(run: Run) -> str:
 def clarification(result: dict) -> str:
     options = "\n".join(f"- {option}" for option in result["options"])
     return (f"Implementation paused.\nRequirement: {result['requirement']}\nReason: {result['reason']}\n"
-            f"Options:\n{options}\nReply to this message to revise the specification.")
+            f"Options:\n{options}")
 
 
 def parse_implementation(message: str | None) -> dict:

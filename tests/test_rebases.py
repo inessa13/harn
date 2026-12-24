@@ -282,7 +282,7 @@ async def test_questions(store, settings, tmp_path, monkeypatch, open_store, bot
         while await deliver_one(bot, store):
             pass
         text = bot.send_message.await_args.kwargs["text"]
-        assert "Recommendation" in text and "Reply to" in text and alias in text
+        assert "Recommendation" in text and ": <text>" in text and alias in text
         n = 9000 + i * 10
         await handle_update(
             event(n, "invalid", user_id=10, thread_id=TOPIC, reply_to_message=prompt), settings, store
@@ -294,7 +294,7 @@ async def test_questions(store, settings, tmp_path, monkeypatch, open_store, bot
         assert (await status(store, key)).phase == "WAITING"
         with sqlite3.connect(settings.database_path) as db:
             assert (
-                "Reply to the latest"
+                "Answer the rebase question"
                 in db.execute("SELECT reply FROM processed_updates WHERE update_id=?", (n + 2,)).fetchone()[0]
             )
         assert await rebases.cancel(store, replace(actor, user_id=8), key) == task_releases.STALE
@@ -472,13 +472,23 @@ async def test_independent_questions(store, settings, tmp_path, monkeypatch, bot
         if reply.source == "release":
             prompts[reply.text.splitlines()[0].split()[-1]] = prompt_id
         await store.finish_delivery(reply, prompt_id, int(time()))
+    await handle_update(event(10199, "Which should I answer?", user_id=8, thread_id=TOPIC), settings, store)
+    assert (await status(store, first)).phase == "WAITING"
+    assert (await status(store, token)).phase == "WAITING"
+    assert run.run_id[:12] in (await store.next_reply(int(time()))).text
     await handle_update(
-        event(10200, "Answer UI", user_id=8, thread_id=TOPIC, reply_to_message=event(prompts["ui"]).message),
+        event(10200, f"answer {run.run_id[:12]}: Resolve UI", user_id=8, thread_id=TOPIC),
         settings,
         store,
     )
     assert (await status(store, first)).phase == "WAITING"
     assert (await status(store, token)).phase == "ANSWERED"
+    await handle_update(event(10201, "Stale", user_id=8, thread_id=TOPIC,
+                              reply_to_message=event(prompts["ui"]).message), settings, store)
+    assert (await status(store, first)).phase == "WAITING"
+    async with store.engine.connect() as conn:
+        saved = (await conn.exec_driver_sql("SELECT answer,actor FROM rebase_turns WHERE run_id=?", (run.run_id,))).one()
+    assert saved == ("Resolve UI", 8)
 
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_DOCKER") != "1", reason="requires Docker and worker image")

@@ -79,34 +79,30 @@ def report(path: Path, task_id: int | None, *, now: datetime | None = None) -> s
         days = max(0, (today - started).days + 1)
         scope = f"Task #{task_id}" if task_id is not None else "Service"
         sections = [f"{scope} usage"]
-        periods = (("All time", None),) if task_id is not None else (
+        periods = ((None, None),) if task_id is not None else (
             (f"All time ({days} {'day' if days == 1 else 'days'})", None),
             ("This month (UTC)", today.replace(day=1).isoformat()), ("Today (UTC)", today.isoformat()),
         )
         for heading, since in periods:
             totals = db.execute("""
                 SELECT COUNT(*) AS requests, COUNT(cost_units) AS estimated,
-                       COALESCE(SUM(cost_units), 0) AS cost, COUNT(*) - SUM(priced) AS unpriced,
-                       COALESCE(SUM(input_tokens), 0) AS inputs, COUNT(*) - COUNT(input_tokens) AS missing_input,
-                       COALESCE(SUM(cached_tokens), 0) AS cached, COUNT(*) - COUNT(cached_tokens) AS missing_cache,
-                       COALESCE(SUM(output_tokens), 0) AS outputs, COUNT(*) - COUNT(output_tokens) AS missing_output,
+                       COALESCE(SUM(cost_units), 0) AS cost,
+                       COALESCE(SUM(input_tokens), 0) AS inputs,
+                       COALESCE(SUM(cached_tokens), 0) AS cached,
+                       COALESCE(SUM(output_tokens), 0) AS outputs,
                        (SELECT COUNT(*) FROM responses WHERE task_id IS NULL AND (? IS NULL OR recorded_at>=?)) AS unattributed
                 FROM responses WHERE (? IS NULL OR task_id=?) AND (? IS NULL OR recorded_at>=?)
             """, (since, since, task_id, task_id, since, since)).fetchone()
-            sections.append(f"{heading}\n{metrics(totals)}")
+            sections.append(f"{heading}\n{metrics(totals)}" if heading else metrics(totals))
     return "\n\n".join(sections)
 
 
 def metrics(totals) -> str:
     cost = (Decimal(totals["cost"]) / 10**10).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+    gap = "+" if totals["requests"] > totals["estimated"] else ""
     lines = [f"Requests: {totals['requests']}",
              f"Input tokens: {compact(totals['inputs'])} (cached: {compact(totals['cached'])})",
-             f"Output tokens: {compact(totals['outputs'])}", f"Estimated cost: {cost}$"]
-    excluded = totals["requests"] - totals["estimated"]
-    if excluded:
-        lines.append(f"Excluded from cost: {excluded}. Missing rates: {totals['unpriced']}.")
-        lines.append(f"Missing counts by request: input {totals['missing_input']}, "
-                     f"cached input {totals['missing_cache']}, output {totals['missing_output']}.")
+             f"Output tokens: {compact(totals['outputs'])}", f"Estimated cost: {cost}${gap}"]
     if totals["unattributed"]:
         lines.append(f"Requests without a task: {totals['unattributed']} (included only in service totals).")
     return "\n".join(lines)

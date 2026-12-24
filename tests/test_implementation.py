@@ -162,7 +162,7 @@ async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
         heads = dict(db.execute("SELECT alias, sha FROM implementation_heads WHERE run_id=?", (run.run_id,)))
         assert db.execute("SELECT archive FROM draft_revisions").fetchone() == (job.archive,)
         assert db.execute("SELECT reply FROM draft_events WHERE kind='implementation'").fetchall() == [
-            (task.implementation_notice,)]
+            (task.implementation_notice + "\n\nContext window occupancy: unavailable.",)]
         assert db.execute("SELECT implementation_id, task_id, revision, sha256, spec_commit, state "
                           "FROM verification_requests").fetchall() == [
             (run.run_id, 3, 1, job.sha256, COMMIT[0], "queued")]
@@ -278,8 +278,7 @@ async def hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     assert question["message_thread_id"] == TOPIC
     assert "Hourly report" in question["text"] and "Use daily reports" in question["text"]
     for i in (40, 41):
-        await handle_update(event(i, "A daily report works", thread_id=TOPIC,
-                                  reply_to_message=bot.send_message.return_value), settings, store)
+        await handle_update(event(i, "A daily report works", thread_id=TOPIC), settings, store)
     assert (await store.task(-42, TOPIC)).state == "SPEC_DRAFTING"
     runtime = runtime_for(settings, root)
     draft = await launch(queue, runtime)

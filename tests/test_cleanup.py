@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
-from aiogram.methods import DeleteMessages
+from aiogram.methods import DeleteMessages, EditMessageText
 
 from harn.cleanup import cleanup_one
 from harn.storage import MESSAGE_LIFETIME
@@ -83,16 +83,17 @@ async def test_no_rights_then_ordinary_member_in_empty_topic(settings, store, bo
     await finish(bot, store)
     bot.delete_messages.assert_not_awaited()
     assert tracked(db_path) == [(-42, 10, 31), (-42, 10, 800)]
-    await deliver_one(bot, store)
-    assert "can_delete_messages" in bot.send_message.await_args.kwargs["text"]
+    assert not await deliver_one(bot, store)
+    assert "can_delete_messages" in bot.edit_message_text.await_args.kwargs["text"]
 
     bot.get_chat_member.return_value.can_delete_messages = True
+    bot.send_message.return_value = event(811).message
     await handle_update(event(32, "/clearchat", message_id=810), settings, store)
     await confirm_cleanup(store, bot, 32)
     await finish(bot, store)
     assert all(call.kwargs == {"chat_id": -42, "user_id": bot.id} for call in bot.get_chat_member.await_args_list)
     bot.delete_messages.assert_awaited_once_with(chat_id=-42, message_ids=[31, 800, 810])
-    assert tracked(db_path) == []
+    assert tracked(db_path) == [(-42, 10, 811)]
     assert await store.task(-42, 10) is None
     await handle_update(event(33), settings, store)
     assert (await store.task(-42, 10)).id == 1
@@ -117,9 +118,9 @@ async def test_partial_batch_isolates_rejected_ids_and_stops_on_lost_rights(sett
     calls = [call.kwargs["message_ids"] for call in bot.delete_messages.await_args_list]
     assert calls == [[31, 32, 33, 34], [31], [32], [33], [34]]
     assert tracked(db_path) == [(-42, 10, 32), (-42, 10, 34), (-42, 10, 800)]
-    await deliver_one(bot, store)
-    assert "Partial" in bot.send_message.await_args.kwargs["text"]
-    assert "can_delete_messages" in bot.send_message.await_args.kwargs["text"]
+    assert not await deliver_one(bot, store)
+    assert "Partial" in bot.edit_message_text.await_args.kwargs["text"]
+    assert "can_delete_messages" in bot.edit_message_text.await_args.kwargs["text"]
 
 
 async def test_restart_replay_cutoff_and_partial_result(settings, store, open_store, bot, db_path):
@@ -168,13 +169,11 @@ async def test_restart_replay_cutoff_and_partial_result(settings, store, open_st
     assert max(map(len, batches)) == 100
     assert all(min(batch) >= 301 for batch in batches[1:])
 
-    bot.send_message.return_value = event(312).message
-    assert await deliver_one(bot, store)
-    reply = bot.send_message.await_args.kwargs
-    assert reply["message_thread_id"] == 10 and "Partial cleanup" in reply["text"]
+    reply = bot.edit_message_text.await_args.kwargs
+    assert reply["message_id"] == 800 and "Partial cleanup" in reply["text"]
     await handle_update(clear, settings, store)
     assert not await cleanup_one(bot, store) and not await deliver_one(bot, store)
-    assert (-42, 10, 312) in tracked(db_path)
+    assert (-42, 10, 312) not in tracked(db_path)
     await handle_update(event(5012, "/status", message_id=313), settings, store)
     assert await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs["text"] == "Task #1 · NEW · waiting for start selection"
@@ -194,5 +193,35 @@ async def test_batch_rechecks_age_after_retry(settings, store, bot):
     with patch("harn.storage.time", return_value=now + 30):
         await finish(bot, store)
     bot.delete_messages.assert_awaited_with(chat_id=-42, message_ids=[100])
-    assert await deliver_one(bot, store)
-    assert "uncertain outcome" in bot.send_message.await_args.kwargs["text"]
+    assert not await deliver_one(bot, store)
+    assert "uncertain outcome" in bot.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_final_edit_survives_restart_and_retries_without_reposting(settings, store, open_store, bot, db_path,
+                                                                         caplog, permanent):
+    await handle_update(event(1000, "/clearchat", message_id=1000), settings, store)
+    await confirm_cleanup(store, bot, 1000)
+    assert await cleanup_one(bot, store)
+    bot.delete_messages.assert_awaited_once_with(chat_id=-42, message_ids=[1000])
+    assert await cleanup_one(bot, store)
+    await store.engine.dispose()
+    store = await open_store()
+    method = EditMessageText(chat_id=-42, message_id=800, text="Cleanup complete")
+    bot.edit_message_text.side_effect = TelegramNetworkError(method, "offline")
+    assert await cleanup_one(bot, store)
+    final_edit = bot.edit_message_text.await_args.kwargs
+    assert final_edit["message_id"] == 800 and final_edit["text"].startswith("Cleanup complete")
+    assert not await cleanup_one(bot, store)
+    assert not await deliver_one(bot, store)
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE cleanup_prompts SET edit_at=0")
+    await store.engine.dispose()
+    store = await open_store()
+    bot.edit_message_text.side_effect = TelegramBadRequest(method, "message to edit not found") if permanent else None
+    assert await cleanup_one(bot, store)
+    assert final_edit == bot.edit_message_text.await_args.kwargs
+    assert ("Cannot edit cleanup prompt" in caplog.text) == permanent
+    assert not await cleanup_one(bot, store)
+    assert not await deliver_one(bot, store)
+    bot.send_message.assert_awaited_once()

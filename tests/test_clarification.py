@@ -42,8 +42,15 @@ async def test_question_delivery_resume_and_retry(settings, store, bot, open_sto
         db.execute("UPDATE draft_events SET next_attempt_at = 0")
     bot.send_message.side_effect = None
     await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Which branch?\nWhich target?"
-    assert "Reply to" in task_details(await store.task(-42, 10))
+    sent = bot.send_message.await_args.kwargs["text"]
+    assert sent.startswith("Which branch?\nWhich target?\n")
+    assert f"answer {run.run_id[:12]}: <text>" in sent
+    assert sent.endswith("\n\nContext window occupancy: unavailable.")
+    assert "Answer the current question" in task_details(await store.task(-42, 10))
+    await handle_update(event(1100, "/notes"), settings, store)
+    await handle_update(event(1101, "Notes are not an answer", reply_to_message=event(800).message), settings, store)
+    assert (await store.task(-42, 10)).state == "WAITING_CLARIFICATION"
+    await handle_update(event(1102, "/notes"), settings, store)
 
     await handle_update(event(3, thread_id=11), settings, store)
     await store.finish_preparation(await store.claim_preparation(), None)
@@ -58,12 +65,12 @@ async def test_question_delivery_resume_and_retry(settings, store, bot, open_sto
                    event(6, "no", reply_to_message=event(799).message)):
         await handle_update(update, settings, store)
     assert (await store.task(-42, 10)).state == "WAITING_CLARIFICATION"
-    answers = [event(i, f"Answer {i}", user_id=8, reply_to_message=prompt) for i in (7, 8)]
+    answers = [event(i, f"Choice: {i}", user_id=8) for i in (7, 8)]
     await asyncio.gather(*(handle_update(update, settings, store) for update in answers))
     for update in answers:
         await handle_update(update, settings, store)
     continued = await queue.next_run(int(time()), 600)
-    assert continued.resume_thread == thread and continued.input in {"Answer 7", "Answer 8"}
+    assert continued.resume_thread == thread and continued.input in {"Choice: 7", "Choice: 8"}
     await queue.launched(continued)
     await queue.finish(continued, error="Codex exited with code 1.")
     await queue.cleaned(continued)
@@ -72,6 +79,8 @@ async def test_question_delivery_resume_and_retry(settings, store, bot, open_sto
     assert (retry.input, retry.resume_thread) == (continued.input, thread)
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT count(*) FROM draft_runs WHERE task_id=1").fetchone() == (3,)
+        assert db.execute("SELECT source_run,member_update,member_user FROM draft_runs WHERE run_id=?",
+                          (continued.run_id,)).fetchone() == (run.run_id, int(continued.input[-1]), 8)
 
 
 async def test_upgrade_questions_and_pending_handoff(store, open_store, settings, db_path):
@@ -90,7 +99,8 @@ async def test_upgrade_questions_and_pending_handoff(store, open_store, settings
         await store.engine.dispose()
         store = await open_store()
     with sqlite3.connect(db_path) as db:
-        assert db.execute("SELECT reply FROM draft_events").fetchall() == [("What scope?",)]
+        [(prompt,)] = db.execute("SELECT reply FROM draft_events").fetchall()
+        assert prompt.startswith("What scope?\n") and prompt.endswith("Context window occupancy: unavailable.")
         notices = db.execute("SELECT reply FROM preparation_events ORDER BY task_id").fetchall()
         assert "queued" in notices[0][0] and "/retry" in notices[1][0]
         assert db.execute("SELECT count(*) FROM draft_runs").fetchone() == (1,)

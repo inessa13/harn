@@ -143,28 +143,32 @@ async def test_detailed_listing_from_one_committed_snapshot(remote, settings, st
 url = "web-url"
 [projects.reserved]
 url = "  "
+[projects.unsafe]
+url = "https://user:password@github.com/example/api"
 [projects.api]
-url = "api-url"
+url = "https://github.com/example/api"
 verification_command = ""
+verification_image = "python:3.12"
 target_branch = "develop"
 options = { required = true, versions = [1, 2] }
 """)
-    expected = ('api\nurl = "api-url"\nverification_command = ""\ntarget_branch = "develop"\n'
-                'options = {"required": true, "versions": [1, 2]}\n\nweb\nurl = "web-url"')
-    await handle_update(event(1, "/repos+@haRNBot", thread_id=None, is_topic=False), settings, store, bot)
+    expected = ('Alias | url | verification_command | target_branch | options\n'
+                'api | https://github.com/example/api | "" | develop | {"required": true, "versions": [1, 2]}\n'
+                'web | web-url |  |  | ')
+    await handle_update(event(1, "/repos@haRNBot", thread_id=None, is_topic=False), settings, store, bot)
     assert await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs == {"chat_id": -42, "text": expected}
 
     description = "Проект" * 710
     publish(remote, f'[projects.api]\nurl = "api-url"\ndescription = "{description}"')
-    await handle_update(event(2, "/repos+"), settings, store, bot)
+    await handle_update(event(2, "/repos"), settings, store, bot)
     publish(remote, "[invalid")
-    await handle_update(event(3, "/repos+"), settings, store, bot)
+    await handle_update(event(3, "/repos"), settings, store, bot)
     for _ in range(2):
         assert await deliver_one(bot, store)
         args = bot.send_document.await_args.kwargs
         assert args["message_thread_id"] == 10
-        assert args["document"].data.decode("utf-8") == f'api\nurl = "api-url"\ndescription = "{description}"'
+        assert args["document"].data.decode("utf-8") == f'api\nurl\napi-url\ndescription\n{description}'
     assert not await deliver_one(bot, store)
 
 
