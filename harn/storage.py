@@ -549,6 +549,8 @@ class Store:
                 reply = f"Task #{task.id} is NEW and waiting for a start selection. {start_modes.CHOOSE}"
             elif task.state == start_modes.ASK:
                 reply = "Resend your question to retry a failed Ask turn."
+            elif task.state == "DECLINED":
+                reply = f"Task #{task.id} is DECLINED and cannot be retried. Use /delete to clean up artifacts."
             else:
                 state = f"FAILED during {stage}" if task.state == "FAILED" and stage else task.state
                 reply = f"Task #{task.id} is {state}. Use /retry after a preparation, exploration, drafting, recording, implementation, verification or publication failure."
@@ -598,7 +600,7 @@ class Store:
             if reply_to is None or not message.text.strip():
                 return False
             prompt = (await conn.exec_driver_sql("""
-                SELECT t.id, r.run_id, t.state FROM tasks t JOIN draft_runs r ON r.task_id = t.id
+                SELECT t.id, r.run_id, t.state, r.stage, e.reply FROM tasks t JOIN draft_runs r ON r.task_id = t.id
                 JOIN draft_events e ON e.run_id = r.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND e.message_id = ?
                   AND ((t.state = 'WAITING_CLARIFICATION' AND e.kind = 'question')
@@ -613,7 +615,10 @@ class Store:
                 return True
             if await self.save_topic_update(conn, message, f"Continuing specification drafting for task #{task_id}.",
                                             task_id=task_id):
-                if not await draft_runs.enqueue_continuation(conn, task_id, message.text):
+                reopening = prompt.stage == "IMPLEMENTING"
+                feedback = (f"Implementation clarification:\n{prompt.reply}\nMember's decision:\n{message.text}"
+                            if reopening else message.text)
+                if not await draft_runs.enqueue_continuation(conn, task_id, feedback, reopening=reopening):
                     raise RuntimeError("Current drafting prompt has no resumable session.")
                 await conn.exec_driver_sql("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = ?", (task_id,))
                 if prompt.state == "WAITING_APPROVAL":

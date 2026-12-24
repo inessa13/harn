@@ -184,6 +184,10 @@ class PublicationQueue:
         """Only the process holding the publisher lock may reclaim interrupted batches."""
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("""
+                UPDATE publication_batches SET state='cancelled',token=NULL WHERE state='active'
+                AND task_id IN (SELECT id FROM tasks WHERE state='DECLINED')
+            """)
+            await conn.exec_driver_sql("""
                 UPDATE publication_batches SET state='queued',token=NULL WHERE state='active'
                 AND task_id IN (SELECT id FROM tasks WHERE state='PUBLISHING')
             """)
@@ -217,9 +221,10 @@ class PublicationQueue:
                     pr_number=COALESCE(?,pr_number), pr_url=COALESCE(?,pr_url)
                 WHERE task_id=? AND alias=? AND sha=? AND EXISTS (
                     SELECT 1 FROM publication_batches b JOIN tasks t ON t.id=b.task_id
-                    WHERE b.task_id=? AND b.token=? AND b.state='active' AND t.state='PUBLISHING')
+                    WHERE b.task_id=? AND b.token=? AND b.state='active' AND
+                        (t.state='PUBLISHING' OR (t.state='DECLINED' AND COALESCE(?,'') NOT IN ('pushing','creating'))))
             """, (tip, phase, phase, batch.attempt, pr.number if pr else None, pr.url if pr else None,
-                  batch.task_id, project.alias, project.sha, batch.task_id, batch.token))
+                  batch.task_id, project.alias, project.sha, batch.task_id, batch.token, phase))
             if not result.rowcount:
                 raise PublicationError(project.alias, "journal", "Stale publication claim.")
 
@@ -236,6 +241,10 @@ class PublicationQueue:
                                                               self.settings, json.loads(context.projects))
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            await conn.exec_driver_sql("""
+                UPDATE publication_batches SET state='cancelled',token=NULL WHERE task_id=? AND token=?
+                AND task_id IN (SELECT id FROM tasks WHERE state='DECLINED')
+            """, (batch.task_id, batch.token))
             current = (await conn.exec_driver_sql("""
                 SELECT b.* FROM publication_batches b JOIN tasks t ON t.id=b.task_id
                 WHERE b.task_id=? AND b.token=? AND b.state='active' AND t.state='PUBLISHING'

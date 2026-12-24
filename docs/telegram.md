@@ -20,6 +20,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/ask` | Dedicated task topic | Leave pre-draft Explore or Ask and show the start choices again. During draft review, toggle questions about the saved revision instead. |
 | `/delete` | Task's dedicated topic | Request artifact cleanup or get a fresh **Delete topic** button after cleanup. |
 | `/delete <id>` | General | Confirm cleanup of an eligible task whose original topic is missing. |
+| `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
 
 On `/releases harn` or `/releases harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
 
@@ -72,6 +73,8 @@ Each General `/status` rechecks the titles of all registered topics with unfinis
 
 ## Delete task artifacts
 
+Use `/decline` in the original task topic to stop unfinished work before release. `DECLINED` is terminal: old controls, replies and `/retry` cannot resume the task. Declining does not undo completed work or remove the workspace. Once workers stop and outstanding operations settle, use `/delete` to confirm cleanup separately. Tasks already eligible for direct deletion do not need to be declined. You cannot decline an active or unresolved release, a task with a released project, or a task already in cleanup.
+
 Released tasks normally clean up automatically. Harn updates the full-release announcement in place and posts a current replacement if that message is deleted. Use `/delete` to inspect or retry [release cleanup](releases.md#finalize-a-task-release), including for a task fully released before the upgrade. A partially released task retains its shared change and workspace until every published change is released. Active or unresolved releases cannot be discarded.
 
 If OpenSpec rejects a sync or archive in a way that canonical spec edits can resolve, the first failure report and `/details` offer **Repair specs with Codex**. An allowlisted member can start it in the original task topic. If Codex asks a question, use Telegram **Reply** on the current prompt; the first eligible answer resumes that repair. Ordinary messages do not advance it. The requester can cancel before publication. A validated repair resumes cleanup automatically; otherwise `/details` reports the blocker and next action.
@@ -90,7 +93,7 @@ Deleting a topic in Telegram leaves task data and artifacts intact. In General, 
 
 ## Review a specification
 
-In `WAITING_APPROVAL`, the bot posts a numbered summary and a review card with the snapshot's SHA-256. Tap **Read vN** to open a separate message with **Proposal**, **Design** and **Tasks** shortcuts. **More** opens the full file list, and **Cancel** deletes the reader message and all its buttons. **Previous**, **Next** and **Files** update the message in place. **Previous revision** in the file list opens the preceding saved revision, including ones originally sent as ZIP files.
+In `WAITING_APPROVAL`, the bot posts a numbered summary and review card with the snapshot's SHA-256. Tap **Read vN** to open **Proposal**, **Design** and **Tasks** shortcuts in a separate message. **More** opens the full file list. **Files** returns to the menu or list page you opened the file from, even after you change file pages. **Previous revision** in the full list opens the preceding saved revision, including ZIP-era revisions. **Cancel** removes the reader message and its buttons.
 
 To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
@@ -102,7 +105,7 @@ Send `/ask` after the review card is posted, then type questions directly in the
 
 ## Follow implementation
 
-Recording starts implementation automatically. For a task already in `IMPLEMENTING` at upgrade, send `/retry` once in its original topic. Repeated requests keep one attempt. After a failure, check `/details`, correct the cause and send `/retry`. The agent resumes the same thread with its local work.
+Recording starts implementation automatically in a new Codex session without the drafting discussion. For a task already in `IMPLEMENTING` at upgrade without an attempt, send `/retry` in its original topic. After a failure, check `/details`, correct the cause and send `/retry`. The retry keeps local work and resumes the implementation session for that approval if one started.
 
 If an approved requirement must change, the topic receives the requirement, reason and options. Reply directly to that question. The first accepted answer starts a new draft. Review and approve the replacement revision before implementation can continue. Code and test fixes within the existing requirements need no new approval.
 
@@ -193,7 +196,7 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 | External and current | Not offered | Test, accept, merge and deploy |
 | External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
 
-A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. Any replay conflict requires a fresh release confirmation after resolution. Required provider checks still apply.
+A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. If replay conflicts, only **Resolve conflicts and release** confirms continuing to release once the verified update and provider checks pass.
 
 ### Release a service
 
@@ -201,7 +204,7 @@ Use `/status` for the count or `/details` for each service's state, PR, commit, 
 
 Select **🚀 Release harn** to review the release.
 
-The preview says either no rebase is needed, a clean rebase will run the saved tests, or conflicts must be resolved. **Resolve conflicts** starts Codex but does not authorize merge or deployment. After the tested update, review and confirm Release again. If the isolated preview cannot determine the replay outcome, refresh it after resolving the reported blocker.
+The preview says whether a rebase is needed and whether the isolated replay found conflicts. **Resolve conflicts and release** starts Codex and confirms continuing all the way through merge and deployment if the tested update and release checks pass. Reply to any clarification in the topic; successful resolution does not require another release confirmation. Standalone **Resolve conflicts** still only updates the PR. If the replay cannot be classified safely or confirmed inputs change, resolve the reported blocker and request a fresh preview.
 
 ```text
 Confirm release
@@ -224,7 +227,7 @@ Next steps
 
 Every release preview shows the first seven characters of each SHA, including an older PR destination or a deployment candidate. Confirmation checks the full SHAs.
 
-- Review any warning about removing staging changes. For a clean replay, confirmation includes rebase and tests and continues automatically once the updated PR passes provider checks. After any conflict, use **Resolve conflicts**, review the resolution, and select **Confirm release** in the fresh preview for the new head. Only the resulting merge commit is deployed.
+- Review any warning about removing staging changes. A confirmed clean replay or explicitly confirmed **Resolve conflicts and release** continues automatically after independent verification, the guarded update and the required provider checks. Only the proven merge commit is deployed.
 - After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
 - After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
 

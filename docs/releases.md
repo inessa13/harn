@@ -156,7 +156,7 @@ For example, task #11 on PR #8 has a verified head of `cba1b3c`. Git and the bra
 
 The rebase preview compares the live task head with live master. GitHub supplies `behind_by` and `ahead_by` in the [comparison](https://docs.github.com/en/rest/commits/commits#compare-two-commits). For Bitbucket Cloud, harn counts all pages of [commits](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-commits/) reachable only from master (behind) and only from the task head (ahead). If either count is unavailable, the preview shows `behind/ahead unavailable`. Counts are informational. The ancestry and revision checks must still pass.
 
-A current head needs no replay. Merge requires the current PR destination and passing provider checks. After a clean update harn waits up to 30 minutes for readiness. After a conflict review the result and confirm Release again. If Git and the branch API disagree, wait for them to converge and use `/details`. If the destination is unrelated or ahead, check the repository and master history with an operator.
+A current head needs no replay. Merge requires the current PR destination and passing provider checks. After a clean update or a verified update from **Resolve conflicts and release**, harn waits up to 30 minutes for readiness, then continues the confirmed release if its inputs still match. Standalone conflict resolution does not authorize release. If Git and the branch API disagree, wait for them to converge and use `/details`. If the destination is unrelated or ahead, check the repository and master history with an operator.
 
 ### Read action reports
 

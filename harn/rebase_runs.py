@@ -21,6 +21,8 @@ async def migrate(conn):
         )
     """)
     await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS rebase_project ON rebases(task_id,alias)")
+    if "release_conflicts" not in {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(rebases)")}:
+        await conn.exec_driver_sql("ALTER TABLE rebases ADD COLUMN release_conflicts INTEGER NOT NULL DEFAULT 0")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS rebase_turns (
             run_id TEXT PRIMARY KEY, token TEXT NOT NULL REFERENCES rebases(token),
@@ -119,13 +121,14 @@ async def project(conn, publication, implementation):
     return p
 
 
-async def begin(conn, preview, project, data):
+async def begin(conn, preview, project, data, *, release_conflicts=False):
     await conn.exec_driver_sql(
         """
-        INSERT INTO rebases(token,task_id,alias,implementation,head,master,phase)
-        VALUES (?,?,?,?,?,?,'PREPARING')
+        INSERT INTO rebases(token,task_id,alias,implementation,head,master,phase,release_conflicts)
+        VALUES (?,?,?,?,?,?,'PREPARING',?)
     """,
-        (preview.token, project.task_id, project.alias, project.implementation, project.sha, data["master"]),
+        (preview.token, project.task_id, project.alias, project.implementation, project.sha, data["master"],
+         release_conflicts),
     )
 
 
@@ -144,6 +147,8 @@ async def move(conn, row, phase, **values):
 
 
 async def notice(conn, row, text, markup=None, key=None):
+    state = (await conn.exec_driver_sql("SELECT state FROM tasks WHERE id=?", (row.task_id,))).scalar_one()
+    label = "DECLINED" if state == "DECLINED" else "IMPLEMENTED"
     await conn.exec_driver_sql(
         """
         INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
@@ -151,7 +156,7 @@ async def notice(conn, row, text, markup=None, key=None):
         (
             key or f"rebase:{row.token}:{row.phase}",
             row.task_id,
-            f"Task #{row.task_id} · IMPLEMENTED · {row.alias}\n{text}",
+            f"Task #{row.task_id} · {label} · {row.alias}\n{text}",
             markup,
         ),
     )

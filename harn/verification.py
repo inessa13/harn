@@ -180,6 +180,8 @@ async def reconcile(queue: VerificationQueue, runtime: VerificationRuntime, chec
         await asyncio.to_thread(runtime.cleanup, check)
         await queue.cleaned(check)
         return
+    if not await queue.active(check):
+        return
     try:
         if check.state == "reserved":
             ready = await asyncio.to_thread(runtime.prepare, check)

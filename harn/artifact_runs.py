@@ -4,6 +4,7 @@ from time import time
 from uuid import uuid4
 
 from . import finalization_runs, release_runs, task_topics
+from .decline import DELETE_HINT, draining, permitted
 from .draft_runs import ASK_PENDING, questions_pending
 from .git_urls import Repository
 from .interfaces import full_sha
@@ -83,16 +84,16 @@ async def recording_targets(conn, task_id):
 
 
 async def eligible(conn, task_id):
-    return (await conn.exec_driver_sql("""
-        SELECT state IN ('IMPLEMENTED','DONE','FAILED','RELEASED','CLEANING_UP')
+    state = (await conn.exec_driver_sql("""
+        SELECT state FROM tasks WHERE id=? AND state IN ('IMPLEMENTED','DONE','FAILED','RELEASED','CLEANING_UP','DECLINED')
             AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE task_id=tasks.id
                             AND state IN ('queued','reserved','launched'))
             AND NOT EXISTS (SELECT 1 FROM verification_requests q WHERE q.task_id=tasks.id AND
                 (q.state='queued' OR EXISTS (SELECT 1 FROM verification_runs r
                     WHERE r.implementation_id=q.implementation_id AND r.state IN ('reserved','launched'))))
             AND NOT EXISTS (SELECT 1 FROM publication_batches WHERE task_id=tasks.id AND state IN ('queued','active'))
-        FROM tasks WHERE id=?
     """, (task_id,))).scalar_one_or_none()
+    return state is not None and (state != "DECLINED" or not await draining(conn, task_id))
 
 
 async def job_state(conn, task_id):
@@ -113,7 +114,7 @@ async def request(engine, incoming, *, lost_id=None):
             return
         general = incoming.thread_id == 1
         task = (await conn.exec_driver_sql("""
-            SELECT id, complete FROM task_topics WHERE chat_id=? AND thread_id>1
+            SELECT id, complete, state FROM task_topics WHERE chat_id=? AND thread_id>1
               AND ((?=1 AND id=? AND missing) OR (thread_id=? AND NOT missing))
         """, (incoming.chat_id, incoming.thread_id, lost_id, incoming.thread_id))).first()
         task_id = task.id if task else None
@@ -167,6 +168,8 @@ async def request(engine, incoming, *, lost_id=None):
                          "Local-only work will be lost and the task can no longer be retried. "
                          "Git and task history, Telegram messages, project branches and pull requests are retained. "
                          "Confirm within 10 minutes.")
+        if task and not general and reply in (PROTECTED, BUSY, ASK_PENDING) and await permitted(conn, task_id, task.state):
+            reply += " " + DELETE_HINT
         if packed:
             token = uuid4().hex
             label = "Finish release cleanup" if release_cleanup else "Delete task artifacts"
@@ -260,7 +263,8 @@ async def confirm(engine, incoming, message_id, token, check_runtime):
                 """, [(pending.task_id, position, target.repo_url, target.branch, json.dumps(target.recordings))
                       for position, target in enumerate(targets)])
         await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (pending.task_id,))
-        await conn.exec_driver_sql("UPDATE tasks SET state='CLEANING_UP' WHERE id=?", (pending.task_id,))
+        await conn.exec_driver_sql("UPDATE tasks SET state='CLEANING_UP' WHERE id=? AND state!='DECLINED'",
+                                   (pending.task_id,))
     return "Artifact cleanup queued."
 
 
@@ -307,7 +311,7 @@ async def finish(engine, task_id, failure, *, protected=False):
         await conn.exec_driver_sql("UPDATE artifact_jobs SET state=?,failure=? WHERE task_id=?",
                                    ("protected" if protected else "failed" if failure else "done", failure, task_id))
         if not failure and not protected:
-            await conn.exec_driver_sql("UPDATE tasks SET state='DONE' WHERE id=?", (task_id,))
+            await conn.exec_driver_sql("UPDATE tasks SET state='DONE' WHERE id=? AND state!='DECLINED'", (task_id,))
         _, details, links = await describe_discard(conn, task_id)
         markup = json.dumps(dict(inline_keyboard=[[dict(text=text, url=url)] for text, url in links])) if links else None
         text, markup = await task_topics.offer(conn, task_id, f"Task #{task_id}\n{details}", markup)

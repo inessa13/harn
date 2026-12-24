@@ -205,7 +205,8 @@ async def test_pending_question_blocks_review_actions_until_failure(reviewed, se
     runtime.observe.return_value = RunEvent("finished", output(thread, '{"summary":"Wrong result contract"}'))
     await process_turn(queue, runtime, run, settings)
     texts = await drain(bot, store)
-    assert texts.count(ASK_PENDING) == 3
+    assert texts.count(ASK_PENDING) == 2
+    assert any(text.startswith(ASK_PENDING) and "Use /decline" in text for text in texts)
     assert any("did not return a valid answer" in text and "Resend" in text for text in texts)
     failure = next(index for index, text in enumerate(texts) if "Question failed" in text)
     assert texts[failure + 1] == "Context window occupancy: unavailable."

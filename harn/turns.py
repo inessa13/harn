@@ -156,6 +156,8 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
         await queue.cleaned(run)
         return
 
+    if not await queue.active(run):
+        return
     event = await session_usage.observe(queue.engine, settings.workspace_root, runtime, run)
     if run.resumed_chat and event.status in ("missing", "created") and time() < run.deadline:
         if event.status == "created" or run.state == "reserved":
@@ -184,13 +186,16 @@ async def reconcile(queue: DraftQueue, runtime: RuntimeRunner, run: Run, setting
             archive = await queue.approved_archive(run)
             await asyncio.to_thread(restore_change, settings.workspace_root, run, archive)
             await queue.initialized(run)
+        if not await queue.active(run):
+            return
         await asyncio.to_thread(runtime.create, run)
 
-    if run.state == "reserved":
-        await queue.launched(run)
+    if run.state == "reserved" and not await queue.launched(run):
+        return
     expired = time() >= run.deadline
     if event.status in ("missing", "created") and not expired:
-        await session_usage.start(queue.engine, settings.workspace_root, runtime, run)
+        if await queue.active(run):
+            await session_usage.start(queue.engine, settings.workspace_root, runtime, run)
         return
     if event.status == "running" and run.thread_id and not expired:
         return

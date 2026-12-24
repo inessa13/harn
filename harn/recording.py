@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 
 from . import status
 from .config import Settings
+from .decline import work_guard
 from .git_providers import provider_for
 from .git_transport import git_environment
 from .git_urls import Repository
@@ -192,6 +193,8 @@ async def reconcile(queue: RecordingQueue, job: Recording, repo: RecordingReposi
             await queue.save_candidate(job, head, candidate, job.rebuilt or advanced)
             job = replace(job, parent_sha=head, candidate_sha=candidate, rebuilt=job.rebuilt or advanced)
         push_error = None
+        if not await queue.active(job):
+            raise RecordingError("Recording stopped because the task is no longer active.")
         try:
             await repo.push(ref, head, candidate)
         except RecordingError as exc:
@@ -216,23 +219,30 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
         job = await queue.next_recording()
         if job is None:
             return False
-        try:
-            files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
-            with TemporaryDirectory(prefix="harn-recording-") as root:
-                repo = RecordingRepository(Path(root), job.task_id, job.repo_url, files)
-                await repo.initialize()
-                sha = await reconcile(queue, job, repo)
-                link = repo.provider.commit_url(sha)
-        except (RecordingError, RevisionError, ValueError) as exc:
-            await queue.finish(job, error=str(exc))
-            log.warning("Task #%s specification recording failed: %s", job.task_id, exc)
-        except OSError:
-            error = "Could not access the temporary Git repository or run Git."
-            await queue.finish(job, error=error)
-            log.warning("Task #%s specification recording failed: %s", job.task_id, error)
-        else:
-            await queue.finish(job, commit=(sha, link))
+        with work_guard(settings.database_path, job.task_id) as acquired:
+            if not acquired or not await queue.active(job):
+                return False
+            await record_claimed(queue, job)
         return True
+
+
+async def record_claimed(queue, job):
+    try:
+        files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
+        with TemporaryDirectory(prefix="harn-recording-") as root:
+            repo = RecordingRepository(Path(root), job.task_id, job.repo_url, files)
+            await repo.initialize()
+            sha = await reconcile(queue, job, repo)
+            link = repo.provider.commit_url(sha)
+    except (RecordingError, RevisionError, ValueError) as exc:
+        await queue.finish(job, error=str(exc))
+        log.warning("Task #%s specification recording failed: %s", job.task_id, exc)
+    except OSError:
+        error = "Could not access the temporary Git repository or run Git."
+        await queue.finish(job, error=error)
+        log.warning("Task #%s specification recording failed: %s", job.task_id, error)
+    else:
+        await queue.finish(job, commit=(sha, link))
 
 
 async def run_recordings(settings: Settings, queue: RecordingQueue) -> None:

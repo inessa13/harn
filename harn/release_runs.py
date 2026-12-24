@@ -220,7 +220,7 @@ async def consume(store, message, token, confirm):
         return await consume_locked(conn, message, token, confirm)
 
 
-async def consume_locked(conn, message, token, confirm):
+async def consume_locked(conn, message, token, confirm, *, release_conflicts=False):
     row = (await conn.exec_driver_sql("""
         UPDATE release_previews SET consumed=1 WHERE token=? AND chat_id=? AND thread_id=? AND user_id=?
             AND consumed=0 RETURNING *
@@ -243,7 +243,7 @@ async def consume_locked(conn, message, token, confirm):
         return None
     await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (row.task_id,))
     if data["action"] in ("rebase", "update"):
-        await rebase_runs.begin(conn, row, project, data)
+        await rebase_runs.begin(conn, row, project, data, release_conflicts=release_conflicts)
         return row
     state = "MERGING" if data["action"] == "merge" else "MERGED"
     phase = "CONFIRMED" if state == "MERGING" else state

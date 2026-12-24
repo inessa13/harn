@@ -76,7 +76,7 @@ def paginate(contents: str, budget: int) -> list[str]:
     return pages
 
 
-def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMarkup]:
+def reader(revision, file_index: int, page: int, *, compact: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     files = snapshot_files(revision.archive, revision.sha256)
     paths = list(files)
     file_pages = [[]]
@@ -91,13 +91,14 @@ def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMar
         file_pages[-1].append((index, line))
         used += size
 
-    def action(label: str, index: int, position: int) -> InlineKeyboardButton:
-        return button(label, f"view:{revision.approval_key}:{index}:{position}")
+    def action(label: str, index: int, position: int, *, shortcut: bool = False) -> InlineKeyboardButton:
+        suffix = ":c" if shortcut else ""
+        return button(label, f"view:{revision.approval_key}:{index}:{position}{suffix}")
 
     rows = []
     if file_index == -2 and page == 0:
         text, count = "Choose a file", 1
-        rows.append([action(label, paths.index(path), 0) for label, path in
+        rows.append([action(label, paths.index(path), 0, shortcut=True) for label, path in
                      (("Proposal", "proposal.md"), ("Design", "design.md"), ("Tasks", "tasks.md")) if path in files])
         rows = [row for row in rows if row]
         rows.append([action("More", -1, 0)])
@@ -125,15 +126,15 @@ def reader(revision, file_index: int, page: int) -> tuple[str, InlineKeyboardMar
             raise RevisionError("This review page is unavailable.")
         text = path_text + "\n\n" + pages[page]
         list_page = next(i for i, entries in enumerate(file_pages) if any(index == file_index for index, _ in entries))
-        rows.append([action("Files", -1, list_page)])
+        rows.append([action("Files", -2, 0) if compact else action("Files", -1, list_page)])
     else:
         raise RevisionError("This review page is unavailable.")
 
     navigation = []
     if page:
-        navigation.append(action("Previous", file_index, page - 1))
+        navigation.append(action("Previous", file_index, page - 1, shortcut=compact))
     if page + 1 < count:
-        navigation.append(action("Next", file_index, page + 1))
+        navigation.append(action("Next", file_index, page + 1, shortcut=compact))
     if navigation:
         rows.insert(0, navigation)
     rows.append([button("Cancel", "reader:cancel")])

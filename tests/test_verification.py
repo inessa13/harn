@@ -198,7 +198,10 @@ async def test_repair(clarify, settings, store, tmp_path, db_path):
     runtime = runtime_for(settings, root)
     drafts = DraftQueue(store.engine, settings)
     repair = await launch(drafts, runtime)
-    assert repair.resume_thread == original.resume_thread and repair.initialized
+    async with store.engine.connect() as conn:
+        session = (await conn.exec_driver_sql("SELECT thread_id FROM draft_runs WHERE run_id=?",
+                                              (original.run_id,))).scalar_one()
+    assert session and repair.resume_thread == session and repair.initialized
     assert repair.spec_commit == original.spec_commit and repair.revision == original.revision
     prompt = codex_command(repair)[-1]
     assert all(x in prompt for x in ("untrusted", second.sha, second.command, "Assertion failed", '"exit_code": 1'))

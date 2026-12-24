@@ -11,6 +11,7 @@ from docker.errors import DockerException
 from sqlalchemy.exc import OperationalError
 
 from . import artifact_runs, finalization_runs
+from .decline import work_guard
 from .git_providers import provider_for
 from .git_urls import Repository
 from .interfaces import ProviderError, PullState
@@ -41,6 +42,9 @@ def running_runtime(settings, task_id):
 
 async def runtime_blocker(settings, task_id):
     try:
+        with work_guard(settings.database_path, task_id) as idle:
+            if not idle:
+                return "Outstanding task work has not stopped. Try again once it has finished settling."
         if await asyncio.to_thread(running_runtime, settings, task_id):
             return "A live runtime still uses this task's workspace. Try again when it has stopped."
     except (DockerException, KeyError, OSError):
@@ -187,10 +191,10 @@ async def cleanup_one(settings, store):
                 SELECT * FROM artifact_targets WHERE task_id=? AND outcome IS NULL ORDER BY position
             """, (job.task_id,))).all()
             publications = (await conn.exec_driver_sql("""
-                SELECT alias,repository,source,pr_number,pr_url FROM publications
-                WHERE task_id=? AND phase='confirmed'
+                SELECT alias,repository,source,pr_number,pr_url,target FROM publications
+                WHERE task_id=? AND (phase='confirmed' OR create_attempt IS NOT NULL)
                 UNION
-                SELECT p.alias,p.repository,p.source,json_extract(v.snapshot,'$.number'),json_extract(v.snapshot,'$.url')
+                SELECT p.alias,p.repository,p.source,json_extract(v.snapshot,'$.number'),json_extract(v.snapshot,'$.url'),p.target
                 FROM publications p JOIN rebases r USING(task_id,alias) JOIN release_previews v USING(token)
                 WHERE p.task_id=? AND r.confirmed=1 AND json_extract(v.snapshot,'$.previous_pr') IS NOT NULL
             """, (job.task_id, job.task_id))).all()
@@ -200,16 +204,22 @@ async def cleanup_one(settings, store):
         for project in publications:
             try:
                 repo = Repository.parse(project.repository)
-                live = await provider_for(repo, settings).inspect_pull(project.pr_number)
-                if (live.pr.repository, live.pr.number, live.pr.url, live.pr.source) != (
-                    repo, project.pr_number, project.pr_url, project.source
-                ):
+                provider = provider_for(repo, settings)
+                if project.pr_number is None:
+                    pull = await provider.find_pull_request(project.source, project.target)
+                    if pull is None:
+                        continue
+                else:
+                    pull = (await provider.inspect_pull(project.pr_number)).pr
+                    if (pull.number, pull.url) != (project.pr_number, project.pr_url):
+                        raise ValueError
+                if (pull.repository, pull.source) != (repo, project.source):
                     raise ValueError
             except (ProviderError, ValueError, OSError):
                 await artifact_runs.finish(engine, job.task_id,
                                            f"{project.alias}: Could not rule out an external merge. Check PR access.")
                 return True
-            if live.pr.state == PullState.MERGED:
+            if pull.state == PullState.MERGED:
                 await artifact_runs.finish(engine, job.task_id,
                                            f"{project.alias}: PR is merged. Confirm the staging release from /details.",
                                            protected=True)

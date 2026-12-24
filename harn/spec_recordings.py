@@ -94,6 +94,13 @@ class RecordingQueue:
             """)).first()
             return Recording(*row) if row else None
 
+    async def active(self, job: Recording) -> bool:
+        async with self.engine.connect() as conn:
+            return bool((await conn.exec_driver_sql("""
+                SELECT 1 FROM spec_recordings s JOIN tasks t ON t.id=s.task_id
+                WHERE s.task_id=? AND s.revision=? AND s.attempt=? AND t.state='RECORDING_SPEC'
+            """, (*job.key, job.attempt))).first())
+
     async def save_branch(self, job: Recording, branch: str) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("""

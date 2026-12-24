@@ -65,7 +65,7 @@ async def mark_missing(conn, chat, thread, reason="detected"):
 async def offer(conn, task_id, text, markup=None, *, token=None):
     ready = (await conn.exec_driver_sql("""
         SELECT 1 FROM task_topics WHERE id=? AND thread_id>1 AND complete AND NOT missing
-          AND state IN ('DONE','FAILED')
+          AND state IN ('DONE','FAILED','DECLINED')
     """, (task_id,))).first()
     if not ready:
         return text, markup
@@ -94,7 +94,7 @@ async def claim(store, incoming, message_id, token):
         task_id = (await conn.exec_driver_sql("""
             SELECT t.id FROM topic_buttons b JOIN task_topics t ON t.id=b.task_id
             WHERE b.token=? AND b.message_id=? AND t.chat_id=? AND t.thread_id=? AND t.thread_id>1
-              AND t.complete AND NOT t.missing AND t.state IN ('DONE','FAILED')
+              AND t.complete AND NOT t.missing AND t.state IN ('DONE','FAILED','DECLINED')
               AND NOT EXISTS (SELECT 1 FROM rollbacks r WHERE r.chat_id=t.chat_id AND r.thread_id=t.thread_id
                               AND r.state IN ('dispatching','running','unknown'))
         """, (token, message_id, incoming.chat_id, incoming.thread_id))).scalar_one_or_none()

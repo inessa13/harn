@@ -171,6 +171,12 @@ async def process(engine, runtime, run, workspace=None):
         async with engine.begin() as conn:
             await conn.exec_driver_sql("UPDATE rebase_turns SET cleaned=1 WHERE run_id=?", (run.run_id,))
         return
+    async with engine.connect() as conn:
+        active = (await conn.exec_driver_sql("""
+            SELECT 1 FROM rebase_turns WHERE run_id=? AND state IN ('reserved','launched')
+        """, (run.run_id,))).first()
+    if not active:
+        return
     try:
         event = await session_usage.observe(engine, workspace, runtime, run, "rebase")
         if event.status == "finished":
@@ -192,9 +198,11 @@ async def process(engine, runtime, run, workspace=None):
             await asyncio.to_thread(runtime.create, run)
         if run.state == "reserved":
             async with engine.begin() as conn:
-                await conn.exec_driver_sql(
-                    "UPDATE rebase_turns SET state='launched' WHERE run_id=?", (run.run_id,)
+                changed = await conn.exec_driver_sql(
+                    "UPDATE rebase_turns SET state='launched' WHERE run_id=? AND state='reserved'", (run.run_id,)
                 )
+                if not changed.rowcount:
+                    return
         if event.status in ("created", "missing"):
             await session_usage.start(engine, workspace, runtime, run, "rebase")
     except (DraftError, Blocked) as exc:

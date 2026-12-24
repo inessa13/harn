@@ -130,7 +130,7 @@ async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=Tr
     return host
 
 
-async def begin(store, settings, host, mode="b", update=8000):
+async def begin(store, settings, host, mode="b", update=8000, *, legacy=False):
     msg = replace(actor, update_id=update)
     await task_releases.callback(settings, store, msg, mode, str(host.p.selection))
     with sqlite3.connect(settings.database_path) as db:
@@ -140,6 +140,8 @@ async def begin(store, settings, host, mode="b", update=8000):
         button = json.loads(buttons)["inline_keyboard"][0][0]
     token = button["callback_data"].split(":")[-1]
     action = button["callback_data"].split(":")[1]
+    if legacy and action == "v":
+        action = "z"
     if mode == "b":
         assert "Use Release when ready to merge and deploy." in text
         assert button["text"] in {"Confirm rebase", "Resolve conflicts", "Cancel"}
@@ -240,7 +242,7 @@ async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store
     host.ready = True
     await rebases.poll(settings, store)
     assert not host.merges
-    if mode == "s" and not conflict:
+    if mode == "s":
         assert (await status(store, key)).phase == "UPDATED"
     host.destination = host.master
     await rebases.poll(settings, store)
@@ -256,7 +258,7 @@ async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store
         assert await begin(store, settings, host, "b", 8001) is None
         await rebases.poll(settings, store)
         assert not await VerificationQueue(store.engine).next_run(int(time()), 600)
-    if mode == "b" or conflict:
+    if mode == "b":
         await task_releases.check_releases(settings, store)
         assert not host.merges and not host.deployments
         await begin(store, settings, host, "s", 8002)
@@ -304,11 +306,13 @@ async def test_questions(store, settings, tmp_path, monkeypatch, open_store, bot
         run = await turn(store, settings, question if i == 0 else resolution)
         assert run.resume_thread and run.model == initial.model and run.input.count('"answer":') == i + 1
     await rebases.poll(settings, store)
-    await verify(store)
+    check = await verify(store)
     for _ in range(3):
         await rebases.poll(settings, store)
     assert len(host.pushes) == 1 and not host.merges and not host.deployments
     assert (await status(store, key)).confirmed
+    await task_releases.check_releases(settings, await open_store())
+    assert host.merges == [check.sha] and host.deployments == ["f" * 40]
     with sqlite3.connect(settings.database_path) as db:
         assert db.execute("SELECT count(*) FROM rebase_turns WHERE actor=8").fetchone()[0] == 2
 
@@ -576,7 +580,7 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     assert not await release_runs.pending(store, actor, confirm.callback_data[6:])
     while await deliver_one(bot, store):
         pass
-    key = await begin(store, settings, host, "s")
+    key = await begin(store, settings, host, "s", legacy=True)
     bot.send_message.return_value = event(803).message
     await deliver_one(bot, store)
     await rebases.poll(settings, store)
@@ -804,10 +808,10 @@ async def test_new_pr_same_verified_head(store, settings, tmp_path, monkeypatch,
     assert not host.pushes and host.merges == ([source] if mode == "s" else [])
 
 
-async def test_external_replay_conflict_requires_new_consent(store, settings, tmp_path, monkeypatch, open_store):
+async def test_legacy_resolution_requires_release_consent(store, settings, tmp_path, monkeypatch, open_store):
     host = await setup(store, settings, tmp_path, monkeypatch)
     source = external_push(tmp_path, host, current=False)
-    token = await begin(store, settings, host, "s")
+    token = await begin(store, settings, host, "s", legacy=True)
     await rebases.poll(settings, store)
     assert (await status(store, token)).phase == "RESOLVING"
     await turn(store, settings, resolution)
@@ -824,6 +828,24 @@ async def test_external_replay_conflict_requires_new_consent(store, settings, tm
     await begin(store, settings, host, "s", 8001)
     await task_releases.check_releases(settings, store)
     assert host.merges == [check.sha]
+
+
+@pytest.mark.parametrize("mode", ["b", "s"])
+async def test_decline_during_standalone_rebase_but_not_release(store, settings, tmp_path, monkeypatch, mode):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    key = await begin(store, settings, host, mode)
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "RESOLVING"
+    await handle_update(event(9700, "/decline", thread_id=TOPIC), settings, store)
+    task = await store.task(-42, TOPIC)
+    if mode == "s":
+        assert task.state == "IMPLEMENTED" and (await status(store, key)).phase == "RESOLVING"
+    else:
+        assert task.state == "DECLINED" and (await status(store, key)).phase == "CANCELLED"
+        assert not await rebase_agent.next_turn(store.engine, int(time()), 600)
+        await rebases.poll(settings, store)
+        assert (await status(store, key)).cleaned
+    assert not host.pushes and not host.merges and not host.deployments
 
 
 async def test_external_push_unknown_keeps_pinned_pr(store, settings, tmp_path, monkeypatch, open_store):

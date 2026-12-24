@@ -23,14 +23,13 @@ COMMANDS = [
     Command(command="notes", description="Toggle notes mode in this dedicated topic"),
     Command(command="ask", description="Exit a pre-draft conversation or toggle review questions"),
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
+    Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
     Command(command="releases", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "repos: api\nVerify the API response"
-HELP = ("\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
-        + "\n\nAfter registering a task, choose Draft specification, Explore first, or Ask. "
-          "Send ordinary messages in Explore or Ask. Use /ask to return to the choices.")
+HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
 TOPIC_HINT = "Open the task's dedicated topic to use this command."
 CHAT_HINT = "Use /status to see this task or /help for available commands."
 REPOS_USAGE = "Usage: /repos [positive page number], for example /repos 2."
