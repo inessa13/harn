@@ -10,7 +10,7 @@ from harn import preparation
 from harn.catalog import CatalogUnavailable, load_catalog
 from harn.git_urls import git_remote_url
 from harn.telegram import deliver_one, handle_update
-from tests.fixtures import CATALOG, GIT_URLS, event
+from tests.fixtures import CATALOG, GIT_URLS, event, select_draft
 
 
 def git(repo, *args):
@@ -196,6 +196,7 @@ async def test_intake_and_preparation_refresh_independently(remote, settings, st
             publish(remote, entries[0])
 
     monkeypatch.setattr(preparation, "prepare_checkout", prepare_checkout)
+    await select_draft(store, 10)
     assert await preparation.prepare_one(settings, store)
     assert (await store.task(-42, 10)).state == "SPEC_DRAFTING"
     bases = await store.project_bases(task.id)

@@ -9,8 +9,9 @@ from aiogram.methods import SendMessage
 
 from harn.commands import task_details
 from harn.draft_runs import DraftQueue
-from harn.telegram import deliver_one, handle_update
+from harn.telegram import deliver_one
 from tests.fixtures import event
+from tests.fixtures import handle_draft_update as handle_update
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]

@@ -29,7 +29,7 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
-from . import artifact_runs, release_controls, release_runs, releases, status, task_releases, task_topics, topic_titles
+from . import artifact_runs, release_controls, release_runs, releases, start_modes, status, task_releases, task_topics, topic_titles
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .cleanup import PERMISSION, can_delete
@@ -155,7 +155,7 @@ async def handle_command(
         await topic_titles.request_status(store, incoming)
         return
     elif incoming.thread_id == 1:
-        reply = ("Use /ask in the dedicated task topic while its draft awaits approval." if command == "ask"
+        reply = ("Use /ask in a dedicated task topic to leave Explore or Ask, or to ask about a draft awaiting approval." if command == "ask"
                  else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
     elif command == "notes":
         await store.toggle_notes(incoming)
@@ -176,6 +176,8 @@ async def handle_command(
             reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
         elif command == "status":
             reply = f"Task #{task.id} · {task.state}"
+            if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
+                reply += " · waiting for start selection"
             if task.artifact_state:
                 reply += f"\nArtifact cleanup: {task.artifact_state}."
         else:
@@ -319,7 +321,21 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
         if (isinstance(message, Message) and message.chat.is_forum and message.chat.id == settings.chat_id
                 and not query.from_user.is_bot and query.from_user.id in settings.allowed_user_ids):
             dedicated = message.is_topic_message and (message.message_thread_id or 0) > 1
-            if data.startswith("clear:"):
+            if dedicated and data.startswith("start:"):
+                parts = data.split(":")
+                incoming = IncomingMessage(update.update_id, message.chat.id,
+                                           message.message_thread_id, query.from_user.id, "")
+                if len(parts) == 3 and await store.select_start(incoming, parts[1], parts[2]):
+                    response = "Start mode selected."
+                    if client:
+                        try:
+                            await client.edit_message_reply_markup(chat_id=message.chat.id, message_id=message.message_id,
+                                                                   reply_markup=None)
+                        except TelegramAPIError as exc:
+                            log.info("Could not remove start buttons for update_id=%s (%s)", update.update_id, type(exc).__name__)
+                else:
+                    response = "This choice is no longer available or a conversation turn is pending."
+            elif data.startswith("clear:"):
                 try:
                     _, prompt_id, action = data.split(":")
                     incoming = IncomingMessage(update.update_id, message.chat.id,

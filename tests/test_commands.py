@@ -9,10 +9,10 @@ from aiogram.methods import SendMessage
 
 from harn import topic_titles
 from harn.catalog import CatalogUnavailable
-from harn.commands import CHAT_HINT, EXAMPLE, REPOS_USAGE
+from harn.commands import EXAMPLE, REPOS_USAGE
 from harn.storage import ExecutionFailure
 from harn.telegram import deliver_one, edit_title, handle_update, register_menu
-from tests.fixtures import event
+from tests.fixtures import event, select_draft
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("catalog")]
@@ -91,7 +91,9 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
         await deliver_one(bot, store)
         help_text = bot.send_message.await_args.kwargs["text"]
-        assert help_text == "\n".join(f"/{item.command} — {item.description}" for item in menu)
+        menu_help, start_help = help_text.split("\n\n", 1)
+        assert menu_help == "\n".join(f"/{item.command} — {item.description}" for item in menu)
+        assert "Draft specification, Explore first, or Ask" in start_help
 
 
 async def test_catalog_pages_and_errors(settings, store, bot, catalog):
@@ -134,16 +136,16 @@ async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_
     original = await store.task(-42, 10)
     await handle_update(event(2, "repos: ui\nOther"), settings, store)
     await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered."
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered. How would you like to start?"
     catalog.side_effect = AssertionError("Unexpected catalog read")
     await store.engine.dispose()
     store = await open_store()
     await handle_update(event(3, "тест", thread_id=None, is_topic=False), settings, store)
     assert not await deliver_one(bot, store)
     for number, (command, thread, expected) in enumerate([
-        ("тест", 10, CHAT_HINT), ("тест", 11, "Start the first line"),
+        ("тест", 10, "Choose Draft specification, Explore first, or Ask."), ("тест", 11, "Start the first line"),
         ("repos: api", 10, "Add a task description"), ("Repos:\nTest", 10, "Enter a project alias"),
-        ("/status", 10, "Task #1 · NEW"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
+        ("/status", 10, "Task #1 · NEW · waiting for start selection"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
         ("/status", 11, EXAMPLE), ("/details", 11, EXAMPLE),
         ("/status", None, "In-progress tasks: 1"), ("/details", None, "dedicated topic"),
     ], 4):
@@ -201,6 +203,7 @@ async def test_details_follow_state_across_retry_and_restart(settings, store, op
 
     await handle_update(event(1), settings, store)
     await deliver_one(bot, store)
+    await select_draft(store, 10)
     job = await store.claim_preparation()
     await store.finish_preparation(job, ExecutionFailure("PREPARING", "First failure", "api"))
     assert "Reason: First failure" in await details(2)
@@ -234,7 +237,7 @@ async def test_long_details_queued_in_full_across_restart(settings, store, open_
     update = event(2, "/details")
     await handle_update(update, settings, store)
     snapshot = (await store.next_reply(0)).text
-    assert len(snapshot) > 4096 and snapshot.endswith(description)
+    assert len(snapshot) > 4096 and f"Description:\n{description}\n" in snapshot
     bot.send_document.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text="x"), "offline")
     with patch("harn.telegram.time", return_value=100):
         await deliver_one(bot, store)

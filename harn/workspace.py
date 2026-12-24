@@ -33,6 +33,7 @@ def task_directory(workspace_root: Path, task_id: int) -> Path:
     workspace_root.mkdir(parents=True, exist_ok=True)
     root = directory(workspace_root / str(task_id))
     directory(root / "repos")
+    directory(root / ".codex")
     staging = directory(root / ".harn-staging")
     owner = staging / ".harn-owned"
     if not owner.exists():

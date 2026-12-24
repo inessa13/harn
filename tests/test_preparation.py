@@ -15,9 +15,10 @@ from harn import git_transport, preparation, workspace
 from harn.catalog import load_catalog
 from harn.preparation import prepare_one, project_settings
 from harn.storage import ExecutionFailure
-from harn.telegram import deliver_one, handle_update
+from harn.telegram import deliver_one
 from harn.workspace import WorkspaceError, repository_identity
 from tests.fixtures import CATALOG, GIT_URLS, event
+from tests.fixtures import handle_draft_update as handle_update
 
 
 def git(repo, *args):
@@ -332,7 +333,7 @@ esac
     monkeypatch.setenv("TEST_SSH_ERROR", f"{stderr}\n{marker}")
     await handle_update(event(1, "repos: ui\nPrepare UI"), settings, store)
     assert await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered."
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 registered. How would you like to start?"
     assert await prepare_one(settings, store)
     reason = f"git ls-remote (SSH) git@ssh.bitbucket.org:example/ui.git HEAD. {cause}"
     task = await store.task(-42, 10)
@@ -550,7 +551,7 @@ async def test_retry_from_two_members_and_replay(settings, store, bot, projects,
     with sqlite3.connect(db_path) as db:
         replies = db.execute("SELECT reply FROM processed_updates WHERE update_id IN (11,12)").fetchall()
     assert sorted(reply[0] for reply in replies) == [
-        "Resuming preparation for task #1.", "Task #1 is PREPARING. Use /retry after a preparation, drafting, recording, implementation, verification or publication failure."
+        "Resuming preparation for task #1.", "Task #1 is PREPARING. Use /retry after a preparation, exploration, drafting, recording, implementation, verification or publication failure."
     ]
     await store.engine.dispose()
     store = await open_store()
