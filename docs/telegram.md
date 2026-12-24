@@ -14,7 +14,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
 | `/retry` | Task's dedicated topic | Resume failed preparation, exploration, drafting, specification recording, implementation, verification or publication. It does not bypass the start chooser. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next Codex reservation uses the new choice, including Explore and Ask turns. |
-| `/usage` | Registered task topic or General | Show all-time, current UTC month and current UTC day token usage and estimated cost. |
+| `/usage` | Registered task topic or General | Show lifetime totals and Codex sessions for a task, or lifetime, month and day totals in General. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic | Leave pre-draft Explore or Ask and show the start choices again. During draft review, toggle questions about the saved revision instead. |
@@ -54,7 +54,9 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Explore, pre-draft Ask and review questions all count toward the task. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
 
-The all-time heading counts calendar days since service accounting began, including idle days. The month and day use UTC boundaries. Each section shows requests, input with cached tokens, output and estimated cost. Token totals use rounded `k` or `M` labels when applicable; USD estimates are rounded to cents after summing.
+Task topics show one all-time total and the number of distinct Codex sessions, with the latest context occupancy for each. Resuming a session does not count twice. Rebase and spec repair count, and active sessions do not have to finish before they appear. An unavailable reading is not zero; some history from before session tracking may be missing. A long session list continues in later messages.
+
+In General the all-time heading counts calendar days since service accounting began, including idle days. The month and day use UTC boundaries. Both report scopes show requests, input with cached tokens, output and estimated cost. Token totals use rounded `k` or `M` labels when applicable; USD estimates are rounded to cents after summing.
 
 The report counts requests without a task separately. Only General includes their tokens and costs. Available token counts still contribute when rates or other counts are missing. The report lists excluded requests and missing counts by category. A request may have several gaps. Requests still in progress can appear as gaps until the proxy receives their final metrics.
 
@@ -70,7 +72,7 @@ Each General `/status` rechecks the titles of all registered topics with unfinis
 
 ## Delete task artifacts
 
-Released tasks normally clean up automatically. Use `/delete` to inspect or retry [release cleanup](releases.md#finalize-a-task-release), including for a task fully released before the upgrade. A partially released task retains its shared change and workspace until every published change is released. Active or unresolved releases cannot be discarded.
+Released tasks normally clean up automatically. Harn updates the full-release announcement in place and posts a current replacement if that message is deleted. Use `/delete` to inspect or retry [release cleanup](releases.md#finalize-a-task-release), including for a task fully released before the upgrade. A partially released task retains its shared change and workspace until every published change is released. Active or unresolved releases cannot be discarded.
 
 If OpenSpec rejects a sync or archive in a way that canonical spec edits can resolve, the first failure report and `/details` offer **Repair specs with Codex**. An allowlisted member can start it in the original task topic. If Codex asks a question, use Telegram **Reply** on the current prompt; the first eligible answer resumes that repair. Ordinary messages do not advance it. The requester can cancel before publication. A validated repair resumes cleanup automatically; otherwise `/details` reports the blocker and next action.
 

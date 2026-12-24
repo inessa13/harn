@@ -18,7 +18,7 @@ COMMANDS = [
     Command(command="details", description="Show this topic's task details"),
     Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
-    Command(command="usage", description="Show token usage and estimated cost for this task or the whole service in General"),
+    Command(command="usage", description="Show task totals and Codex sessions, or service usage in General"),
     Command(command="clearchat", description="Confirm clearing recent tracked messages in this topic"),
     Command(command="notes", description="Toggle notes mode in this dedicated topic"),
     Command(command="ask", description="Exit a pre-draft conversation or toggle review questions"),

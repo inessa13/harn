@@ -69,7 +69,10 @@ async def test_usage_includes_resumed_ask_turn(reviewed, settings, store, bot, t
     assert "Task #2" in task and "Service" in general
     for report in (task, general):
         assert "Input tokens: 20 (cached: 2)" in report and "Output tokens: 3" in report
-        assert report.count("Estimated cost: 0.00$") == 3
+    assert task.count("Estimated cost: 0.00$") == 1
+    assert "Codex sessions:" in task
+    assert general.count("Estimated cost: 0.00$") == 3
+    assert "Codex sessions:" not in general
 
 
 @pytest.mark.asyncio
@@ -139,10 +142,13 @@ def test_usage_calendar_and_rounding(tmp_path):
               (1, 999950, 999, 5, 0, "2026-11-30 23:59:59"),
               (2, 1050, 0, 1000, 0, "2026-12-02 00:00:00")])
     now = datetime(2026, 12, 2, tzinfo=UTC)
-    _, lifetime, month, today = usage.report(path, 1, now=now).split("\n\n")
-    assert lifetime.startswith("All time (5 days)\nRequests: 2")
-    assert month == ("This month (UTC)\nRequests: 1\nInput tokens: 270.1k (cached: 223.9k)\n"
-                     "Output tokens: 1.2k\nEstimated cost: 0.13$")
-    assert "Requests: 0" in today and "Estimated cost: 0.00$" in today
-    assert "Today (UTC)\nRequests: 1\nInput tokens: 1.1k (cached: 0)" in usage.report(path, None, now=now)
+    _, lifetime = usage.report(path, 1, now=now).split("\n\n")
+    assert lifetime.startswith("All time\nRequests: 2")
+    assert "Estimated cost: 0.13$" in lifetime
+    assert "All time\nRequests: 0\nInput tokens: 0 (cached: 0)" in usage.report(path, 3, now=now)
+    general = usage.report(path, None, now=now)
+    assert "All time (5 days)\nRequests: 3" in general
+    assert "This month (UTC)\nRequests: 2" in general
+    assert "Today (UTC)\nRequests: 1\nInput tokens: 1.1k (cached: 0)" in general
+    assert "Today (UTC)\nRequests: 0" in usage.report(path, None, now=datetime(2026, 12, 3, tzinfo=UTC))
     assert [usage.compact(count) for count in (999, 1000, 999949, 999950)] == ["999", "1.0k", "999.9k", "1.0M"]

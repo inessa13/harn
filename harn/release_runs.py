@@ -337,16 +337,11 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 text += "\n" + reason
             if services:
                 text += "\n\n" + progress(services)
-            if state == "RELEASED" and any(project.alias == row.alias for project in services):
-                text += "\nRelease cleanup: merged branch check queued."
             await conn.exec_driver_sql("""
                 INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
             """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url)))
             if state == "RELEASED" and services and all(p.state == "RELEASED" and not p.broken for p in services):
                 await conn.exec_driver_sql("UPDATE tasks SET state='RELEASED' WHERE id=? AND state='IMPLEMENTED'",
                                            (row.task_id,))
-                await conn.exec_driver_sql("""
-                    INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
-                """, (f"full:{row.task_id}", row.task_id, f"✅ Task #{row.task_id} · RELEASED to staging.\n"
-                      "Release cleanup: spec sync, archive and workspace cleanup queued."))
+                await finalization_runs.announce(conn, row.task_id)
         return row

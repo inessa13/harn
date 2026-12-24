@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from docker.types import Mount
 
-from . import rebase_runs
+from . import rebase_runs, session_usage
 from .draft_runs import DraftError, effective_model
 from .interfaces import Blocked
 from .rebase_git import directory
@@ -164,14 +164,15 @@ async def finish(engine, run, thread=None, data=None, error=None):
             await rebase_runs.move(conn, row, "RESOLVED", session=thread)
 
 
-async def process(engine, runtime, run):
+async def process(engine, runtime, run, workspace=None):
     if run.state == "finished":
+        await session_usage.observe(engine, workspace, runtime, run, "rebase", closing=True)
         await asyncio.to_thread(runtime.cleanup, run)
         async with engine.begin() as conn:
             await conn.exec_driver_sql("UPDATE rebase_turns SET cleaned=1 WHERE run_id=?", (run.run_id,))
         return
     try:
-        event = await asyncio.to_thread(runtime.observe, run)
+        event = await session_usage.observe(engine, workspace, runtime, run, "rebase")
         if event.status == "finished":
             if event.failure:
                 raise DraftError(event.failure)
@@ -195,6 +196,6 @@ async def process(engine, runtime, run):
                     "UPDATE rebase_turns SET state='launched' WHERE run_id=?", (run.run_id,)
                 )
         if event.status in ("created", "missing"):
-            await asyncio.to_thread(runtime.start, run)
+            await session_usage.start(engine, workspace, runtime, run, "rebase")
     except (DraftError, Blocked) as exc:
         await finish(engine, run, error=str(exc))

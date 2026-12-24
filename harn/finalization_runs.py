@@ -24,6 +24,75 @@ async def migrate(conn):
     """)
 
 
+    await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS cleanup_announcements (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), message_id INTEGER, delete_token TEXT NOT NULL,
+            generation INTEGER NOT NULL DEFAULT 1, next_attempt_at INTEGER DEFAULT 0
+        )
+    """)
+
+
+async def recover_announcements(conn):
+    await conn.exec_driver_sql("""
+        INSERT OR IGNORE INTO cleanup_announcements(task_id,delete_token)
+        SELECT t.id,lower(hex(randomblob(16))) FROM tasks t
+        WHERE EXISTS (SELECT 1 FROM finalization_steps WHERE task_id=t.id AND step='workspace')
+        AND (t.state IN ('RELEASED','CLEANING_UP') OR EXISTS (
+            SELECT 1 FROM release_events WHERE task_id=t.id AND event_key='full:'||t.id
+            AND next_attempt_at IS NOT NULL))
+    """)
+    await conn.exec_driver_sql("""
+        UPDATE release_events SET next_attempt_at=NULL WHERE next_attempt_at IS NOT NULL
+        AND (event_key='full:'||task_id OR (event_key LIKE 'finalization:%' AND (
+            reply NOT LIKE '%Release cleanup: blocked.%' OR EXISTS (
+                SELECT 1 FROM finalization_steps WHERE task_id=release_events.task_id AND step='workspace'))))
+    """)
+
+
+async def announce(conn, task_id):
+    await conn.exec_driver_sql("""
+        INSERT INTO cleanup_announcements(task_id,delete_token)
+        SELECT ?,lower(hex(randomblob(16))) WHERE EXISTS (
+            SELECT 1 FROM finalization_steps WHERE task_id=? AND step='workspace')
+        ON CONFLICT(task_id) DO UPDATE SET generation=generation+1,
+            next_attempt_at=COALESCE(next_attempt_at,0)
+    """, (task_id, task_id))
+    await conn.exec_driver_sql("""
+        UPDATE release_events SET next_attempt_at=NULL WHERE task_id=? AND event_key LIKE 'early-cleanup-blocker:%'
+            AND EXISTS (SELECT 1 FROM cleanup_announcements WHERE task_id=?)
+    """, (task_id, task_id))
+
+
+async def announcement(conn, task_id):
+    record = (await conn.exec_driver_sql("SELECT * FROM cleanup_announcements WHERE task_id=?", (task_id,))).one()
+    outcome, report = await describe(conn, task_id)
+    links = []
+    for project in await conn.exec_driver_sql("""
+        SELECT a.alias,a.run_url,json_extract(s.binding,'$.pr_url') AS pr_url
+        FROM finalization_steps s JOIN release_attempts a ON a.id=json_extract(s.binding,'$.attempt_id')
+        WHERE s.task_id=? AND s.kind='branch' ORDER BY a.alias
+    """, (task_id,)):
+        buttons = [{"text": f"{project.alias} · {label}", "url": url}
+                   for label, url in (("Pull request", project.pr_url), ("View deployment", project.run_url)) if url]
+        if buttons:
+            links.append(buttons)
+    detail = (await conn.exec_driver_sql("""
+        SELECT detail FROM finalization_steps WHERE task_id=? AND step='spec' AND state='done'
+    """, (task_id,))).scalar_one_or_none() or ""
+    prefix, _, archive_url = detail.partition(": ")
+    if prefix.endswith("specs synced and change archived") or prefix == "Specs synced and change archived":
+        if archive_url.startswith("https://") and len(archive_url.split()) == 1:
+            links.append([{"text": "View archived change", "url": archive_url}])
+    markup = json.dumps({"inline_keyboard": links}) if links else None
+    _, controls = await spec_repair_runs.describe(conn, task_id, markup)
+    text = f"✅ Task #{task_id} · RELEASED to staging.\n{report or 'Release cleanup: pending.'}"
+    if len(text.encode("utf-16-le")) > 8000:
+        text = (f"✅ Task #{task_id} · RELEASED to staging.\nRelease cleanup: {outcome}.\n"
+                "See /details for individual steps and recovery actions.")
+    text, markup = await task_topics.offer(conn, task_id, text, controls or markup, token=record.delete_token)
+    return record.generation, text, markup
+
+
 async def protects_change(conn, task_id):
     return (await conn.exec_driver_sql("""
         SELECT EXISTS (SELECT 1 FROM release_attempts WHERE task_id=? AND
@@ -73,6 +142,7 @@ async def retry(conn, task_id):
             AND r.state IN ('preparing','running','waiting','ready','publishing')))
     """, (task_id,))
     repair = await spec_repair_runs.latest(conn, task_id)
+    await announce(conn, task_id)
     if repair and repair.state in spec_repair_runs.ACTIVE:
         return f"Task #{task_id} spec repair is active. See /details for progress; no competing spec retry was started."
     state, _ = await describe(conn, task_id)
@@ -116,28 +186,28 @@ async def checkpoint(conn, row, parent, candidate):
     """, (parent, candidate, row.task_id, row.step))
 
 
-async def finish(conn, row, detail, *, failed=False, retryable=False, repair_token=None):
+async def finish(conn, row, detail, *, failed=False, retryable=False):
     attempts = row.attempts + 1
     state = "done" if not failed else "queued" if retryable and attempts < 5 else "blocked"
     await conn.exec_driver_sql("""
         UPDATE finalization_steps SET state=?,attempts=?,next_at=?,detail=? WHERE task_id=? AND step=?
     """, (state, attempts, int(time()) + 5 * 2**attempts if state == "queued" else 0,
           detail if state != "queued" else f"Retry pending: {detail}", row.task_id, row.step))
-    if state != "queued":
-        outcome, report = await describe(conn, row.task_id)
+    outcome, report = await describe(conn, row.task_id)
+    full = (await conn.exec_driver_sql("SELECT 1 FROM finalization_steps WHERE task_id=? AND step='workspace'",
+                                      (row.task_id,))).first()
+    if full:
         if outcome == "complete":
             await conn.exec_driver_sql("UPDATE tasks SET state='DONE' WHERE id=? AND state IN ('RELEASED','CLEANING_UP')",
                                        (row.task_id,))
-        markup = spec_repair_runs.keyboard(repair_token) if repair_token else None
-        if repair_token:
-            report += "\nUse the button to start a scoped Codex repair."
-        text, markup = await task_topics.offer(conn, row.task_id, f"Task #{row.task_id}\n{report}", markup)
+        await announce(conn, row.task_id)
         if outcome in ("complete", "blocked"):
             await task_topics.finish_receipt(conn, row.task_id, outcome)
-        key = sha256(f"{row.step}:{state}:{detail}{':' + repair_token if repair_token else ''}".encode()).hexdigest()
+    elif state == "blocked":
+        key = sha256(f"{row.step}:{state}:{detail}".encode()).hexdigest()
         await conn.exec_driver_sql("""
-            INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
-        """, (f"finalization:{row.task_id}:{key}", row.task_id, text, markup))
+            INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
+        """, (f"early-cleanup-blocker:{row.task_id}:{key}", row.task_id, f"Task #{row.task_id}\n{report}"))
 
 
 async def approved_recording(conn, task_id, implementation, approval):

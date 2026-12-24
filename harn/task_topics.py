@@ -62,7 +62,7 @@ async def mark_missing(conn, chat, thread, reason="detected"):
     """, (chat, thread))
 
 
-async def offer(conn, task_id, text, markup=None):
+async def offer(conn, task_id, text, markup=None, *, token=None):
     ready = (await conn.exec_driver_sql("""
         SELECT 1 FROM task_topics WHERE id=? AND thread_id>1 AND complete AND NOT missing
           AND state IN ('DONE','FAILED')
@@ -70,7 +70,7 @@ async def offer(conn, task_id, text, markup=None):
     if not ready:
         return text, markup
     keyboard = json.loads(markup) if markup else {"inline_keyboard": []}
-    keyboard["inline_keyboard"].append([{"text": "🗑 Delete topic", "callback_data": DELETE_PREFIX + uuid4().hex}])
+    keyboard["inline_keyboard"].append([{"text": "🗑 Delete topic", "callback_data": DELETE_PREFIX + (token or uuid4().hex)}])
     return f"{text}\n\n{WARNING}", json.dumps(keyboard)
 
 

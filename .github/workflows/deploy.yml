@@ -12,6 +12,7 @@ permissions:
   contents: read
   deployments: write
   id-token: write
+  pull-requests: read
 
 concurrency:
   group: harn-staging
@@ -93,7 +94,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.resolve.outputs.sha }}
         run: |
-          title=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA" --jq '.commit.message | split("\n")[0] | .[0:120]')
+          title=$(python3 scripts/deployment_description.py)
           id=$(gh api "repos/$GITHUB_REPOSITORY/deployments" -f ref="$SHA" -f environment=staging \
             -f description="$title" -F auto_merge=false -F 'required_contexts[]' -F production_environment=false --jq .id)
           [[ $id =~ ^[0-9]+$ ]]

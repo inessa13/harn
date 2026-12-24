@@ -29,7 +29,7 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
-from . import (artifact_runs, release_controls, release_runs, releases, spec_repair_runs, start_modes, status,
+from . import (artifact_runs, release_controls, release_runs, releases, session_usage, spec_repair_runs, start_modes, status,
                task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
@@ -138,6 +138,11 @@ async def handle_command(
                     reply = await response.text()
         except (ClientError, TimeoutError):
             reply = "Usage is temporarily unavailable. Try /usage again later."
+        if "task_id" in params:
+            lines = await session_usage.report(store.engine, settings.workspace_root, task.id)
+            pages = session_usage.pages(task.id, reply, lines, TEXT_LIMIT)
+            await store.queue_usage(incoming, pages)
+            return
     elif command == "model":
         model = await store.forum_model(incoming.chat_id, settings)
         markup = None
@@ -526,6 +531,19 @@ class TelegramNotifier:
         bot, store = self.bot, self.store
         text = display_commits(reply.text)
         try:
+            if reply.source == "release_cleanup" and reply.reply_to is not None:
+                keyboard = InlineKeyboardMarkup.model_validate_json(reply.markup) if reply.markup else None
+                try:
+                    await bot.edit_message_text(chat_id=reply.chat_id, message_id=reply.reply_to, text=text,
+                                                reply_markup=keyboard)
+                except TelegramBadRequest as exc:
+                    reason = exc.message.lower().removeprefix("bad request: ").strip()
+                    if reason == "message to edit not found":
+                        await store.replace_cleanup_message(reply)
+                        return Delivery(retry_after=0)
+                    if not reason.startswith("message is not modified"):
+                        raise
+                return Delivery(reply.reply_to, 0)
             if reply.source == "close_reader":
                 try:
                     await bot.delete_message(chat_id=reply.chat_id, message_id=reply.reply_to)

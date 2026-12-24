@@ -220,7 +220,7 @@ class DockerTurn:
         if container is None:
             return RunEvent("missing")
         status = container.status
-        if status == "created" or (status == "running" and (run.thread_id or isinstance(run, spec_repair_agent.Turn))):
+        if status == "created" or (status == "running" and (run.thread_id or run.resume_thread)):
             return RunEvent(status)
         output = container.logs(stderr=False)
         if status not in {"exited", "dead"}:
@@ -296,9 +296,9 @@ async def schedule(settings: Settings, queue: DraftQueue) -> None:
                         client = await asyncio.to_thread(docker.from_env)
                     runner = RuntimeRunner(client, settings)
                     if isinstance(run, spec_repair_agent.Turn):
-                        await spec_repair_agent.process(queue.engine, DockerTurn(runner), run)
+                        await spec_repair_agent.process(queue.engine, DockerTurn(runner), run, settings.workspace_root)
                     elif isinstance(run, rebase_agent.Turn):
-                        await rebase_agent.process(queue.engine, DockerTurn(runner), run)
+                        await rebase_agent.process(queue.engine, DockerTurn(runner), run, settings.workspace_root)
                     else:
                         await process_run(queue, runner, run)
             except (OperationalError, DockerException, RequestException) as exc:
