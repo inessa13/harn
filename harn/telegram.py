@@ -29,8 +29,8 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
-from . import (artifact_runs, release_controls, release_runs, releases, session_usage, spec_repair_runs, start_modes, status,
-               task_releases, task_topics, topic_titles)
+from . import (artifact_runs, decline, release_controls, release_runs, releases, session_usage, spec_repair_runs,
+               start_modes, status, task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
 from .cleanup import PERMISSION, can_delete
@@ -162,7 +162,7 @@ async def handle_command(
         return
     elif incoming.thread_id == 1:
         reply = ("Use /ask in a dedicated task topic to leave Explore or Ask, or to ask about a draft awaiting approval." if command == "ask"
-                 else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete"} else TOPIC_HINT)
+                 else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete", "decline"} else TOPIC_HINT)
     elif command == "notes":
         await store.toggle_notes(incoming)
         return
@@ -173,8 +173,15 @@ async def handle_command(
         await store.retry_task(incoming, f"Register a task in this topic with a message like this:\n{EXAMPLE}", settings)
         return
     elif command == "delete":
-        await artifact_runs.request(store.engine, incoming)
-        return
+        if not arguments:
+            await artifact_runs.request(store.engine, incoming)
+            return
+        reply = "Usage: /delete"
+    elif command == "decline":
+        if not arguments:
+            await decline.stop(store, incoming)
+            return
+        reply = "Usage: /decline"
     else:
         task = await store.task(incoming.chat_id, incoming.thread_id,
                                 settings=settings if command == "details" else None)
@@ -189,6 +196,12 @@ async def handle_command(
         else:
             reply = task_details(task)
             markup = release_runs.markup([], spec_url=task.spec_url, artifact_links=task.artifact_links or ())
+        if task and task.state == "DECLINED":
+            async with store.engine.connect() as conn:
+                pending_stop = await decline.draining(conn, task.id)
+            with decline.work_guard(settings.database_path, task.id) as idle:
+                if pending_stop or not idle:
+                    reply += "\nStopping outstanding work; artifact cleanup must wait."
         if task and task.state in {"IMPLEMENTED", "RELEASED", "CLEANING_UP", "DONE"}:
             async with store.engine.connect() as conn:
                 services = await release_runs.published(conn, task.id)
@@ -249,15 +262,18 @@ async def handle_command(
 async def show_revision(client: Bot, store: Store, message: Message, data: str) -> None:
     action, key, *position = data.split(":")
     opening = action == "read"
+    compact = not opening and position[-1:] == ["c"]
     try:
-        file_index, page = (-2, 0) if opening else map(int, position)
+        file_index, page = (-2, 0) if opening else map(int, position[:-1] if compact else position)
+        if compact and file_index < 0:
+            raise ValueError
     except ValueError:
         raise RevisionError("This review page is unavailable.") from None
     saved = await store.read_revision(message.chat.id, message.message_thread_id, message.message_id, key,
                                       opening=opening)
     if saved is None or binding(saved.run_id, saved.revision, saved.sha256) != key:
         raise RevisionError("This review page is unavailable.")
-    text, keyboard = reader(saved, file_index, page)
+    text, keyboard = reader(saved, file_index, page, compact=compact)
     payload = {"chat_id": message.chat.id, "text": text, "reply_markup": keyboard,
                "link_preview_options": LinkPreviewOptions(is_disabled=True)}
     if opening:
@@ -367,7 +383,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
+                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
                 else:

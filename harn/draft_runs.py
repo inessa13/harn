@@ -112,11 +112,16 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
         ("initialized", "INTEGER NOT NULL DEFAULT 0"), ("context_percent", "INTEGER"),
         ("reply_to", "INTEGER"), ("rollout_offset", "INTEGER"),
+        ("isolated_implementation", "INTEGER NOT NULL DEFAULT 0"),
         ("meta_url", "TEXT"), ("meta_branch", "TEXT"), ("meta_sha", "TEXT"),
         ("meta_files", "TEXT"), ("checked_sha", "TEXT"), ("auto_corrected", "INTEGER NOT NULL DEFAULT 0"),
     ):
         if name not in columns:
             await conn.exec_driver_sql(f"ALTER TABLE draft_runs ADD COLUMN {name} {definition}")
+    await conn.exec_driver_sql("""
+        UPDATE draft_runs SET resume_thread=NULL, isolated_implementation=1
+        WHERE stage='IMPLEMENTING' AND state='queued' AND NOT isolated_implementation
+    """)
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS implementation_heads (
             run_id TEXT NOT NULL REFERENCES draft_runs(run_id), alias TEXT NOT NULL,
@@ -263,7 +268,7 @@ async def enqueue_initial(conn: AsyncConnection, task_id: int) -> bool:
     return bool(inserted.rowcount)
 
 
-async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str) -> bool:
+async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str, *, reopening: bool = False) -> bool:
     """Call within the transaction that accepts a reply to the current question."""
     inserted = await conn.exec_driver_sql("""
         INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, auto_corrected)
@@ -272,11 +277,11 @@ async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str)
             WHERE r.task_id=s.task_id AND t.state='WAITING_CLARIFICATION'
             ORDER BY r.rowid DESC LIMIT 1
         ), 0) FROM draft_sessions s
-        WHERE s.task_id = ? AND s.thread_id IS NOT NULL AND NOT EXISTS (
+        WHERE s.task_id = ? AND (s.thread_id IS NOT NULL OR ?) AND NOT EXISTS (
             SELECT 1 FROM draft_runs WHERE task_id = s.task_id
             AND state IN ('queued','reserved','launched')
         )
-    """, (uuid4().hex, answer, task_id))
+    """, (uuid4().hex, answer, task_id, reopening))
     return bool(inserted.rowcount)
 
 
@@ -312,14 +317,12 @@ async def questions_pending(conn: AsyncConnection, task_id: int) -> bool:
 async def enqueue_implementation(conn: AsyncConnection, task_id: int) -> bool:
     """Bind the run to the latest approval only once its commit is confirmed."""
     inserted = await conn.exec_driver_sql("""
-        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, stage, revision, sha256, spec_commit)
-        SELECT ?, t.id, 'Follow the approved working change.', COALESCE(r.thread_id, d.thread_id),
-               'queued', 'IMPLEMENTING', a.revision, a.sha256, s.commit_sha
+        INSERT INTO draft_runs(run_id, task_id, input, state, stage, revision, sha256, spec_commit,
+                               isolated_implementation)
+        SELECT ?, t.id, 'Follow the approved working change.',
+               'queued', 'IMPLEMENTING', a.revision, a.sha256, s.commit_sha, 1
         FROM tasks t JOIN draft_approvals a ON a.task_id = t.id
         JOIN spec_recordings s ON s.task_id = a.task_id AND s.revision = a.revision
-        JOIN draft_revisions v ON v.task_id = a.task_id AND v.revision = a.revision
-        JOIN draft_runs r ON r.run_id = v.run_id AND r.task_id = t.id
-        LEFT JOIN draft_sessions d ON d.task_id = t.id
         WHERE t.id = ? AND t.state = 'IMPLEMENTING' AND s.commit_sha IS NOT NULL
           AND a.revision = (SELECT MAX(revision) FROM draft_approvals WHERE task_id = t.id)
           AND NOT EXISTS (SELECT 1 FROM draft_runs WHERE task_id = t.id
@@ -331,11 +334,12 @@ async def enqueue_implementation(conn: AsyncConnection, task_id: int) -> bool:
 async def retry_failure(conn: AsyncConnection, task_id: int, stage: str) -> bool:
     inserted = await conn.exec_driver_sql("""
         INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, stage,
-                               revision, sha256, spec_commit, initialized)
+                               revision, sha256, spec_commit, initialized, isolated_implementation)
         SELECT ?, task_id, CASE WHEN stage = 'IMPLEMENTING' THEN 'Previous attempt failed. ' || error
                                 ELSE input END,
-               COALESCE(thread_id, resume_thread), 'queued', stage,
-               revision, sha256, spec_commit, initialized FROM draft_runs
+               CASE WHEN stage != 'IMPLEMENTING' OR isolated_implementation
+                    THEN COALESCE(thread_id, resume_thread) END, 'queued', stage,
+               revision, sha256, spec_commit, initialized, stage = 'IMPLEMENTING' FROM draft_runs
         WHERE rowid = (SELECT MAX(rowid) FROM draft_runs WHERE task_id = ?)
           AND state = 'failed' AND stage = ?
     """, (uuid4().hex, task_id, stage))
@@ -472,12 +476,19 @@ class DraftQueue:
                 "UPDATE draft_runs SET initialized = 1 WHERE run_id = ? AND state = 'reserved'", (run.run_id,)
             )
 
-    async def launched(self, run: Run) -> None:
+    async def launched(self, run: Run) -> bool:
         async with self.engine.begin() as conn:
-            await conn.exec_driver_sql(
+            result = await conn.exec_driver_sql(
                 "UPDATE draft_runs SET state = 'launched' WHERE run_id = ? AND state = 'reserved'",
                 (run.run_id,),
             )
+            return bool(result.rowcount)
+
+    async def active(self, run: Run) -> bool:
+        async with self.engine.connect() as conn:
+            return bool((await conn.exec_driver_sql("""
+                SELECT 1 FROM draft_runs WHERE run_id=? AND state IN ('reserved','launched')
+            """, (run.run_id,))).first())
 
     async def thread(self, run: Run, thread_id: str) -> None:
         async with self.engine.begin() as conn:
@@ -485,7 +496,7 @@ class DraftQueue:
                 UPDATE draft_runs SET thread_id = ? WHERE run_id = ? AND thread_id IS NULL
                 AND state = 'launched'
             """, (thread_id, run.run_id))
-            if updated.rowcount:
+            if updated.rowcount and not run.implementing:
                 await conn.exec_driver_sql(
                     "UPDATE draft_sessions SET thread_id = ? WHERE task_id = ?", (thread_id, run.task_id)
                 )

@@ -257,7 +257,8 @@ async def describe(data, settings, live=None):
                 text += "Rebase required. No conflicts detected for these revisions.\n\n"
                 steps.append("Rebase onto master")
             else:
-                text += "Rebase required. Conflicts detected. Resolve conflicts starts Codex.\n\n"
+                label = "Resolve conflicts" if standalone else "Resolve conflicts and release"
+                text += f"Rebase required. Conflicts detected. {label} starts Codex.\n\n"
                 steps.append("Resolve the conflicts using the approved specification")
             steps.extend(("Run saved tests", "Push the verified commit to the task branch"))
         elif external:
@@ -268,14 +269,15 @@ async def describe(data, settings, live=None):
         if previous:
             steps.append(f"Use PR #{data['number']} for this task")
         conflict = not data["current"] and replay != "clean"
-        if not standalone and not conflict:
+        if not standalone:
             steps.extend(("Merge into master after required checks pass", "Deploy the merge commit to staging"))
         if steps:
             text += "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
         if standalone:
             return text.rstrip() + "\n\nUse Release when ready to merge and deploy."
         if conflict:
-            text += "\n\nA fresh release confirmation is required after the verified update. No merge or deployment will start from this action."
+            text += ("\n\nCodex may ask questions. After a verified update and passing release checks, "
+                     "this confirmation continues release without another prompt.")
     elif data["action"] == "retry":
         text += f"No rebase needed. Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
@@ -291,7 +293,8 @@ def confirmation(token, standalone=False, data=None):
     current = standalone and data and data.get("current") and not (data.get("external_head") or data.get("previous_pr"))
     buttons = []
     if replay not in (None, "clean", "unavailable"):
-        buttons.append(dict(text="Resolve conflicts", callback_data=f"rel:z:{token}"))
+        label, action = ("Resolve conflicts", "z") if standalone else ("Resolve conflicts and release", "v")
+        buttons.append(dict(text=label, callback_data=f"rel:{action}:{token}"))
     elif replay != "unavailable" and not current:
         buttons.append(dict(text="Confirm rebase" if standalone else "Confirm release", callback_data=f"rel:c:{token}"))
     buttons.append(dict(text="Cancel", callback_data=f"rel:x:{token}"))
@@ -359,16 +362,17 @@ async def callback(settings, store, message, action, key, *, click=None):
                     """, (message.update_id, message.chat_id, message.thread_id, text, markup))
             return None
         preview = await journal.pending(store, message, key)
-        if action not in ("c", "z", "x") or not preview:
+        if action not in ("c", "z", "v", "x") or not preview:
             if click:
                 raise Blocked("This confirmation expired or was already handled. Check the latest service status.")
             return STALE
         expected = json.loads(preview.snapshot)
         restore_project = None
         behind = False
-        if action in ("c", "z"):
+        if action in ("c", "z", "v"):
             replay = expected.get("replay")
-            if ((action == "z") != (replay not in (None, "clean", "unavailable")) or replay == "unavailable"
+            if ((action in ("z", "v")) != (replay not in (None, "clean", "unavailable")) or replay == "unavailable"
+                    or (action == "v" and expected["action"] != "update")
                     or (expected.get("current") is False and replay is None)
                     or (expected["action"] == "rebase" and expected.get("current")
                         and not (expected.get("external_head") or expected.get("previous_pr")))):
@@ -387,7 +391,7 @@ async def callback(settings, store, message, action, key, *, click=None):
                 pass
         async with store.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
-            if not await journal.consume_locked(conn, message, key, action in ("c", "z")):
+            if not await journal.consume_locked(conn, message, key, action != "x", release_conflicts=action == "v"):
                 if click:
                     await controls.refuse(conn, click, "The confirmation is stale. Check the service reservation.")
                 return STALE
@@ -406,7 +410,7 @@ async def callback(settings, store, message, action, key, *, click=None):
         raise
     except Exception as exc:
         if not click:
-            if action in ("c", "z"):
+            if action in ("c", "z", "v"):
                 await journal.consume(store, message, key, False)
             raise
         async with store.engine.begin() as conn:

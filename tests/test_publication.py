@@ -5,6 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 from time import time
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import IntegrityError
@@ -205,7 +206,7 @@ async def test_replay_adapters(alias, settings, store, tmp_path, open_store):
     store = await open_store()
     queue = DraftQueue(store.engine, settings)
     assert await queue.next_run(int(time()), 120) == run
-    runtime.observe.return_value = RunEvent("finished", output(run.resume_thread, '{"changes":"new","tests":"ok"}'))
+    runtime.observe.return_value = RunEvent("finished", output(str(uuid4()), '{"changes":"new","tests":"ok"}'))
     await process_turn(queue, runtime, run, settings)
     await process_turn(queue, runtime, run, settings)
     checks = VerificationQueue(store.engine)

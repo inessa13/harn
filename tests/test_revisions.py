@@ -3,6 +3,7 @@ import json
 import sqlite3
 from io import BytesIO
 from time import time
+from types import SimpleNamespace
 from unittest.mock import patch
 from zipfile import ZipFile
 
@@ -15,8 +16,30 @@ from harn.commands import task_details
 from harn.draft_runs import DraftQueue
 from harn.drafting import adopt_review
 from harn.revisions import RevisionError, binding, capture
+from harn.review import reader
 from harn.telegram import deliver_one, handle_update
 from tests.fixtures import approval_event, event, write_change
+
+
+def test_reader_files_preserves_origin_through_pagination():
+    archive = BytesIO()
+    with ZipFile(archive, "w") as snapshot:
+        for index in range(8):
+            snapshot.writestr(f"notes/{index}.md", "Note")
+        snapshot.writestr("proposal.md", "A paragraph.\n\n" * 800)
+    data = archive.getvalue()
+    revision = SimpleNamespace(task_id=3, revision=1, archive=data, sha256=hashlib.sha256(data).hexdigest(),
+                               approval_key="key", previous_key=None)
+
+    def actions(index, page, compact=False):
+        _, markup = reader(revision, index, page, compact=compact)
+        return {button.text: button.callback_data for row in markup.inline_keyboard for button in row}
+
+    assert actions(-2, 0)["Proposal"] == "view:key:8:0:c"
+    assert actions(8, 0, compact=True)["Next"] == "view:key:8:1:c"
+    assert actions(8, 1, compact=True)["Files"] == "view:key:-2:0"
+    assert actions(-1, 1)["9. proposal.md"] == "view:key:8:0"
+    assert actions(8, 1)["Files"] == "view:key:-1:1"
 
 
 @pytest.mark.parametrize("problem", ["missing", "blank", "no-spec", "strict", "outside", "broken", "cycle", "non-utf8"])
@@ -111,6 +134,12 @@ async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_s
     assert listing["message_thread_id"] == 55
     shortcuts = {item.text: item for row in listing["reply_markup"].inline_keyboard for item in row}
     assert shortcuts.keys() == {"Proposal", "Design", "Tasks", "More", "Cancel"}
+    for shortcut in ("Proposal", "Design", "Tasks"):
+        await handle_update(approval_event(12, shortcuts[shortcut].callback_data, message_id=802), settings, store, bot)
+        view = bot.edit_message_text.await_args.kwargs
+        files, = [item for row in view["reply_markup"].inline_keyboard for item in row if item.text == "Files"]
+        await handle_update(approval_event(12, files.callback_data, message_id=802), settings, store, bot)
+        assert bot.edit_message_text.await_args.kwargs["reply_markup"] == listing["reply_markup"]
     await handle_update(approval_event(12, shortcuts["More"].callback_data, message_id=802), settings, store, bot)
     view = bot.edit_message_text.await_args.kwargs
     assert "specs/shared/spec-workflow/spec.md" in view["text"]

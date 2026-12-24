@@ -51,7 +51,7 @@ def group(data):
     if len(parts) >= 3 and parts[0] == "rel":
         if parts[1] in ("b", "s") and len(parts) in (3, 4):
             return "project:" + ":".join(parts[2:])
-        if parts[1] in ("c", "z", "x") and len(parts) == 3:
+        if parts[1] in ("c", "z", "v", "x") and len(parts) == 3:
             return "preview:" + parts[2]
 
 
@@ -91,7 +91,7 @@ async def claim(store, msg, source, data):
         if not control or thread <= 1:
             return None
         token = None
-        if action in ("c", "z", "x"):
+        if action in ("c", "z", "v", "x"):
             token = key
             preview = (await conn.exec_driver_sql("""
                 SELECT * FROM release_previews WHERE token=? AND chat_id=? AND thread_id=? AND user_id=? AND NOT consumed

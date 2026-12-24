@@ -6,6 +6,7 @@ from sqlalchemy.exc import OperationalError
 from . import start_modes, status
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .config import Settings
+from .decline import work_guard
 from .storage import ExecutionFailure, ProjectBase, Store
 from .workspace import (
     WorkspaceError, checkout_path, ensure_scaffold, prepare_checkout, repository_identity,
@@ -40,7 +41,21 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
     job = await store.claim_preparation()
     if job is None:
         return False
+    with work_guard(settings.database_path, job.task_id) as acquired:
+        if not acquired or not await preparing(store, job):
+            return False
+        await prepare_claimed(settings, store, job)
+    return True
 
+
+async def preparing(store, job):
+    async with store.engine.connect() as conn:
+        return bool((await conn.exec_driver_sql("""
+            SELECT 1 FROM tasks WHERE id=? AND state='PREPARING' AND preparation_attempt=?
+        """, (job.task_id, job.attempt))).first())
+
+
+async def prepare_claimed(settings, store, job):
     project = None
     local_branch = f"ai/task-{job.task_id}"
     bases = await store.project_bases(job.task_id)
@@ -50,6 +65,8 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
         catalog = await asyncio.to_thread(load_catalog, settings) if retrying else None
         root = await asyncio.to_thread(task_directory, settings.workspace_root, job.task_id)
         for project, url in job.projects.items():
+            if not await preparing(store, job):
+                return
             path = await asyncio.to_thread(checkout_path, root, project)
             base = bases.get(project)
             if retrying or base is None or not await asyncio.to_thread(path.exists):
@@ -60,6 +77,8 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
                     branch, sha = await asyncio.to_thread(resolve_branch, url, target)
                 else:
                     branch, sha = base.branch, base.sha
+                if not await preparing(store, job):
+                    return
                 base = await store.save_base(
                     job.task_id, project, ProjectBase(url, branch, sha, image, command)
                 )
@@ -67,6 +86,8 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
             await asyncio.to_thread(prepare_checkout, root, project, base, local_branch)
 
         project = None
+        if not await preparing(store, job):
+            return
         if drafting:
             await asyncio.to_thread(ensure_scaffold, root, job.task_id)
         for project in job.projects:
@@ -78,7 +99,6 @@ async def prepare_one(settings: Settings, store: Store) -> bool:
         log.warning("Task #%s preparation failed: %s", job.task_id, failure)
     else:
         await store.finish_preparation(job, None)
-    return True
 
 
 async def run_preparations(settings: Settings, store: Store) -> None:

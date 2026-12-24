@@ -40,8 +40,6 @@ def restore_change(root: Path, run: Run, archive: bytes) -> None:
 
 
 def implementation_prompt(run: Run) -> str:
-    if not run.resume_thread:
-        raise ImplementationError("Implementation requires the saved Codex thread.")
     if not run.bases or set(run.bases) != set(run.projects):
         raise ImplementationError("Missing or inconsistent saved project bases.")
     return (

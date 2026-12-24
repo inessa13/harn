@@ -248,7 +248,10 @@ class DockerTurn:
     def cleanup(self, run):
         container = self.runner.find(run)
         if container is not None:
-            container.remove(v=True)
+            if container.status in ("running", "paused", "restarting"):
+                container.remove(v=True, force=True)
+            else:
+                container.remove(v=True)
 
     def inspect_heads(self, run):
         return self.runner.inspect_heads(run)

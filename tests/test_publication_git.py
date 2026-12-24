@@ -161,7 +161,7 @@ async def test_mixed_repair_and_publication(settings, store, tmp_path, db_path, 
     root, drafts, runtime, run = await hourly_to_daily(store, settings, db_path, tmp_path, remote, bot)
     commit(root / "repos/api", "report", b"daily")
     commit(root / "repos/ui", "report", b"missing label")
-    await complete(drafts, runtime, run, {"changes": "Daily report", "tests": "Passed"})
+    implementation_thread = await complete(drafts, runtime, run, {"changes": "Daily report", "tests": "Passed"})
     repos = local_remotes(tmp_path, monkeypatch)
     checks = VerificationQueue(store.engine)
     await passed(checks, "api")
@@ -172,7 +172,7 @@ async def test_mixed_repair_and_publication(settings, store, tmp_path, db_path, 
     await retry(store, settings)
     runtime = runtime_for(settings, root)
     repair = await launch(drafts, runtime)
-    assert "Missing daily label" in repair.input and repair.resume_thread == run.resume_thread
+    assert "Missing daily label" in repair.input and repair.resume_thread == implementation_thread
     assert repair.revision == 2 and repair.spec_commit == run.spec_commit
     commit(root / "repos/ui", "report", b"Daily")
     await complete(drafts, runtime, repair, {"changes": "Fixed label", "tests": "Passed"})

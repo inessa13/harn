@@ -290,7 +290,7 @@ async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, 
         await recording.finish(await recording.next_recording(), commit=("a" * 40, "https://example.org/spec"))
         queue = DraftQueue(store.engine, settings)
         run = await queue.next_run(int(time()), 180)
-        assert run.implementing and run.resume_thread == thread
+        assert run.implementing and run.resume_thread is None
         stack.callback(remove_worker, run)
         await process_run(queue, runtime, run)
         worker = runtime.find(run)
@@ -341,7 +341,11 @@ async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, 
         assert "missing-fix-ui" not in failed.verification
         await handle_update(event(100, "/retry"), settings, store)
         repair = await queue.next_run(int(time()), 120)
-        assert repair.resume_thread == thread and repair.spec_commit == run.spec_commit
+        async with store.engine.connect() as conn:
+            implementation_thread = (await conn.exec_driver_sql("SELECT thread_id FROM draft_runs WHERE run_id=?",
+                                                                 (run.run_id,))).scalar_one()
+        assert implementation_thread != thread and repair.resume_thread == implementation_thread
+        assert repair.spec_commit == run.spec_commit
         assert "missing-fix-ui" in repair.input
         stack.callback(remove_worker, repair)
         await process_run(queue, runtime, repair)

@@ -311,8 +311,13 @@ async def reconcile(settings, store, row):
 
 
 async def updated(settings, store, row):
+    async with store.engine.connect() as conn:
+        state = (await conn.exec_driver_sql("SELECT state FROM tasks WHERE id=?", (row.task_id,))).scalar_one()
+    if state == "DECLINED":
+        await stop(store, row, "The submitted branch update settled after decline. No release started.", "DONE")
+        return
     data = json.loads(row.snapshot)
-    if data["action"] == "rebase" or row.conflicted:
+    if data["action"] == "rebase" or (row.conflicted and not row.release_conflicts):
         text = (
             "PR updated. Review the resolution and confirm Release again."
             if row.conflicted and data["action"] == "update"
@@ -347,7 +352,8 @@ async def updated(settings, store, row):
                 raise Blocked(f"PR destination {live.destination} has not refreshed to master {live.master}. Wait for refresh.")
             raise Blocked("Provider checks still block merge. Review checks and confirm again.")
         return
-    reason = "Verified commit accepted." if data["current"] else "Clean rebase verified."
+    reason = ("Verified commit accepted." if data["current"] else
+              "Conflict resolution verified." if row.conflicted else "Clean rebase verified.")
     await stop(store, row, reason + " Continuing release.", "DONE", merge_snapshot(data, row.candidate))
 
 

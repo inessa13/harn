@@ -71,7 +71,7 @@ async def test_legacy_retry_and_shared_slot(store, settings, db_path, open_store
     settings.draft_models = (settings.draft_model, "other")
     await store.select_model(33, -42, "other")
     run = await queue.next_run(100, 60)
-    assert run.task_id == 3 and run.implementing and run.resume_thread == thread
+    assert run.task_id == 3 and run.implementing and run.resume_thread is None
     assert (run.revision, run.sha256, run.spec_commit, run.model) == (1, job.sha256, COMMIT[0], "other")
     await store.engine.dispose()
     store = await open_store()
@@ -128,9 +128,11 @@ async def complete(queue, runtime, run, result):
     runtime.find.return_value = container
     container.status = "exited"
     container.attrs = {"State": {"ExitCode": 0, "FinishedAt": datetime.now(timezone.utc).isoformat()}}
-    container.logs.return_value = output(run.resume_thread, json.dumps(result))
+    thread = run.thread_id or run.resume_thread or str(uuid4())
+    container.logs.return_value = output(thread, json.dumps(result))
     await process_run(queue, runtime, run)
     await process_run(queue, runtime, await queue.next_run(int(time()), 120))
+    return thread
 
 
 @pytest.mark.parametrize("changed", [(), ("api",), ("api", "ui")])
@@ -140,20 +142,23 @@ async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
     runtime = runtime_for(settings, root)
     queue = DraftQueue(store.engine, settings)
     run = await launch(queue, runtime)
-    assert run.resume_thread == thread and run.initialized
+    assert run.resume_thread is None and run.initialized
     assert "python -m unittest" in codex_command(run)[-1]
     assert "Implementation is running" in task_details(await store.task(-42, TOPIC))
     for alias in changed:
         commit(root / "repos" / alias, "report", b"updated")
     report = {"changes": "Updated report"} if changed else {"no_changes": "Existing report meets all requirements"}
     report["tests"] = "unittest passed"
-    await complete(queue, runtime, run, report)
+    implementation_thread = await complete(queue, runtime, run, report)
     await store.engine.dispose()
     store = await open_store()
     task = await store.task(-42, TOPIC)
     assert task.state == "VERIFYING"
     assert all(value in task_details(task) for value in report.values())
     with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT thread_id FROM draft_sessions WHERE task_id=3").fetchone() == (thread,)
+        assert db.execute("SELECT thread_id FROM draft_runs WHERE run_id=?", (run.run_id,)).fetchone() == (implementation_thread,)
+        assert implementation_thread != thread
         heads = dict(db.execute("SELECT alias, sha FROM implementation_heads WHERE run_id=?", (run.run_id,)))
         assert db.execute("SELECT archive FROM draft_revisions").fetchone() == (job.archive,)
         assert db.execute("SELECT reply FROM draft_events WHERE kind='implementation'").fetchall() == [
@@ -178,6 +183,7 @@ async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
 ])
 async def test_failed_attempt_retries_in_place(failure, reason, settings, store, db_path, tmp_path):
     thread, _ = await recorded_task(store, settings, db_path)
+    implementation_thread = None
     root = await projects(store, settings, tmp_path)
     runtime = runtime_for(settings, root)
     queue = DraftQueue(store.engine, settings)
@@ -211,13 +217,14 @@ async def test_failed_attempt_retries_in_place(failure, reason, settings, store,
             report["tests"] = ""
         elif failure == "mismatch":
             report = {"changes": "Updated", "tests": "passed"}
-        await complete(queue, runtime, run, report)
+        implementation_thread = await complete(queue, runtime, run, report)
     task = await store.task(-42, TOPIC)
     assert task.state == "FAILED" and task.failure.stage == "IMPLEMENTING"
     assert reason in task.failure.reason and reason in task_details(task)
     await asyncio.gather(*(handle_update(event(i, "/retry", thread_id=TOPIC), settings, store) for i in (31, 32)))
     retry = await launch(queue, runtime_for(settings, root))
-    assert retry.run_id != run.run_id and retry.resume_thread == thread
+    assert retry.run_id != run.run_id and retry.resume_thread == implementation_thread
+    assert retry.resume_thread != thread
     assert retry.revision == run.revision and retry.initialized
     assert task.failure.reason in codex_command(retry)[-1]
     assert (change / "tasks.md").read_text() == "progress"
@@ -255,7 +262,7 @@ async def hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     queue = DraftQueue(store.engine, settings)
     runtime = runtime_for(settings, root)
     run = await launch(queue, runtime)
-    assert run.resume_thread == thread
+    assert run.resume_thread is None
     partial = root / "repos/api/report"
     partial.write_text("unfinished")
     change = root / "openspec/changes/task-3"
@@ -276,7 +283,8 @@ async def hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     assert (await store.task(-42, TOPIC)).state == "SPEC_DRAFTING"
     runtime = runtime_for(settings, root)
     draft = await launch(queue, runtime)
-    assert not draft.implementing and draft.input == "A daily report works" and draft.resume_thread == thread
+    assert not draft.implementing and draft.resume_thread == thread
+    assert "A daily report works" in draft.input and "Only daily totals exist" in draft.input
     assert all(m["ReadOnly"] for m in worker_mounts(settings, draft) if "/repos/" in m["Target"])
     (change / "design.md").write_text("Produce a daily report.")
     await complete(queue, runtime, draft, {"summary": "Replaced hourly with daily reports."})
@@ -297,7 +305,7 @@ async def hourly_to_daily(store, settings, db_path, tmp_path, remote, bot):
     (change / "design.md").write_text("stale")
     runtime = runtime_for(settings, root)
     resumed = await launch(queue, runtime)
-    assert (resumed.task_id, resumed.revision, resumed.spec_commit, resumed.resume_thread) == (3, 2, second[4], thread)
+    assert (resumed.task_id, resumed.revision, resumed.spec_commit, resumed.resume_thread) == (3, 2, second[4], None)
     assert partial.read_text() == "unfinished"
     assert (change / "design.md").read_text() == "Produce a daily report."
     return root, queue, runtime, resumed

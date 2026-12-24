@@ -80,7 +80,7 @@ async def test_request_scope(store, settings, bot, db_path, text, fields, reply)
 async def test_ineligible_state(store, settings, bot, db_path, workspace, state):
     seed_task(db_path, state)
     await handle_update(event(100, "/delete", thread_id=TOPIC), settings, store, bot)
-    assert (await store.next_reply(int(time()))).text == artifact_runs.BUSY
+    assert (await store.next_reply(int(time()))).text.startswith(artifact_runs.BUSY + " Use /decline")
     assert workspace.exists()
 
 

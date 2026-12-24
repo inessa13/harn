@@ -273,12 +273,13 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
     preview, confirmation = await response(store, 8600)
     assert preview.startswith("Confirm release" if mode else "Confirm rebase")
     assert f"Current master: {host.master[:7]}" in preview and host.destination[:7] in preview
-    assert "Conflicts detected. Resolve conflicts starts Codex." in preview and "Run saved tests" in preview
-    assert [button["text"] for button in confirmation[0]] == ["Resolve conflicts", "Cancel"]
+    label = "Resolve conflicts and release" if mode else "Resolve conflicts"
+    assert f"Conflicts detected. {label} starts Codex." in preview and "Run saved tests" in preview
+    assert [button["text"] for button in confirmation[0]] == [label, "Cancel"]
     await rebases.poll(settings, store)
     assert not await rows(store, "SELECT * FROM rebase_turns")
     if mode:
-        assert "fresh release confirmation" in preview and "Merge into master" not in preview
+        assert "without another prompt" in preview and "Merge into master" in preview
     assert bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text.endswith("ui")
     store = await open_store()
     await release_controls.recover(store)
@@ -300,14 +301,10 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
     assert (await status(store, row.token)).phase == "DONE"
     assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
     await task_releases.check_releases(settings, store)
-    assert not host.merges and not host.deployments
     if mode:
-        notice, = await rows(store, "SELECT * FROM release_events WHERE reply LIKE '%Confirm release%'")
-        fresh = json.loads(notice.markup)["inline_keyboard"]
-        assert fresh != confirmation
-        await handle_update(tap(8602, fresh, message_id=803), settings, store, bot)
-        await task_releases.check_releases(settings, store)
         assert host.merges == [check.sha] and host.deployments == ["f" * 40]
+    else:
+        assert not host.merges and not host.deployments
 
 
 async def test_staging_changed(store, settings, tmp_path, bot, monkeypatch):
