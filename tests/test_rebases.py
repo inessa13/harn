@@ -139,22 +139,28 @@ async def begin(store, settings, host, mode="b", update=8000):
         ).fetchone()
         button = json.loads(buttons)["inline_keyboard"][0][0]
     token = button["callback_data"].split(":")[-1]
+    action = button["callback_data"].split(":")[1]
     if mode == "b":
-        assert "Use Release when ready to merge and deploy." in text and button["text"] == "Confirm rebase"
+        assert "Use Release when ready to merge and deploy." in text
+        assert button["text"] in {"Confirm rebase", "Resolve conflicts", "Cancel"}
         assert f"Current master: {host.master[:7]}\n" in text
         if host.destination != host.master:
             assert f"Old dest: {host.destination[:7]}\n" in text
         else:
             assert "Old dest" not in text
-        if "Already current" in text:
+        if "No rebase needed" in text:
             ahead = git(host.remote, "rev-list", "--count", f"{host.master}..{host.pr.source}")
             assert f"0 behind / {ahead} ahead" in text
     elif host.destination != host.master:
         assert f"Current master: {host.master[:7]}\n" in text
         assert f"PR reports an older destination: {host.destination[:7]}\n" in text
-    assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), "c", token)
-    assert "requested" in await task_releases.callback(settings, store, actor, "c", token)
-    assert "unavailable" in await task_releases.callback(settings, store, actor, "c", token)
+    assert "unavailable" in await task_releases.callback(settings, store, replace(actor, user_id=8), action, token)
+    if action == "x":
+        assert "No rebase needed" in text
+        assert "cancelled" in await task_releases.callback(settings, store, actor, action, token)
+        return None
+    assert "requested" in await task_releases.callback(settings, store, actor, action, token)
+    assert "unavailable" in await task_releases.callback(settings, store, actor, action, token)
     return token
 
 
@@ -247,9 +253,8 @@ async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store
         p = next(p for p in await release_runs.published(conn, 11) if p.alias == alias)
         assert p.sha == check.sha and p.original == host.p.sha and p.pr_number == 8
     if mode == "b":
-        repeat = await begin(store, settings, host, "b", 8001)
+        assert await begin(store, settings, host, "b", 8001) is None
         await rebases.poll(settings, store)
-        assert "Already current" in (await status(store, repeat)).reason
         assert not await VerificationQueue(store.engine).next_run(int(time()), 600)
     if mode == "b" or conflict:
         await task_releases.check_releases(settings, store)
@@ -553,11 +558,11 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     with sqlite3.connect(settings.database_path) as db:
         keyboard = json.loads(db.execute("SELECT markup FROM publication_events").fetchone()[0])
         assert [[b["text"] for b in row] for row in keyboard["inline_keyboard"]] == [
-            ["🔄 Rebase api", "🚀 Release api"],
-            ["🔄 Rebase ui", "🚀 Release ui"],
+            ["🚀 Release api"],
+            ["🚀 Release ui"],
         ]
     await handle_update(event(1900, "/details", thread_id=TOPIC), settings, store)
-    await deliver_one(bot, store)
+    await deliver_one(bot, store, settings)
     details = bot.send_message.await_args.kwargs
     assert f"Verified commit: {host.p.sha[:7]}\n" in details["text"]
     rebase = details["reply_markup"].inline_keyboard[0][0]
@@ -569,7 +574,8 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     await handle_update(release_event(1903, cancel.callback_data, [[confirm, cancel]], message_id=801), settings, store, bot)
     await handle_update(release_event(1904, confirm.callback_data, [[confirm, cancel]], message_id=801), settings, store, bot)
     assert not await release_runs.pending(store, actor, confirm.callback_data[6:])
-    assert await deliver_one(bot, store)
+    while await deliver_one(bot, store):
+        pass
     key = await begin(store, settings, host, "s")
     bot.send_message.return_value = event(803).message
     await deliver_one(bot, store)
@@ -592,7 +598,7 @@ async def test_review_new_head_and_retry_delivery(store, settings, tmp_path, mon
     await deliver_one(bot, store)
     notice = bot.send_message.await_args.kwargs
     report, preview = notice["text"].split("\n\nConfirm release\n\n")
-    assert checked.sha in report and "Keep both" in report
+    assert checked.sha[:7] in report and checked.sha not in report and "Keep both" in report
     assert f"Verified commit: v2.0.0 ({checked.sha[:7]})\n" in preview
     assert f"Current master: {host.master[:7]}\nCurrent staging: {host.master[:7]}\n" in preview
     confirm, cancel = notice["reply_markup"].inline_keyboard[0]

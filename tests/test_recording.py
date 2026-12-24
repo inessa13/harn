@@ -153,7 +153,7 @@ async def test_exact_separate_commits(settings, store, db_path, remote, url, con
     await handle_update(event(71, "/details", thread_id=TOPIC), settings, store)
     with sqlite3.connect(db_path) as db:
         assert db.execute("SELECT reply FROM processed_updates WHERE update_id = 70").fetchone() == (
-            "Task #3 · IMPLEMENTING",)
+            "Task #3 · IMPLEMENTING\nImplementation is queued.",)
         text, markup = db.execute("SELECT reply,markup FROM processed_updates WHERE update_id = 71").fetchone()
         assert second[:7] in text and second not in text and commit_link in markup
 

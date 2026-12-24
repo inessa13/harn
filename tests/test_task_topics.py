@@ -57,7 +57,7 @@ async def test_delete_button_binding_and_restart(settings, store, db_path, open_
     await handle_update(release_event(234, token, keyboard), settings, store, bot)
     bot.delete_forum_topic.assert_awaited_once_with(chat_id=-42, message_thread_id=TOPIC)
     assert read(db_path, "SELECT reason FROM missing_topics") == [("button",)]
-    assert (await store.task(-42, TOPIC)).state == "FAILED"
+    assert (await store.task(-42, TOPIC)).state == "DONE"
     assert not await topic_titles.sync_one(store.engine, -42, partial(edit_title, bot))
     assert "without topics" not in await status.forum_status(store.engine, store.health, -42)
 

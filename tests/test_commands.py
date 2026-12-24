@@ -183,7 +183,7 @@ async def test_details_legacy_and_failures(settings, store, bot, catalog):
         assert ("Repository: api" in text) == bool(project)
     await handle_update(event(4, "/status"), settings, store)
     await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · FAILED"
+    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · FAILED\nBlocked at verify: latest reason"
     # Earlier releases left latest_failure populated after a successful retry.
     with sqlite3.connect(settings.database_path) as db:
         db.execute("UPDATE tasks SET state = 'SPEC_DRAFTING' WHERE id = 1")

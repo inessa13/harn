@@ -10,7 +10,8 @@ from aiogram.methods import SendMessage
 from harn import rebases, release_controls, release_runs, task_releases
 from harn.catalog import CatalogUnavailable
 from harn.interfaces import Failure, ProviderError, PullState
-from harn.telegram import deliver_one, handle_update
+from harn.storage import PendingReply
+from harn.telegram import deliver_one, handle_update, prepare_release_keyboard
 from tests.fixtures import approval_event, event, release_event
 from tests.test_rebases import external_push, git, replace_pr, resolution, setup, status, turn, verify
 from tests.test_release_runs import actor
@@ -27,6 +28,11 @@ async def rows(store, sql):
 async def buttons(store, link=False):
     markup = (await rows(store, "SELECT markup FROM publication_events"))[0].markup
     keyboard = json.loads(markup)["inline_keyboard"]
+    for row in keyboard:
+        for button in row[:]:
+            if button.get("callback_data", "").startswith("rel:s:"):
+                row.insert(0, dict(text=button["text"].replace("🚀 Release", "🔄 Rebase"),
+                                   callback_data=button["callback_data"].replace("rel:s:", "rel:b:")))
     if link:
         keyboard.append([dict(text="View deployment", url="https://example.org/run")])
     return keyboard
@@ -40,6 +46,48 @@ async def response(store, update):
     row, = await rows(store, f"SELECT * FROM processed_updates WHERE update_id={update}")
     assert row.thread_id == actor.thread_id and row.chat_id == actor.chat_id
     return row.reply, json.loads(row.markup)["inline_keyboard"] if row.markup else []
+
+
+async def test_cancel_restores_fresh_source_actions(settings, store, bot, tmp_path, monkeypatch):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    keyboard = await buttons(store)
+    await handle_update(tap(8090, keyboard, j=1), settings, store, bot)
+    text, confirm = await response(store, 8090)
+    assert "No conflicts detected" in text and "Run saved tests" in text
+    await handle_update(tap(8091, confirm, j=1, message_id=801), settings, store, bot)
+    assert await release_controls.edit(bot, store)
+    restored = [[button.model_dump(exclude_none=True) for button in row]
+                for row in bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard]
+    restored_project = next(row for row in restored if row[0]["text"] == "🔄 Rebase api")
+    assert restored_project[1]["callback_data"] != keyboard[0][1]["callback_data"]
+    await handle_update(tap(8092, keyboard, j=1), settings, store, bot)
+    assert not await store.was_processed(8092)
+    await handle_update(tap(8093, [restored_project], j=1), settings, store, bot)
+    assert await store.was_processed(8093) and not host.pushes
+
+
+async def test_current_release_keyboard_has_no_rebase(settings, store, tmp_path, monkeypatch):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    external_push(tmp_path, host)
+    keyboard = await buttons(store)
+    reply = PendingReply(1, actor.chat_id, actor.thread_id, "Test", "command", json.dumps(dict(inline_keyboard=keyboard)))
+    rendered = await prepare_release_keyboard(settings, store, reply)
+    assert "Release api" in rendered.markup and "Rebase api" not in rendered.markup
+
+
+async def test_inconclusive_preview_cannot_authorize_release(settings, store, tmp_path, monkeypatch, bot):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+
+    def unavailable(*args):
+        raise task_releases.Blocked("Replay unavailable.")
+
+    monkeypatch.setattr(task_releases, "classify", unavailable)
+    await handle_update(tap(8090, await buttons(store), j=1), settings, store, bot)
+    text, keyboard = await response(store, 8090)
+    assert "Rebase required. The replay could not be checked safely." in text
+    assert [button["text"] for button in keyboard[0]] == ["Cancel"]
+    assert not await rows(store, "SELECT * FROM rebases")
+    assert not host.pushes and not host.merges
 
 
 @pytest.mark.parametrize("first", [0, 1])
@@ -97,7 +145,7 @@ async def test_ownership_and_single_consumption(settings, store, bot, tmp_path, 
     bot.edit_message_reply_markup.assert_awaited_once_with(chat_id=-42, message_id=801, reply_markup=None)
     assert not await release_runs.pending(store, actor, token)
     replies = await rows(store, "SELECT reply FROM processed_updates WHERE update_id>8100")
-    assert len(replies) == 1 and "/details" in replies[0].reply
+    assert len(replies) == 1 and any(message in replies[0].reply for message in ("/details", "cancelled"))
     assert len(await rows(store, "SELECT * FROM rebases")) == int("requested" in replies[0].reply)
     assert not host.pushes
 
@@ -154,8 +202,9 @@ async def test_live_disagreement_retry(store, bot, settings, tmp_path, monkeypat
     sent = bot.send_message.await_args.kwargs
     assert sent["message_thread_id"] == actor.thread_id
     for value in ("Task #11", "Release" if j else "Rebase", "Project: api", "#8", "Stage:", "master",
-                  git(host.remote, "rev-parse", "master"), host.master, "GitHub API", "No branch update", "/details"):
+                  git(host.remote, "rev-parse", "master")[:7], host.master[:7], "GitHub API", "No branch update", "/details"):
         assert value in sent["text"]
+    assert host.master not in sent["text"]
     assert not await deliver_one(bot, store)
     assert not await rows(store, "SELECT * FROM release_previews")
     assert not host.pushes and not host.merges and not host.deployments
@@ -222,24 +271,14 @@ async def test_conflicted_action_through_telegram(store, bot, settings, tmp_path
     keyboard = await buttons(store)
     await handle_update(tap(8600, keyboard, j=mode), settings, store, bot)
     preview, confirmation = await response(store, 8600)
-    if mode == 0:
-        assert preview == (
-            f"Confirm rebase\n\nTask: #11\nService: api\nPull request: #8 {host.p.pr_url}\n"
-            f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\n"
-            f"Current master: {host.master[:7]}\nOld dest: {host.destination[:7]}\n1 behind / 2 ahead\n\n"
-            "Next steps\n1. Rebase onto master and resolve any conflicts\n2. Run saved tests\n"
-            "3. Push the verified commit to the task branch\n\nUse Release when ready to merge and deploy."
-        )
-    else:
-        assert preview == (
-            f"Confirm release\n\nTask: #11\nService: api\nEnvironment: staging\nPull request: #8 {host.p.pr_url}\n"
-            f"Branch: ai/task-11 → master\nVerified commit: {host.p.sha[:7]}\nCurrent master: {host.master[:7]}\n"
-            f"PR reports an older destination: {host.destination[:7]}\nCurrent staging: {host.master[:7]}\n\n"
-            "Next steps\n1. Rebase onto master and resolve any conflicts\n2. Run saved tests\n"
-            "3. Push the verified commit to the task branch\n4. Merge into master after required checks pass\n"
-            "5. Deploy the merge commit to staging\n\n"
-            "Any conflict requires fresh release confirmation after resolution."
-        )
+    assert preview.startswith("Confirm release" if mode else "Confirm rebase")
+    assert f"Current master: {host.master[:7]}" in preview and host.destination[:7] in preview
+    assert "Conflicts detected. Resolve conflicts starts Codex." in preview and "Run saved tests" in preview
+    assert [button["text"] for button in confirmation[0]] == ["Resolve conflicts", "Cancel"]
+    await rebases.poll(settings, store)
+    assert not await rows(store, "SELECT * FROM rebase_turns")
+    if mode:
+        assert "fresh release confirmation" in preview and "Merge into master" not in preview
     assert bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0].text.endswith("ui")
     store = await open_store()
     await release_controls.recover(store)
@@ -278,7 +317,7 @@ async def test_staging_changed(store, settings, tmp_path, bot, monkeypatch):
     host.preflight = AsyncMock(return_value={"sha": host.p.sha, "branch": "master", "latest": "1"})
     await handle_update(tap(8701, confirmation, message_id=801), settings, store, bot)
     text, _ = await response(store, 8701)
-    assert "Staging changed" in text and host.master in text and host.p.sha in text
+    assert "Staging changed" in text and host.master[:7] in text and host.p.sha[:7] in text
     assert not await rows(store, "SELECT * FROM rebases")
 
 

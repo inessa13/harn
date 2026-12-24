@@ -269,7 +269,8 @@ async def test_outcome_delivery(changed, settings, store, tmp_path, db_path, bot
         assert "No changes required. Existing report covers totals" in text
     await handle_update(event(401, "/status", thread_id=TOPIC), settings, store)
     assert await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == f"Task #3 · {state}"
+    expected = "\nPreparing publication." if changed else ""
+    assert bot.send_message.await_args.kwargs["text"] == f"Task #3 · {state}{expected}"
 
 
 async def test_missing_rationale(settings, store, tmp_path, db_path):

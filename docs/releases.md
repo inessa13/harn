@@ -163,7 +163,7 @@ An operator can distinguish a preflight refusal from a submitted write by the st
 An interrupted push during Release can produce the following report, with the revisions abbreviated here.
 
 ```text
-Task #11 · DONE · harn
+Task #11 · IMPLEMENTED · harn
 Release · PR #8 · Stage: Checking push outcome
 Push outcome unknown. Check the task branch and PR with an operator. No automatic retry. No merge or deployment started.
 Expected: cba1b3c

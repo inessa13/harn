@@ -48,7 +48,7 @@ async def schedule(conn, task_id, projects):
             "sha": project.sha, "merge_sha": project.merge_sha, "attempt_id": project.attempt_id,
             "broken": project.broken or snapshot.get("head") != project.sha,
         })
-    if released and len(released) == len(projects):
+    if released and len(released) == len(projects) and not any(project.broken for project in released):
         stamp = (await conn.exec_driver_sql("""
             SELECT MAX(unixepoch(updated_at)) FROM release_attempts WHERE task_id=? AND state='RELEASED'
         """, (task_id,))).scalar_one()
@@ -125,6 +125,9 @@ async def finish(conn, row, detail, *, failed=False, retryable=False, repair_tok
           detail if state != "queued" else f"Retry pending: {detail}", row.task_id, row.step))
     if state != "queued":
         outcome, report = await describe(conn, row.task_id)
+        if outcome == "complete":
+            await conn.exec_driver_sql("UPDATE tasks SET state='DONE' WHERE id=? AND state IN ('RELEASED','CLEANING_UP')",
+                                       (row.task_id,))
         markup = spec_repair_runs.keyboard(repair_token) if repair_token else None
         if repair_token:
             report += "\nUse the button to start a scoped Codex repair."

@@ -234,7 +234,7 @@ async def test_retry_after_denied_github_push(tmp_path, github, store, settings,
     await retry(store, settings)
     await provider.run(store, publisher)
     assert not await provider.run(store, publisher)
-    assert (await store.task(-42, TOPIC)).state == "DONE"
+    assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     assert provider.posts == [REPO]
     assert requests.count(("/example/api.git/git-receive-pack", True)) == 1
     assert git(remote, "show-ref").decode().strip() == f"{sha} refs/heads/ai/task-3"

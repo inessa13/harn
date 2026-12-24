@@ -440,7 +440,7 @@ async def test_failure_notification_and_inspection(settings, store, bot, open_st
     assert bot.send_message.await_args.kwargs == dict(chat_id=-42, message_thread_id=10, text=text)
     await handle_update(event(2, "/status"), settings, store)
     await deliver_one(bot, store)
-    assert bot.send_message.await_args.kwargs["text"] == "Task #1 · FAILED"
+    assert bot.send_message.await_args.kwargs["text"].startswith("Task #1 · FAILED\nBlocked at PREPARING · ui:")
     await handle_update(event(3, "/details"), settings, store)
     await deliver_one(bot, store)
     assert "Stage: PREPARING\nRepository: ui\nReason: Could not clone" in bot.send_message.await_args.kwargs["text"]

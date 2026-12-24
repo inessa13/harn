@@ -8,6 +8,8 @@ For an eligible unreleased task, use [`/delete`](telegram.md#delete-task-artifac
 
 The service needs Git read and write access to the saved branches and permission to push under their branch protection rules. If a branch is inaccessible or the task tree has been edited outside Harn, resolve the reported access or content conflict before retrying. Harn will not overwrite manual changes. A remote failure leaves the workspace intact. Workspace removal starts only once all remote targets are clean, and it cannot follow symlinks or cross mounted directories. Preserve any unpublished work you need before confirming.
 
+After all changed services release, task status goes from `RELEASED` to `CLEANING_UP` when release finalization starts. If it is blocked, use `/status` for the summary and `/details` to identify the incomplete step; the task remains `CLEANING_UP` while it can still be retried. A successful discard also cleans up without claiming a release. Only after the required cleanup completes is the task `DONE`.
+
 ## Configure the catalog and Git access
 
 Before upgrading, populate both verification fields for every selected alias, including projects in existing `NEW` tasks. Commit the settings to the branch selected by `HARN_META_REPO_BRANCH` (the remote HEAD when unset or empty). Use an image and command that can verify the corresponding project. Preparation reads one catalog snapshot per attempt and records the settings for the verification stage.

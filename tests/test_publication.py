@@ -159,7 +159,7 @@ async def test_handoff(changed, settings, store, tmp_path, db_path):
     assert remote.posts == [Repository.parse(GIT_URLS[p]) for p in changed]
     assert not await remote.run(store)
     task = await store.task(-42, TOPIC)
-    assert task.state == "DONE"
+    assert task.state == ("IMPLEMENTED" if changed else "DONE")
     details = task_details(task)
     assert details.count("passed (exit 0)") == 2
     assert all(pr.url in details and COMMIT[1] in pr.description for pr in remote.prs.values())
@@ -178,6 +178,20 @@ async def test_core_dependencies():
                 assert (node.module or "").split(".")[0] not in forbidden
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 assert not forbidden.intersection(a.name.split(".")[0] for a in node.names)
+
+
+async def test_legacy_publication_is_implemented_and_status_shows_progress(settings, store, tmp_path, open_store, bot):
+    await verified(settings, store, tmp_path, ("api",))
+    await Remotes().run(store)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE tasks SET state='DONE' WHERE id=3")
+        for table in ("publication_events", "draft_events", "preparation_events", "processed_updates"):
+            await conn.exec_driver_sql(f"UPDATE {table} SET next_attempt_at=NULL")
+    store = await open_store()
+    await handle_update(event(400, "/status", thread_id=TOPIC), settings, store)
+    assert await deliver_one(bot, store)
+    text = bot.send_message.await_args.kwargs["text"]
+    assert text == "Task #3 · IMPLEMENTED\nRelease progress: 0/1\napi: waiting for release."
 
 
 @pytest.mark.parametrize("alias", ["api", "ui"])
@@ -211,9 +225,9 @@ async def test_replay_adapters(alias, settings, store, tmp_path, open_store):
     store = await open_store()
     await remote.queue(store).recover()
     assert await remote.run(store)
-    assert (await store.task(-42, TOPIC)).state == "DONE"
+    assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     assert remote.posts == [repo] and remote.pushes == [alias]
-    assert sum(" · DONE" in entry for entry in await store.history(3)) == 1
+    assert sum(" · IMPLEMENTED" in entry for entry in await store.history(3)) == 1
     notifier = AsyncMock()
     notifier.deliver.side_effect = lambda reply: Delivery(retry_after=10) if reply.source == "publication" else Delivery()
     while await dispatch(store, notifier, 100):
@@ -264,7 +278,7 @@ async def test_push_reconciliation(case, settings, store, tmp_path, db_path, ope
             assert base in task.failure.reason and sha in task.failure.reason
             assert remote.tips[repo] == base
     else:
-        assert task.state == "DONE" and remote.posts == [repo]
+        assert task.state == "IMPLEMENTED" and remote.posts == [repo]
     assert remote.push.call_count == int(case in ("lost", "crash", "absent"))
 
 
@@ -283,7 +297,7 @@ async def test_existing_pr(problem, settings, store, tmp_path):
     remote.prs[repo] = replace(pr, **changes[problem])
     await remote.run(store)
     task = await store.task(-42, TOPIC)
-    assert task.state == ("DONE" if problem == "ok" else "FAILED")
+    assert task.state == ("IMPLEMENTED" if problem == "ok" else "FAILED")
     assert not remote.pushes and not remote.posts
 
 
@@ -303,7 +317,7 @@ async def test_v2_and_saved_targets(settings, store, tmp_path, db_path):
     for adapter in remote.adapters.values():
         adapter.resolve_branch = Mock(side_effect=AssertionError("Do not resolve a new default."))
     await remote.run(store)
-    assert (await store.task(-42, TOPIC)).state == "DONE"
+    assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     assert [r.target for r in remote.prs.values()] == ["develop", "main"]
     assert all(link in r.description and COMMIT[1] not in r.description for r in remote.prs.values())
     with sqlite3.connect(db_path) as db:
@@ -345,7 +359,7 @@ async def test_uncertain_create(case, settings, store, tmp_path, db_path, monkey
         provider.find_pull_request.side_effect = remote.lookup(repo)
         provider.create_pull_request.side_effect = remote.create(repo)
         await remote.run(store)
-    assert (await store.task(-42, TOPIC)).state == "DONE"
+    assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     assert remote.posts == [repo] and remote.pushes == ["ui"]
     assert provider.create_pull_request.await_count == (2 if case == "absent" else 1)
     if case == "absent":
@@ -389,14 +403,14 @@ async def test_partial_publication(case, settings, store, tmp_path, db_path, bot
         notice = bot.send_message.await_args.kwargs
         assert notice["message_thread_id"] == TOPIC
         fields = ["FAILED", "PUBLISHING", "ui", "/retry", link]
-        fields += [sha, "b" * 40] if case == "conflict" else ["PR lookup", "access denied"]
+        fields += [sha[:7], "b" * 7] if case == "conflict" else ["PR lookup", "access denied"]
         assert all(value in notice["text"] for value in fields)
         for n, command in enumerate(("/status", "/details", "/help"), 250):
             await handle_update(event(n, command, thread_id=TOPIC), settings, store)
             assert await deliver_one(bot, store)
             text = bot.send_message.await_args.kwargs["text"]
             if command == "/status":
-                assert text == "Task #3 · FAILED"
+                assert text.startswith("Task #3 · FAILED\nBlocked at PUBLISHING · ui:")
             elif command == "/details":
                 assert all(value in text for value in fields + [COMMIT[0][:7], "api → main: confirmed", sha[:7]])
                 assert COMMIT[0] not in text
@@ -428,14 +442,14 @@ async def test_partial_publication(case, settings, store, tmp_path, db_path, bot
         assert task.state == "FAILED" and "identity changed" in task.failure.reason
         assert remote.posts == [first]
         return
-    assert task.state == "DONE"
+    assert task.state == "IMPLEMENTED"
     assert remote.posts == [first, second] and remote.pushes == ["api", "ui"]
     assert remote.adapters[first].find_pull_request.await_count == 2
     await retry(store, settings, 350)
     assert not await remote.run(store)
     assert run_counts(db_path) == counts
     with sqlite3.connect(db_path) as db:
-        assert all("is DONE" in r[0] for r in db.execute("SELECT reply FROM processed_updates WHERE update_id>=350"))
+        assert all("is IMPLEMENTED" in r[0] for r in db.execute("SELECT reply FROM processed_updates WHERE update_id>=350"))
 
 
 async def test_atomic_summary_and_delivery(settings, store, tmp_path, db_path, open_store, bot, monkeypatch):
@@ -455,7 +469,7 @@ async def test_atomic_summary_and_delivery(settings, store, tmp_path, db_path, o
     await remote.queue(store).recover()
     await remote.run(store)
     task = await store.task(-42, TOPIC)
-    assert task.state == "DONE"
+    assert task.state == "IMPLEMENTED"
     from aiogram.exceptions import TelegramNetworkError
     from aiogram.methods import SendMessage
     bot.send_message.side_effect = TelegramNetworkError(SendMessage(chat_id=-42, text="x"), "offline")
@@ -470,7 +484,7 @@ async def test_atomic_summary_and_delivery(settings, store, tmp_path, db_path, o
     assert bot.send_message.await_args_list[-2] == bot.send_message.await_args
     reply = bot.send_message.await_args.kwargs
     assert reply["message_thread_id"] == TOPIC
-    assert "Task #3 · DONE" in reply["text"] and task.verification in reply["text"]
+    assert "Task #3 · IMPLEMENTED" in reply["text"] and task.verification in reply["text"]
     assert reply["text"].count("https://") == 1 and next(iter(remote.prs.values())).url in reply["text"]
     assert not await remote.run(store)
     assert remote.pushes == ["api"] and len(remote.posts) == 1
@@ -491,7 +505,7 @@ async def test_scheduler_recovers_exclusively(settings, store, tmp_path, monkeyp
         async with asyncio.timeout(5):
             while (await store.task(-42, TOPIC)).state == "PUBLISHING":
                 await asyncio.sleep(0.02)
-        assert (await store.task(-42, TOPIC)).state == "DONE"
+        assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
         assert remote.pushes == ["api", "ui"] and len(remote.posts) == 2
         remote.preflight.assert_called_once()
     finally:

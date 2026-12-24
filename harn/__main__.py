@@ -53,7 +53,7 @@ async def main() -> None:
                 track(group, "Topic cleanup", run_cleanups, bot, store)
                 track(group, "Artifact deletion", run_artifact_deletions, settings, store)
                 track(group, "Topic title synchronization", run_title_sync, bot, store, settings)
-                track(group, "Telegram delivery", deliver_replies, bot, store)
+                track(group, "Telegram delivery", deliver_replies, bot, store, settings)
                 group.create_task(register_menu(bot, settings.chat_id))
                 log.info("harn started. Starting Telegram polling.")
         finally:
