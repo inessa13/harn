@@ -138,7 +138,7 @@ def test_concurrent_refreshes(remote, settings, caplog):
 async def test_detailed_listing_from_one_committed_snapshot(remote, settings, store, bot):
     git(remote, "checkout", "-qb", "develop")
     settings.meta_repo_branch = "develop"
-    publish(remote, """
+    publish(remote, '''
 [projects.web]
 url = "web-url"
 [projects.reserved]
@@ -147,16 +147,18 @@ url = "  "
 url = "https://user:password@github.com/example/api"
 [projects.api]
 url = "https://github.com/example/api"
-verification_command = ""
+verification_command = """run-long-check-with-multiline-output-and-many-arguments
+run-another-check"""
 verification_image = "python:3.12"
 target_branch = "develop"
 options = { required = true, versions = [1, 2] }
-""")
-    expected = ('api | https://github.com/example/api | develop | {"required": true, "versions": [1, 2]} | ""\n'
+''')
+    expected = ('api | https://github.com/example/api | develop | {"required": true, "versions": [1, 2]}\n'
                 'web | web-url')
     await handle_update(event(1, "/repos@haRNBot", thread_id=None, is_topic=False), settings, store, bot)
     assert await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs == {"chat_id": -42, "text": expected}
+    bot.send_document.assert_not_awaited()
 
     description = "Проект" * 710
     publish(remote, f'[projects.api]\nurl = "api-url"\ndescription = "{description}"')
@@ -185,7 +187,7 @@ async def test_intake_and_preparation_refresh_independently(remote, settings, st
         git(remote, "config", "--global", "--add", f"url.{remote.as_uri()}.insteadOf", GIT_URLS[alias])
         entries.append(f'[projects.{alias}]\nurl = "{url}"\n')
     publish(remote, "".join(entries))
-    await handle_update(event(2, "repos: api, ui\nCheck both projects"), settings, store, bot)
+    await handle_update(event(2, "repos: API, Ui\nCheck both projects"), settings, store, bot)
     task = await store.task(-42, 10)
     assert task.state == "NEW"
 

@@ -2,7 +2,7 @@ import asyncio
 import json
 import sqlite3
 from time import time
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -79,7 +79,9 @@ async def test_toggle_scope_and_text_routing(reviewed, settings, store, db_path,
     await handle_update(topic(32, "/ask"), settings, store)
     await handle_update(topic(33, "/notes"), settings, store)
     await handle_update(topic(34, "/status"), settings, store)
-    await handle_update(topic(35, "REPOS: api\nKeep registration"), settings, store)
+    await handle_update(topic(35, "REPOS: API\nKeep registration"), settings, store)
+    with patch.object(catalog, "return_value", {**catalog.return_value, "API": {}}):
+        await handle_update(topic(46, "REPOS: API\nDo not change registration"), settings, store)
     await handle_update(topic(36, "   "), settings, store)
     await handle_update(topic(37, "Question in a different topic.", chat_id=-43), settings, store)
     question = topic(38, "Could this be narrower?", reply_to_message=event(801).message)
@@ -91,6 +93,8 @@ async def test_toggle_scope_and_text_routing(reviewed, settings, store, db_path,
     assert "Turn off /notes before enabling /ask." in texts
     assert "Turn off /ask before enabling /notes." in texts
     assert any(text.startswith("Task #2 · WAITING_APPROVAL\nRevision v1:") for text in texts)
+    assert "Task #2 registered." in texts
+    assert any("Project alias 'API' is ambiguous" in text for text in texts)
     assert sum("Ask mode is on." in text for text in texts) == 1
     assert sum("Ask mode is off." in text for text in texts) == 1
     with sqlite3.connect(db_path) as db:

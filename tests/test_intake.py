@@ -30,8 +30,7 @@ def test_incomplete_requests(text, reason):
 
 @pytest.mark.parametrize(
     ("alias", "reason"),
-    [("missing", "Unknown project alias 'missing'"), ("API", "Unknown project alias 'API'"),
-     ("local", "'local' has no URL")],
+    [("MISSING", "Unknown project alias 'MISSING'"), ("LOCAL", "'LOCAL' has no URL")],
 )
 def test_invalid_second_project(alias, reason):
     with pytest.raises(InvalidRequest, match=reason):
@@ -43,3 +42,9 @@ def test_invalid_second_project(alias, reason):
 def test_aliases_with_inline_or_next_line_description(text):
     request = TaskRequest.parse(text)
     assert request.aliases == ("api", "ui") and request.description == "First line\nSecond line"
+
+
+def test_case_folded_aliases_keep_distinct_keys_even_with_shared_urls():
+    catalog = {"web": {"url": "shared-url"}, "Straße": {"url": "shared-url"}, "API": {}, "api": {}}
+    request = TaskRequest.parse("STRASSE, WEB, Straße: Sample request")
+    assert list(request.projects(catalog).items()) == [("Straße", "shared-url"), ("web", "shared-url")]

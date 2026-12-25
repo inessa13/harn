@@ -109,6 +109,32 @@ async def test_catalog_unavailable_logs_warning(settings, store, catalog, intake
     assert "Sample request" not in intake_log.text
 
 
+@pytest.mark.parametrize("text", ["api, WEB, API: Keep CASE", "api, WEB, API\nKeep CASE"])
+async def test_mixed_case_registration_saves_original_keys_in_request_order(settings, store, catalog, text):
+    catalog.return_value = {"web": {"url": "web-url"}, "Api": {"url": "api-url"}}
+    await handle_update(event(1, text), settings, store)
+    task = await store.task(-42, 10)
+    assert (task.state, task.description) == ("NEW", "Keep CASE")
+    assert list(task.projects.items()) == [("Api", "api-url"), ("web", "web-url")]
+
+
+@pytest.mark.parametrize("second_entry", [{}, {"url": "private-other-url"}])
+async def test_ambiguous_registration_rejects_entire_request(settings, store, bot, catalog, second_entry):
+    catalog.return_value = {
+        "web": {"url": "web-url"}, "API": {"url": "private-url", "verification_command": "private-check"},
+        "api": second_entry,
+    }
+    await handle_update(event(1, "repos: web, API\nDo not register"), settings, store)
+    assert await store.task(-42, 10) is None
+    assert await deliver_one(bot, store)
+    reply = bot.send_message.await_args.kwargs["text"]
+    assert "Project alias 'API' is ambiguous: it matches 'API', 'api'." in reply
+    assert "projects.toml" in reply and "private-" not in reply
+
+    await handle_update(event(2, "WEB: Corrected request"), settings, store)
+    assert (await store.task(-42, 10)).projects == {"web": "web-url"}
+
+
 async def test_confirmation_retried_after_restart(settings, store, open_store, bot, catalog, intake_log):
     message = event(5, "repos: api, ui\nSample request")
     await handle_update(message, settings, store)
