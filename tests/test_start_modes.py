@@ -305,6 +305,79 @@ async def test_draft_handoff_is_single_use_across_restart(settings, store, open_
     assert await queue.next_run(int(time()), 60) is None
 
 
+async def test_auto_scope_and_question_free_completion_after_restart(settings, store, open_store, bot, catalog, db_path):
+    await handle_update(event(1, "/auto", thread_id=None, is_topic=False), settings, store)
+    await handle_update(event(2, "/auto", thread_id=11), settings, store)
+    await deliver_all(bot, store)
+    assert all("registered task's original topic" in call.kwargs["text"] for call in bot.send_message.await_args_list)
+    assert not await store.task(-42, 11)
+    await handle_update(event(3), settings, store)
+    await deliver_all(bot, store)
+    explore = buttons(bot)["Explore"]
+    assert not (await store.task(-42, 10)).auto_enabled
+    await handle_update(event(4, "/auto", user_id=8), settings, store)
+    assert not await store.was_processed(4)
+    await pick(bot, store, settings, 5, explore)
+    await store.finish_preparation(await store.claim_preparation(), None)
+    queue = DraftQueue(store.engine, settings)
+    first = await queue.next_run(int(time()), 60)
+    thread = str(uuid4())
+    assert await queue.launched(first)
+    await queue.thread(first, thread)
+    enable = event(6, "/auto")
+    await handle_update(enable, settings, store)
+    await queue.finish(first, result={"questions": ["Which output?"]})
+    await queue.cleaned(first)
+    await deliver_all(bot, store)
+    assert await store.claim_preparation() is None
+    assert any("Which output?" in call.kwargs["text"] for call in bot.send_message.await_args_list)
+    await store.engine.dispose()
+    store = await open_store()
+    await handle_update(enable, settings, store)
+    await handle_update(event(7, "/details"), settings, store)
+    await deliver_all(bot, store)
+    assert "Automation: on" in bot.send_message.await_args.kwargs["text"]
+    await handle_update(event(8, "JSON output"), settings, store)
+    queue = DraftQueue(store.engine, settings)
+    followup = await queue.next_run(int(time()), 60)
+    assert followup.resume_thread == thread
+    await queue.finish(followup, result={"answer": "No further questions."})
+    await queue.finish(followup, result={"answer": "Repeated completion."})
+    await queue.cleaned(followup)
+    await handle_update(event(9, "/auto"), settings, store)
+    await store.engine.dispose()
+    store = await open_store()
+    job = await store.claim_preparation()
+    assert job.mode == start_modes.DRAFT and not (await store.task(-42, 10)).auto_enabled
+    await store.finish_preparation(job, None)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT user_id FROM automation_grants WHERE disabled_at IS NOT NULL").fetchall() == [(7,)]
+        assert db.execute("SELECT run_id FROM draft_runs WHERE automation_id IS NOT NULL").fetchall() == [(followup.run_id,)]
+    draft = await DraftQueue(store.engine, settings).next_run(int(time()), 60)
+    assert (draft.stage, draft.resume_thread) == ("SPEC_DRAFTING", thread)
+
+
+@pytest.mark.parametrize("mode,switched_off", [("Explore", True), ("Ask", False)])
+async def test_auto_does_not_promote_ask_or_run_after_off(mode, switched_off, settings, store, bot, catalog):
+    await handle_update(event(1), settings, store)
+    await deliver_all(bot, store)
+    await pick(bot, store, settings, 2, buttons(bot)[mode])
+    await handle_update(event(3, "/auto"), settings, store)
+    await store.finish_preparation(await store.claim_preparation(), None)
+    queue = DraftQueue(store.engine, settings)
+    run = await queue.next_run(int(time()), 60)
+    if switched_off:
+        await handle_update(event(4, "/auto"), settings, store)
+    await queue.finish(run, result={"answer": "Ready."})
+    await deliver_all(bot, store)
+    assert "Draft specification" in buttons(bot)
+    assert not await store.claim_preparation()
+    if switched_off:
+        await handle_update(event(5, "/auto"), settings, store)
+        await store.check_auto_approvals(settings)
+        assert not await store.claim_preparation()
+
+
 async def test_concurrent_followups_bind_to_the_first_thread_at_reservation(settings, store, bot, catalog):
     await handle_update(event(1), settings, store)
     await deliver_all(bot, store)

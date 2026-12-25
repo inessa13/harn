@@ -6,6 +6,7 @@ from time import monotonic
 from sqlalchemy.exc import OperationalError
 
 from . import start_modes
+from .display_state import PREPARATION, display
 
 
 ACTIVE_STATES = (
@@ -95,10 +96,10 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
     try:
         async with engine.connect() as conn:
             rows = (await conn.exec_driver_sql("""
-                SELECT t.id, t.state, t.missing, t.complete, coalesce(p.failed,0) AS title_failed,
+                SELECT t.id, t.state, task.start_mode, t.missing, t.complete, coalesce(p.failed,0) AS title_failed,
                        CASE WHEN t.state='FAILED' AND json_valid(t.latest_failure)
                             THEN json_extract(t.latest_failure, '$.stage') END AS stage
-                FROM task_topics t LEFT JOIN topic_titles p USING (chat_id, thread_id)
+                FROM task_topics t JOIN tasks task ON task.id=t.id LEFT JOIN topic_titles p ON p.chat_id=t.chat_id AND p.thread_id=t.thread_id
                 WHERE t.chat_id=? ORDER BY t.id
             """, (chat_id,))).all()
     except OperationalError:
@@ -107,9 +108,10 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
         available = False
     else:
         available = True
-        active = Counter(row.state for row in rows if row.state in ACTIVE_STATES)
+        active = Counter(display(row.state, row.start_mode) for row in rows if row.state in ACTIVE_STATES)
         lines = [f"In-progress tasks: {sum(active.values())}"]
-        lines.extend(f"{state}: {active[state]}" for state in ACTIVE_STATES if state in active)
+        states = dict.fromkeys(("NEW", "Spec", *PREPARATION.values(), *ACTIVE_STATES))
+        lines.extend(f"{state}: {active[state]}" for state in states if state in active)
         failed = Counter()
         lost = []
         title_failures = 0

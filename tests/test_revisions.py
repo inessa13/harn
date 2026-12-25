@@ -120,7 +120,7 @@ async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_s
         assert db.execute("SELECT count(*) FROM draft_runs").fetchone() == (2,)
     with ZipFile(BytesIO(data)) as archive:
         assert {path: archive.read(path) for path in archive.namelist()} == expected
-    assert sent["message_thread_id"] == 55 and digest in sent["text"]
+    assert sent["message_thread_id"] == 55 and "revision v1" in sent["text"] and digest not in sent["text"]
     assert approve_v1.text == "Approve v1"
     assert "Read v1" in task_details(await store.task(-42, 55))
 
@@ -188,7 +188,7 @@ async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_s
     assert "".join(part["text"] for part in parts[:-1]) == f"Task #2 · revision v2\n{summary}\n\nContext window occupied: 20%."
     assert all(len(part["text"].encode("utf-16-le")) <= 8192 for part in parts)
     second_card = parts[-1]
-    assert "SHA-256:" in second_card["text"] and "Context window" not in second_card["text"]
+    assert "SHA-256:" not in second_card["text"] and "Context window" not in second_card["text"]
     assert second_card["reply_markup"].inline_keyboard[0][1].text == "Approve v2"
     retired = bot.edit_message_reply_markup.await_args.kwargs
     assert retired["message_id"] == 801 and retired["reply_markup"].inline_keyboard == [[read_v1]]
@@ -223,7 +223,7 @@ async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_s
         approved_sha, stored_sha = db.execute("""
             SELECT a.sha256, v.sha256 FROM draft_approvals a JOIN draft_revisions v USING(task_id, revision)
         """).fetchone()
-    assert approved_sha == stored_sha and approved_sha in second_card["text"]
+    assert approved_sha == stored_sha and approved_sha not in second_card["text"]
 
 
 @pytest.mark.asyncio
@@ -277,7 +277,7 @@ async def test_upgrade_zip_delivery(settings, store, open_store, db_path, bot, d
         bot.edit_message_reply_markup.assert_not_awaited()
     bot.send_document.assert_not_awaited()
     card = bot.send_message.await_args.kwargs
-    assert f"revision v2\nSHA-256: {digest}" in card["text"] and "notes/binary" in card["text"]
+    assert "revision v2" in card["text"] and digest not in card["text"] and "notes/binary" in card["text"]
     [[read_v2]] = card["reply_markup"].inline_keyboard
     await handle_update(approval_event(31, "approve:" + key, message_id=803), settings, store, bot)
     assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"

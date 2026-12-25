@@ -150,6 +150,10 @@ async def move(conn, row, phase, **values):
 async def notice(conn, row, text, markup=None, key=None):
     state = (await conn.exec_driver_sql("SELECT state FROM tasks WHERE id=?", (row.task_id,))).scalar_one()
     label = "DECLINED" if state == "DECLINED" else "IMPLEMENTED"
+    automatic = (await conn.exec_driver_sql("SELECT automation_id FROM release_previews WHERE token=?",
+                                            (row.token,))).scalar_one_or_none()
+    if automatic:
+        text = "Automatic release\n" + text
     await conn.exec_driver_sql(
         """
         INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)

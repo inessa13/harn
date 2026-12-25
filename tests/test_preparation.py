@@ -508,7 +508,7 @@ async def test_retry_after_catalog_correction_and_handoff_restart(
     await handle_update(event(4, "/details"), settings, store)
     await deliver_one(bot, store)
     pending = bot.send_message.await_args.kwargs["text"]
-    assert "Task #1 · PREPARING" in pending and "verification_command" not in pending
+    assert "Task #1 · Spec" in pending and "verification_command" not in pending
     job = await store.claim_preparation()
     caplog.set_level(logging.INFO)
     assert await prepare_one(settings, store)
@@ -526,7 +526,7 @@ async def test_retry_after_catalog_correction_and_handoff_restart(
     notice = bot.send_message.await_args.kwargs
     assert notice["chat_id"] == -42 and notice["message_thread_id"] == 10
     heading, explanation = notice["text"].split("\n")
-    assert heading == "Task #1 · SPEC_DRAFTING" and "workspace is ready" in explanation
+    assert heading == "Task #1 · Spec" and "workspace is ready" in explanation
     assert "drafting is queued" in explanation
     assert not await deliver_one(bot, store)
     await handle_update(event(5, "/details"), settings, store)

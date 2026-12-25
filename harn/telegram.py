@@ -40,6 +40,7 @@ from .commands import (
 )
 from .config import Settings
 from .delivery import dispatch
+from .display_state import display
 from .interfaces import Delivery, ProviderError
 from .intake import IncomingMessage, InvalidRequest, TaskRequest, has_repos_header
 from .review import card, read_button, reader, shorten
@@ -157,6 +158,9 @@ async def handle_command(
     elif command == "status" and incoming.thread_id == 1:
         await topic_titles.request_status(store, incoming)
         return
+    elif command == "auto":
+        await store.toggle_auto(incoming, settings)
+        return
     elif incoming.thread_id == 1:
         reply = ("Use /ask in a dedicated task topic to leave Explore or Ask, or to ask about a draft awaiting approval." if command == "ask"
                  else f"Open a dedicated topic to use /{command}." if command in {"notes", "delete", "decline"} else TOPIC_HINT)
@@ -185,7 +189,7 @@ async def handle_command(
         if task is None:
             reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
         elif command == "status":
-            reply = f"Task #{task.id} · {task.state}"
+            reply = f"Task #{task.id} · {display(task.state, task.start_mode)}"
             if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
                 reply += " · waiting for start selection"
             for line in task_progress(task):
@@ -253,7 +257,7 @@ async def handle_command(
                     _, controls = await spec_repair_runs.describe(conn, task.id, markup)
                 if controls:
                     markup = controls
-    await store.queue_reply(incoming, reply, markup=markup)
+    await store.queue_reply(incoming, reply, markup=markup, literal=command == "repos")
 
 
 async def show_revision(client: Bot, store: Store, message: Message, data: str) -> None:
@@ -299,7 +303,16 @@ async def handle_release_click(client, settings, store, incoming, query):
     except TelegramAPIError:
         log.info("Could not acknowledge release click for update %s", incoming.update_id)
     _, action, key, *_ = query.data.split(":")
-    if action in ("p", "t"):
+    if action == "r":
+        try:
+            response = await releases.reveal(settings, store, incoming, query.data, click)
+        except (ProviderError, CatalogUnavailable, ValueError):
+            response = "Release history is unavailable. Reopen the project history."
+        if response:
+            await store.queue_reply(incoming, response)
+        else:
+            await release_controls.edit(client, store, incoming.chat_id, message.message_id)
+    elif action in ("p", "t"):
         response = await releases.callback(settings, store, incoming, query.data)
         if response:
             await store.queue_reply(incoming, response)
@@ -380,7 +393,7 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:", "rel:h:", "rel:p:", "rel:t:")):
+                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:", "rel:h:", "rel:p:", "rel:r:", "rel:t:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
                 else:
@@ -542,7 +555,7 @@ class TelegramNotifier:
 
     async def deliver(self, reply) -> Delivery:
         bot, store = self.bot, self.store
-        text = display_commits(reply.text)
+        text = reply.text if reply.literal else display_commits(reply.text)
         try:
             if reply.source == "release_cleanup" and reply.reply_to is not None:
                 keyboard = InlineKeyboardMarkup.model_validate_json(reply.markup) if reply.markup else None

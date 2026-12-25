@@ -12,11 +12,12 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from . import (
-    artifact_runs, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls, release_runs,
+    artifact_runs, automation, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls, release_runs,
     rollback_runs, session_usage, spec_recordings, spec_repair_runs, start_modes, task_topics, topic_prompts, topic_titles,
     verification_runs,
 )
 from .config import DEFAULT_DRAFT_MODEL, Settings
+from .display_state import display
 from .intake import IncomingMessage, has_repos_header
 from .revisions import RevisionError, binding, snapshot_files
 from .status import LoopHealth
@@ -36,6 +37,7 @@ class PendingReply:
     markup: str | None = None
     reply_to: int | None = None
     generation: int | None = None
+    literal: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class Task:
     conversation_pending: bool = False
     progress: str | None = None
     draft_action: bool = False
+    auto_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -166,6 +169,7 @@ class Store:
                 await publication_runs.migrate(conn)
                 await rollback_runs.migrate(conn)
                 await release_runs.migrate(conn)
+                await automation.migrate(conn)
                 await release_controls.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS revision_readers (
@@ -178,12 +182,16 @@ class Store:
                     await conn.exec_driver_sql("ALTER TABLE revision_readers ADD COLUMN closing INTEGER NOT NULL DEFAULT 0")
                     await conn.exec_driver_sql("ALTER TABLE revision_readers ADD COLUMN next_attempt_at INTEGER")
                 await conn.exec_driver_sql("""
-                    UPDATE preparation_events AS e SET reply = 'Task #' || task_id || ' · SPEC_DRAFTING' ||
+                    UPDATE preparation_events AS e SET reply = 'Task #' || task_id || ' · Spec' ||
                         char(10) || CASE WHEN EXISTS (SELECT 1 FROM draft_runs WHERE task_id = e.task_id)
                             THEN ? ELSE 'The workspace is ready. Use /retry in this topic to start drafting.' END
                     WHERE next_attempt_at IS NOT NULL AND reply LIKE
                         '%This version does not start specification drafting automatically.'
                 """, (DRAFTING_NOTICE,))
+                await conn.exec_driver_sql("""
+                    UPDATE preparation_events SET reply=replace(reply,' · SPEC_DRAFTING'||char(10),' · Spec'||char(10))
+                    WHERE next_attempt_at IS NOT NULL AND reply LIKE 'Task #% · SPEC_DRAFTING%'
+                """)
                 # This row also queues the reply for the processed update.
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS processed_updates (
@@ -198,6 +206,12 @@ class Store:
                 columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(processed_updates)")}
                 if "markup" not in columns:
                     await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN markup TEXT")
+                if "literal" not in columns:
+                    await conn.exec_driver_sql("ALTER TABLE processed_updates ADD COLUMN literal INTEGER NOT NULL DEFAULT 0")
+                await conn.exec_driver_sql("""
+                    UPDATE processed_updates SET reply=replace(reply,' · RECORDING_SPEC'||char(10),' · Spec'||char(10))
+                    WHERE next_attempt_at IS NOT NULL AND task_id IS NOT NULL AND reply LIKE 'Task #% · RECORDING_SPEC%'
+                """)
                 await start_modes.refresh_pending_choosers(conn)
                 await conn.exec_driver_sql("""
                     CREATE TABLE IF NOT EXISTS usage_pages (
@@ -340,9 +354,7 @@ class Store:
                 reply = f"{start_modes.LABELS[choice]} is queued." if queued else "Ask is on. Send a question in this topic."
                 await conn.exec_driver_sql("UPDATE processed_updates SET reply = ?, next_attempt_at = 0 WHERE update_id = ?",
                                            (reply, message.update_id))
-            await conn.exec_driver_sql("""
-                UPDATE tasks SET state = ?, start_mode = ?, start_token = NULL, latest_failure = NULL WHERE id = ?
-            """, (choice if ready else "NEW", choice, task.id))
+            await start_modes.queue_preparation(conn, task.id, choice, ready=ready)
             if choice in start_modes.CONVERSATIONS:
                 await conn.exec_driver_sql("UPDATE topic_modes SET notes = 0 WHERE chat_id = ? AND thread_id = ?",
                                            (message.chat_id, message.thread_id))
@@ -421,7 +433,8 @@ class Store:
                         publication, *await artifact_runs.describe(conn, row.id),
                         start_mode=row.start_mode,
                         conversation_pending=row.state in start_modes.CONVERSATIONS and await start_modes.pending(conn, row.id),
-                        progress=progress, draft_action=row.state in start_modes.CONVERSATIONS and bool(row.start_token))
+                        progress=progress, draft_action=row.state in start_modes.CONVERSATIONS and bool(row.start_token),
+                        auto_enabled=bool(await automation.grant(conn, row.id)))
 
     async def history(self, task_id: int) -> list[str]:
         async with self.engine.connect() as conn:
@@ -494,7 +507,7 @@ class Store:
                 notice = {start_modes.DRAFT: DRAFTING_NOTICE,
                           start_modes.EXPLORE: "The workspace is ready. Exploration is queued.",
                           start_modes.ASK: "The workspace is ready. The first Ask turn is queued."}[job.mode]
-                reply = f"Task #{job.task_id} · {state}\n{notice}"
+                reply = f"Task #{job.task_id} · {display(state, job.mode)}\n{notice}"
             else:
                 details = json.dumps({"stage": failure.stage, "reason": failure.reason, "project": failure.project})
                 changed = await conn.exec_driver_sql(
@@ -744,41 +757,52 @@ class Store:
             """, (message_id, chat_id, topic))
             return bool(result.rowcount)
 
-    async def approve(self, update_id: int, user_id: int, chat_id: int, topic: int,
-                      message_id: int, key: str, settings: Settings) -> bool | str:
+    async def approve(self, update_id: int | None, user_id: int | None, chat_id: int, topic: int,
+                      message_id: int | None, key: str | None, settings: Settings) -> bool | str:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            automatic = update_id is None
             review = (await conn.exec_driver_sql("""
-                SELECT v.task_id, v.revision, v.run_id, v.sha256, v.archive FROM draft_revisions v
+                SELECT v.task_id, v.revision, v.run_id, v.sha256, v.archive, v.approval_key FROM draft_revisions v
                 JOIN tasks t ON t.id = v.task_id JOIN draft_events e ON e.run_id = v.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
-                  AND e.kind = 'card' AND e.message_id = ? AND v.approval_key = ?
+                  AND e.kind = 'card' AND e.message_id IS NOT NULL
+                  AND (? OR (e.message_id = ? AND v.approval_key = ?))
                   AND v.revision = (SELECT MAX(revision) FROM draft_revisions WHERE task_id = t.id)
                   AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
                                   ORDER BY rowid DESC LIMIT 1)
-            """, (chat_id, topic, message_id, key))).first()
-            if review is None or binding(review.run_id, review.revision, review.sha256) != key:
+            """, (chat_id, topic, automatic, message_id, key))).first()
+            if review is None or binding(review.run_id, review.revision, review.sha256) != review.approval_key:
                 return False
+            grant = None
+            if automatic:
+                grant = await automation.authorized(conn, review.task_id, settings)
+                if not grant or await artifact_runs.job_state(conn, review.task_id):
+                    return False
+                user_id = grant.user_id
             try:
                 if None in snapshot_files(review.archive, review.sha256).values():
                     return False
             except RevisionError:
                 return False
             if await draft_runs.questions_pending(conn, review.task_id):
+                if automatic:
+                    return False
                 incoming = IncomingMessage(update_id, chat_id, topic, user_id, "")
                 if await self.save_topic_update(conn, incoming, draft_runs.ASK_PENDING, task_id=review.task_id):
                     return draft_runs.ASK_PENDING
                 return False
-            inserted = await conn.exec_driver_sql("""
-                INSERT INTO processed_updates(update_id, task_id, chat_id, thread_id, reply)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT(update_id) DO NOTHING
-            """, (update_id, review.task_id, chat_id, topic,
-                  f"Task #{review.task_id} · RECORDING_SPEC\nRevision v{review.revision} approved."))
-            if not inserted.rowcount:
-                return False
+            notice = f"Task #{review.task_id} · Spec\nRevision v{review.revision} approved"
+            if automatic:
+                await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply) VALUES (?, 'auto_approval', ?)",
+                                           (review.run_id, notice + " automatically."))
+            else:
+                incoming = IncomingMessage(update_id, chat_id, topic, user_id, "")
+                if not await self.save_topic_update(conn, incoming, notice + ".", task_id=review.task_id):
+                    return False
             await conn.exec_driver_sql("""
-                INSERT INTO draft_approvals(task_id, revision, sha256, user_id) VALUES (?, ?, ?, ?)
-            """, (review.task_id, review.revision, review.sha256, user_id))
+                INSERT INTO draft_approvals(task_id, revision, sha256, user_id, automation_id) VALUES (?, ?, ?, ?, ?)
+            """, (review.task_id, review.revision, review.sha256, user_id, grant.id if grant else None))
             await conn.exec_driver_sql(
                 "UPDATE tasks SET state = 'RECORDING_SPEC' WHERE id = ?", (review.task_id,)
             )
@@ -793,6 +817,36 @@ class Store:
                 UPDATE revision_readers SET closing=1,next_attempt_at=0 WHERE task_id=? AND NOT closing
             """, (review.task_id,))
             return True
+
+    async def check_auto_approvals(self, settings: Settings) -> None:
+        async with self.engine.connect() as conn:
+            topics = (await conn.exec_driver_sql("""
+                SELECT t.thread_id FROM tasks t JOIN automation_grants g ON g.task_id=t.id
+                WHERE t.chat_id=? AND t.state='WAITING_APPROVAL' AND g.disabled_at IS NULL
+            """, (settings.chat_id,))).scalars().all()
+        for topic in topics:
+            await self.approve(None, None, settings.chat_id, topic, None, None, settings)
+
+    async def toggle_auto(self, message: IncomingMessage, settings: Settings) -> None:
+        if message.access_denial_reason(settings.chat_id, settings.allowed_user_ids, allow_general=True):
+            return
+        async with self.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            task = (await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+                    if (message.thread_id or 0) > 1 else None)
+            if not task or (await conn.exec_driver_sql("SELECT missing FROM task_topics WHERE id=?", (task.id,))).scalar():
+                await self.save_topic_update(conn, message, automation.SCOPE)
+                return
+            grant = await automation.grant(conn, task.id)
+            reply = ("Automation: off. No new automatic actions will start; already admitted work is not canceled."
+                     if grant else "Automation: on for this task. Questions and manual-only decisions still require a reply or action.")
+            if not await self.save_topic_update(conn, message, reply, task_id=task.id):
+                return
+            if grant:
+                await conn.exec_driver_sql("UPDATE automation_grants SET disabled_at=CURRENT_TIMESTAMP WHERE id=?", (grant.id,))
+            else:
+                await conn.exec_driver_sql("INSERT INTO automation_grants(id,task_id,user_id) VALUES (?,?,?)",
+                                           (uuid4().hex, task.id, message.user_id))
 
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
@@ -820,15 +874,16 @@ class Store:
             """, (chat_id, model))
             return True
 
-    async def queue_reply(self, message: IncomingMessage, text: str, *, markup: str | None = None) -> None:
+    async def queue_reply(self, message: IncomingMessage, text: str, *, markup: str | None = None,
+                          literal: bool = False) -> None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
                 """
-                INSERT INTO processed_updates (update_id, chat_id, thread_id, reply, markup)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO processed_updates (update_id, chat_id, thread_id, reply, markup, literal)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(update_id) DO NOTHING
             """,
-                (message.update_id, message.chat_id, message.thread_id or 1, text, markup),
+                (message.update_id, message.chat_id, message.thread_id or 1, text, markup, literal),
             )
 
     async def next_reply(self, now: int) -> PendingReply | None:
@@ -836,7 +891,9 @@ class Store:
             await conn.exec_driver_sql("BEGIN")
             result = await conn.exec_driver_sql(
                 """
-                SELECT id, chat_id, thread_id, reply, event, markup, reply_to FROM (
+                SELECT id, chat_id, thread_id, reply, event, markup, reply_to, NULL AS generation,
+                       CASE WHEN event='command' THEN (SELECT literal FROM processed_updates WHERE update_id=id)
+                            ELSE 0 END AS literal FROM (
                     SELECT update_id AS id, chat_id, thread_id, reply, 'command' AS event, next_attempt_at, markup,
                            NULL AS reply_to
                     FROM processed_updates WHERE next_attempt_at <= ?

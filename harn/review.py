@@ -28,7 +28,7 @@ def shorten(text: str, limit: int) -> str:
 
 
 def card(revision) -> tuple[str, InlineKeyboardMarkup | None]:
-    text = f"{heading(revision)}\nSHA-256: {revision.sha256}"
+    text = heading(revision)
     try:
         files = snapshot_files(revision.archive, revision.sha256)
     except RevisionError as exc:

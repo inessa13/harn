@@ -204,13 +204,13 @@ async def preview(store, message, project, version, snapshot):
         return await save_preview(conn, message, project, version, snapshot)
 
 
-async def save_preview(conn, message, project, version, snapshot, *, origin_update=None):
+async def save_preview(conn, message, project, version, snapshot, *, origin_update=None, automation_id=None):
     token = token_hex(16)
     await conn.exec_driver_sql("""
-        INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot,origin_update)
-        VALUES (?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO release_previews(token,task_id,alias,chat_id,thread_id,user_id,service,generation,snapshot,origin_update,automation_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)
     """, (token, project.task_id, project.alias, message.chat_id, message.thread_id, message.user_id,
-          service(project.repository), version, json.dumps(snapshot), origin_update))
+          service(project.repository), version, json.dumps(snapshot), origin_update, automation_id))
     return token
 
 
@@ -271,7 +271,7 @@ async def pending(store, message, token):
 async def active(store, chat_id, token=None):
     async with store.engine.connect() as conn:
         return (await conn.exec_driver_sql("""
-            SELECT a.*,COALESCE(r.merge_snapshot,p.snapshot) AS snapshot,p.chat_id,p.thread_id,p.user_id,
+            SELECT a.*,COALESCE(r.merge_snapshot,p.snapshot) AS snapshot,p.chat_id,p.thread_id,p.user_id,p.automation_id,
                    unixepoch()-unixepoch(a.created_at) AS age FROM release_attempts a
             JOIN release_previews p USING(token) LEFT JOIN rebases r USING(token)
             WHERE p.chat_id=? AND a.state NOT IN ('FAILED','RELEASED') AND (? IS NULL OR a.token=?)
@@ -303,12 +303,15 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             services = await published(conn, row.task_id)
             if state == "RELEASED":
                 await finalization_runs.schedule(conn, row.task_id, services)
-            info = json.loads((await conn.exec_driver_sql("""
-                SELECT COALESCE(r.merge_snapshot,p.snapshot) FROM release_previews p
+            origin = (await conn.exec_driver_sql("""
+                SELECT COALESCE(r.merge_snapshot,p.snapshot) AS snapshot,p.automation_id FROM release_previews p
                 LEFT JOIN rebases r USING(token) WHERE p.token=?
-            """, (row.token,))).scalar_one())
+            """, (row.token,))).one()
+            info = json.loads(origin.snapshot)
             title = {"RELEASED": "✅ Released", "FAILED": "❌ Release failed", "UNKNOWN": "⚠️ Outcome unknown · Release",
                      "DEPLOYING": "🚀 Deployment started"}[state]
+            if origin.automation_id:
+                title += " automatically" if state == "RELEASED" else " · Automatic release"
             text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
                     f"Commit: {revision or short(row.candidate or info['head'])}\nPull request: {info['url']}")
             if state in ("UNKNOWN", "FAILED"):
