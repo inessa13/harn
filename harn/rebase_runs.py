@@ -62,6 +62,9 @@ def verified_update(row, data):
     source = data.get("external_head", row.head)
     if not full_sha(source) or ("external_head" in data and source == row.head):
         return False
+    if data.get("versioning"):
+        return (row.tested == row.candidate and row.checked == "passed" and row.exit_code == 0 and not row.failure
+                and (data["current"] or row.candidate != source))
     if "current" in data and (row.candidate == source) != data["current"]:
         return False
     if data.get("current") and source == row.head:

@@ -38,9 +38,14 @@ def history(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("version,locked,existing,error", [
     ("0.1.1", None, None, None),
-    ("0.1.0", None, None, None),
+    ("0.2.0", None, None, None),
+    ("0.1.0", None, None, "must advance"),
     ("0.1.1", "0.1.0", None, "same stable"),
-    ("0.0.9", None, None, "decreases"),
+    ("0.0.9", None, None, "must advance"),
+    ("0.1.2", None, None, "must advance"),
+    ("0.2.1", None, None, "must advance"),
+    ("0.3.0", None, None, "must advance"),
+    ("1.0.0", None, None, "must advance"),
     ("0.2.0rc1", None, None, "same stable"),
     ("0.1.1", None, "different target", "already exists"),
 ])
@@ -58,6 +63,20 @@ def test_release_pr_checks(history, monkeypatch, version, locked, existing, erro
         remote_tag.assert_not_called()
     with pytest.raises(ValueError, match="test merge commit"):
         release_version.check(before, source)
+
+
+def test_stale_pr_cannot_pass_using_a_test_merge_on_new_master(history):
+    before, merge = history
+    current, _ = merge("0.1.0")
+    git = release_version.git
+    git("checkout", "-b", "stale", before)
+    Path("feature").touch()
+    git("add", "feature")
+    git("commit", "-m", "Feature")
+    git("checkout", "master")
+    git("merge", "--no-ff", "--no-edit", "stale")
+    with pytest.raises(ValueError, match="up to date"):
+        release_version.check(current, git("rev-parse", "HEAD"))
 
 
 def test_post_merge_targets_original_commit_and_ordinary_merge_is_untagged(history, monkeypatch):

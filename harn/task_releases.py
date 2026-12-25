@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from . import automation, draft_runs, rebase_git, release_controls as controls
 from . import release_runs as journal
+from . import release_versioning as versioning
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .deployments import Deployments, Run
 from .git_providers import merge_token, provider_for
@@ -28,6 +29,7 @@ log = logging.getLogger(__name__)
 STALE = "Release unavailable or changed. Open /details for a fresh preview."
 UNKNOWN = "Ask an operator to reconcile the PR and CI before taking further action. Do not retry."
 RETRY = "Use /details to review a new attempt."
+TAG_WAIT_SECONDS = 300
 
 
 async def lookup(store, topic, *, alias=None, selection=None, attempt=None):
@@ -60,10 +62,13 @@ async def lookup(store, topic, *, alias=None, selection=None, attempt=None):
 async def adapters(settings, project):
     repo = Repository.parse(project.repository)
     catalog = await asyncio.to_thread(load_catalog, settings, fresh=True)
-    url = project_url(catalog.get(project.alias, {}))
+    entry = catalog.get(project.alias, {})
+    url = project_url(entry)
     try:
         if url and Repository.parse(url) == repo:
-            return provider_for(repo, settings), Deployments(repo, settings)
+            api = provider_for(repo, settings)
+            api.catalog_entry = entry
+            return api, Deployments(repo, settings)
     except ValueError:
         pass
     raise Blocked("Restore the registered repository in the catalog.")
@@ -103,6 +108,7 @@ async def prove(api, live, master=None):
     if (len(parents) != 2 or parents[1] != live.pr.sha or (master and parents[0] != master)
             or not await api.ancestor(live.merge, live.master)):
         raise Blocked("Cannot prove the verified merge and its parents on master.")
+    return parents[0]
 
 
 async def source_tip(api, source):
@@ -133,13 +139,30 @@ def classify(repository, task, head, master):
         return context["digest"] if context else "clean"
 
 
-async def proposal(settings, project, *, standalone=False, waiting=False, preview=False):
+def release_policy(api, repo):
+    return versioning.resolve(repo, getattr(api, "catalog_entry", {}))
+
+
+def version_status(data):
+    plan = data.get("versioning")
+    if not plan:
+        return "Release versioning is not configured for this project."
+    if not plan.get("version"):
+        return "Historical unversioned release; no tag is required."
+    tag = f" · Expected tag: {plan['tag']}" if plan["tag"] else ""
+    return f"Release version: {plan['version']}{tag}"
+
+
+async def proposal(settings, project, *, standalone=False, waiting=False, preview=False, prepared=False):
     api, ci = await adapters(settings, project)
     discover = not project.candidate and not project.merge_sha
     live = await inspect(api, project, discover=discover)
     pr = live.pr
     external = pr.sha != project.sha
     replacement = pr.number != project.pr_number
+    plan = None
+    saved = getattr(project, "release_versioning", None)
+    policy = None if standalone or (project.candidate and not saved) else release_policy(api, pr.repository)
     if pr.state == PullState.OPEN:
         if not discover:
             raise Blocked("The saved deployment requires a merged PR. Check the previous deployment.")
@@ -166,15 +189,18 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             live = replace(live, counts=counts)
         else:
             current = await api.ancestor(live.master, pr.sha)
+        if policy:
+            plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master,
+                                           getattr(project, "release_evidence", ""))
         if not standalone:
-            if current and not external and not waiting:
+            if current and not external and not waiting and (not policy or prepared):
                 if not live.current_base:
                     raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
                 if not live.ready:
                     raise Blocked("PR is not ready. Check conflicts, branch protection and required checks.")
             if pr.repository.host == Host.GITHUB:
                 merge_token(settings)
-        needs_update = not current or external or replacement
+        needs_update = not current or external or replacement or (plan is not None and not prepared)
         action = "rebase" if standalone else ("update" if needs_update else "merge")
         candidate = None
     else:
@@ -182,9 +208,16 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             raise Blocked("Only an open PR can be rebased.")
         if pr.state == PullState.CLOSED:
             raise Blocked("PR closed without merge.")
-        await prove(api, live)
+        parent = await prove(api, live)
+        if saved:
+            if saved["policy"] != policy:
+                raise Blocked("The saved release versioning policy changed. Restore it before retrying.")
+            plan = saved
+        elif policy:
+            plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, "",
+                                           merge=live.merge, parent=parent) or {"policy": policy}
         action = "retry" if project.candidate else "manual"
-        candidate = project.candidate or live.master
+        candidate = project.candidate or (live.merge if plan and plan.get("tag") else live.master)
         if project.candidate and (project.merge_sha != live.merge
                                   or not await api.ancestor(live.merge, candidate)
                                   or not await api.ancestor(candidate, live.master)):
@@ -199,6 +232,8 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
                     url=pr.url, number=pr.number,
                     source=pr.source, head=project.sha, master=live.master, target=pr.target, merge=live.merge,
                     candidate=candidate, staging=staging, warning=not included)
+    if plan:
+        snapshot["versioning"] = plan
     if pr.state == PullState.OPEN:
         snapshot.update(approval=project.approval, current=current)
         if external:
@@ -225,7 +260,7 @@ async def describe(data, settings, live=None):
     title = "Confirm rebase" if standalone else "Confirm release"
     text = f"{title}\n\nTask: #{data['task']}\nService: {data['alias']}\n"
     if not standalone:
-        text += "Environment: staging\n"
+        text += f"Environment: staging\n{version_status(data)}\n"
     if previous:
         text += f"Previous PR: #{previous['number']} {previous['url']}\n"
     text += f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
@@ -250,6 +285,7 @@ async def describe(data, settings, live=None):
     if data["action"] in ("rebase", "update", "merge"):
         steps = []
         replay = data.get("replay")
+        plan = data.get("versioning")
         if not data["current"]:
             if replay in (None, "unavailable"):
                 return text + "Rebase required. The replay could not be checked safely. Refresh the preview after checking the task branch and master."
@@ -260,17 +296,25 @@ async def describe(data, settings, live=None):
                 label = "Resolve conflicts" if standalone else "Resolve conflicts and release"
                 text += f"Rebase required. Conflicts detected. {label} starts Codex.\n\n"
                 steps.append("Resolve the conflicts using the approved specification")
-            steps.extend(("Run saved tests", "Push the verified commit to the task branch"))
+            if not plan:
+                steps.extend(("Run saved tests", "Push the verified commit to the task branch"))
         elif external:
             text += "No rebase needed. The external head still needs verification.\n\n"
-            steps.extend(("Run saved tests", f"Mark {revisions[external]} as verified"))
+            if not plan:
+                steps.extend(("Run saved tests", f"Mark {revisions[external]} as verified"))
         else:
             text += "No rebase needed.\n\n"
         if previous:
             steps.append(f"Use PR #{data['number']} for this task")
         conflict = not data["current"] and replay != "clean"
         if not standalone:
-            steps.extend(("Merge into master after required checks pass", "Deploy the merge commit to staging"))
+            if plan:
+                steps.extend(("Prepare or reuse the release version", "Run saved tests on the exact candidate",
+                              "Update the existing PR branch if the candidate changed"))
+            steps.append("Merge into master after required checks pass")
+            if plan and plan.get("tag"):
+                steps.append("Wait for the expected tag on the merge commit")
+            steps.append("Deploy the merge commit to staging")
         if steps:
             text += "Next steps\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1))
         if standalone:
@@ -281,8 +325,11 @@ async def describe(data, settings, live=None):
     elif data["action"] == "retry":
         text += f"No rebase needed. Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
-        later = ", including later changes" if data["candidate"] != data["merge"] else ""
-        text += f"Already merged. No rebase needed. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
+        if (data.get("versioning") or {}).get("tag"):
+            text += f"Already merged. Deploy the proven merge {revisions[data['candidate']]} after its exact tag is verified. No merge will occur."
+        else:
+            later = ", including later changes" if data["candidate"] != data["merge"] else ""
+            text += f"Already merged. No rebase needed. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
     if data["warning"]:
         text += "\n⚠️ Deployment could remove changes from the current staging revision."
     return text
@@ -304,6 +351,7 @@ def confirmation(token, standalone=False, data=None):
 def compare(expected, observed):
     for field, label in (("master", "Master"), ("head", "Verified head"),
                          ("external_head", "Task branch"), ("number", "Pull request"), ("staging", "Staging"),
+                         ("versioning", "Release version plan"),
                          ("approval", "Approval"), ("action", "Release plan"), ("candidate", "Deployment commit")):
         before, after = expected.get(field), observed.get(field)
         if before == after:
@@ -465,7 +513,8 @@ async def resume(settings, store, row):
     project, _ = await lookup(store, row, alias=row.alias, attempt=row.id)
     if row.phase == "CONFIRMED":
         revision = await label(settings, data["repository"], row.candidate or data["head"])
-        fresh, api, live = await proposal(settings, project)
+        kwargs = {"prepared": True} if data.get("versioning") else {}
+        fresh, api, live = await proposal(settings, project, **kwargs)
         compare(data, fresh)
         intent = await journal.advance(store, row, "MERGING")
         if not intent:
@@ -481,6 +530,11 @@ async def resume(settings, store, row):
                 await journal.advance(store, intent, "MERGING", merge=sha)
         return
     api, ci = await adapters(settings, project)
+    plan = data.get("versioning") or {}
+    tag = plan.get("tag")
+    repo = Repository.parse(data["repository"])
+    if plan and release_policy(api, repo) != plan["policy"]:
+        raise Blocked("The saved release versioning policy changed. Restore it before continuing.")
     live = await inspect(api, project)
     if project.repository != data["repository"]:
         raise Blocked(STALE)
@@ -499,10 +553,12 @@ async def resume(settings, store, row):
     if row.phase == "MERGING":
         await journal.advance(store, row, "MERGED", merge=live.merge, candidate=live.merge)
         return
-    if (not merging and live.master != data["master"]) or not await api.ancestor(row.candidate, live.master):
+    if (not merging and not tag and live.master != data["master"]) or not await api.ancestor(row.candidate, live.master):
         raise Blocked(STALE)
-    if automatic and live.master != row.candidate:
+    if automatic and not tag and live.master != row.candidate:
         raise Blocked("Master changed after the merge. Review the deployment plan manually.")
+    if tag and not await tag_ready(store, row, repo, tag):
+        return
     revision = await label(settings, data["repository"], row.candidate)
     compare(data, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
     if automatic and not await api.ancestor(data["staging"]["sha"], row.candidate):
@@ -518,6 +574,28 @@ async def resume(settings, store, row):
         await journal.advance(store, intent, "UNKNOWN", reason=UNKNOWN, revision=revision)
     else:
         await journal.advance(store, intent, "DEPLOYING", run=run, revision=revision)
+
+
+async def tag_ready(store, row, repo, tag):
+    if not full_sha(row.merge_sha) or row.candidate != row.merge_sha:
+        raise Blocked("The expected release tag is not bound to the proven merge.")
+    evidence = "not visible"
+    try:
+        target = await asyncio.to_thread(versioning.tag_target, repo, tag)
+    except (WorkspaceError, OSError, subprocess.SubprocessError, ValueError):
+        evidence = "unverifiable"
+    else:
+        if target == row.merge_sha:
+            return True
+        if target is not None:
+            raise Blocked(f"Expected tag {tag} on merge {row.merge_sha}, but it points to {target}. "
+                          "Do not overwrite the tag. Ask a maintainer to reconcile it or use a new versioned release.")
+    if row.phase_age >= TAG_WAIT_SECONDS:
+        raise Blocked(f"Expected tag {tag} on merge {row.merge_sha} is {evidence}. "
+                      "Check remote access and rerun the tagging workflow for the original merge if needed; "
+                      "then retry deployment from /details. Do not merge again or tag a later commit.")
+    await journal.waiting_for_tag(store, row, tag)
+    return False
 
 
 async def check(settings, store, row):
@@ -540,7 +618,7 @@ def auto_plan(data):
         raise Blocked("An external head, replacement PR, manual merge or deployment retry requires manual confirmation.")
     if data["warning"]:
         raise Blocked("This plan may remove staging changes. Review the staging warning manually.")
-    if data["action"] == "update" and data.get("replay") != "clean":
+    if data["action"] == "update" and not data["current"] and data.get("replay") != "clean":
         raise Blocked("Replay is conflicting or inconclusive. Review the release plan manually.")
 
 
@@ -572,7 +650,8 @@ async def auto_admit(settings, store, task, project, grant):
                 raise Blocked("Verification history is inconsistent.")
             data, api, _ = await proposal(settings, project, preview=True)
             auto_plan(data)
-            if data["action"] == "update" and not await api.ancestor(data["staging"]["sha"], data["master"]):
+            if (data["action"] == "update" and not data["current"]
+                    and not await api.ancestor(data["staging"]["sha"], data["master"])):
                 raise Blocked("Replay may remove staging changes. Review the staging warning manually.")
         except OperationalError:
             raise
@@ -603,7 +682,8 @@ async def auto_admit(settings, store, task, project, grant):
         token = await journal.save_preview(conn, scope, current, version, data, automation_id=grant.id)
         if await journal.consume_locked(conn, scope, token, True):
             await auto_event(conn, task_id, f"auto-release:{token}",
-                             f"{alias}: staging release admitted automatically. Follow progress here or in /details.")
+                             f"{alias}: staging release admitted automatically. {version_status(data)} "
+                             "Follow progress here or in /details.")
 
 
 async def check_automation(settings, store):

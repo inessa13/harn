@@ -12,7 +12,7 @@ from uuid import uuid4
 import docker
 import pytest
 
-from harn import rebase_agent, rebases, release_runs, task_releases
+from harn import rebase_agent, rebases, release_runs, release_versioning, task_releases
 from harn.drafting import codex_command
 from harn.git_transport import Branch, WorkspaceError
 from harn.git_urls import Repository
@@ -25,6 +25,7 @@ from tests.test_publication import Remotes, verified
 from tests.test_rebase_git import git, repository
 from tests.test_recording import TOPIC
 from tests.test_release_runs import actor
+from tests.test_release_versioning import metadata
 
 pytestmark = pytest.mark.asyncio
 
@@ -292,6 +293,82 @@ async def test_automatic_clean_replay_verifies_and_recovers_before_release(store
     assert (await status(store, key)).phase == "DONE"
     assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
     assert host.merges == [check.sha] and host.deployments == ["f" * 40]
+
+
+@pytest.mark.parametrize("mode", ["manual-patch", "manual-conflict", "automatic-minor", "already-bumped", "stale-policy"])
+async def test_versioned_update_verifies_before_merge(store, settings, tmp_path, monkeypatch, bot, mode):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=mode == "manual-conflict")
+    backend = release_versioning.HarnPolicy()
+    monkeypatch.setitem(release_versioning.DEFAULTS, host.repo, "fixture-v1")
+    monkeypatch.setitem(release_versioning.POLICIES, host.repo, {"fixture-v1": backend})
+    source = tmp_path / "source"
+    metadata(source)
+    git(source, "add", "pyproject.toml", "uv.lock")
+    git(source, "commit", "-m", "Record baseline version")
+    git(source, "push", host.remote, "master")
+    host.master = host.destination = git(source, "rev-parse", "master")
+    git(source, "switch", host.pr.source)
+    if mode != "manual-conflict":
+        git(source, "rebase", "master")
+    if mode == "already-bumped":
+        metadata(source, "0.3.8")
+        git(source, "commit", "-am", "Prepare release 0.3.8")
+    git(source, "push", "--force", host.remote, host.pr.source)
+    head = git(source, "rev-parse", "HEAD")
+    host.ready = False
+    with sqlite3.connect(settings.database_path) as db:
+        for table in ("verification_projects", "verification_runs", "implementation_heads"):
+            db.execute(f"UPDATE {table} SET sha=? WHERE alias=?", (head, host.p.alias))
+        db.execute("UPDATE publications SET sha=?,remote_tip=? WHERE alias=?", (head, head, host.p.alias))
+        summary = "feat: Export reports" if mode == "automatic-minor" else "fix: Correct reports"
+        db.execute("UPDATE draft_runs SET result=? WHERE run_id=?", (json.dumps({"changes": summary}), host.p.implementation))
+    expected = "0.4.0" if mode == "automatic-minor" else "0.3.8"
+    if mode == "automatic-minor":
+        await store.toggle_auto(replace(actor, update_id=8000), settings)
+        await task_releases.check_automation(settings, store)
+        with sqlite3.connect(settings.database_path) as db:
+            key, = db.execute("SELECT token FROM release_previews WHERE automation_id IS NOT NULL AND alias=?",
+                              (host.p.alias,)).fetchone()
+        await rebases.poll(settings, store)
+        assert (await status(store, key)).phase == "PREPARING"
+        bot.send_message.return_value = event(801, thread_id=TOPIC).message
+        while await deliver_one(bot, store):
+            pass
+        assert any(f"Release version: {expected} · Expected tag: v{expected}" in call.kwargs["text"]
+                   for call in bot.send_message.await_args_list)
+    else:
+        key = await begin(store, settings, host, "s")
+        with sqlite3.connect(settings.database_path) as db:
+            text, = db.execute("SELECT reply FROM processed_updates WHERE update_id=8000").fetchone()
+        assert f"Release version: {expected} · Expected tag: v{expected}" in text
+    await rebases.poll(settings, store)
+    if mode == "manual-conflict":
+        assert (await status(store, key)).phase == "RESOLVING"
+        await turn(store, settings, resolution)
+        await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "VERIFYING"
+    check = await verify(store)
+    assert not host.pushes and not host.merges
+    if mode == "stale-policy":
+        monkeypatch.setitem(release_versioning.DEFAULTS, host.repo, "fixture-v2")
+        monkeypatch.setitem(release_versioning.POLICIES[host.repo], "fixture-v2", backend)
+        await rebases.poll(settings, store)
+        assert (await status(store, key)).phase == "FAILED"
+        assert not host.pushes and not host.merges
+        return
+    await rebases.poll(settings, store)
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "UPDATED"
+    assert host.pushes == ([] if mode == "already-bumped" else [(check.sha + ":" + f"refs/heads/{host.pr.source}", (11, head))])
+    assert (check.sha == head) == (mode == "already-bumped")
+    assert backend.metadata(host.remote, check.sha)[0] == expected
+    await rebases.poll(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert not host.merges
+    host.ready = True
+    await rebases.poll(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert host.merges == [check.sha] and not host.deployments
 
 
 @pytest.mark.parametrize("alias", ["api", "ui"])
