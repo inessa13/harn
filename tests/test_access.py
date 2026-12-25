@@ -55,10 +55,10 @@ def test_rejects_unsupported_repository_transports(url):
 ])
 def test_url_credentials_never_enter_settings_or_task_replies(url):
     from harn.catalog import project_url
-    from harn.commands import repository_details
+    from harn.commands import repository_page
 
     with pytest.raises(ValidationError) as error:
         Settings(_env_file=None, chat_id=-42, allowed_user_ids=[7], bot_token="test", meta_repo_url=url)
     assert "private-marker" not in str(error.value)
     assert project_url({"url": url}) is None
-    assert "private-marker" not in repository_details({"project": {"url": url}})
+    assert "private-marker" not in repository_page({"project": {"url": url}}, "1")

@@ -356,13 +356,13 @@ async def test_opt_in_repair_asks_and_recovers_lost_publication(store, settings,
         report, _ = await spec_repair_runs.describe(conn, 3)
         assert report == "Question waiting for delivery."
         notice = (await conn.exec_driver_sql("SELECT id,reply,markup FROM release_events WHERE event_key LIKE 'spec-repair-question:%'")).one()
-    assert "Reply to continue" in notice.reply
+    assert f"answer {turn.run_id[:12]}: <text>" in notice.reply
     await store.finish_delivery(PendingReply(notice.id, -42, TOPIC, notice.reply, "release", notice.markup), 810, 1)
     assert workspace.exists() and not await finalization.finalize_one(settings, store)
     store = await open_store()
     other = IncomingMessage(720, -42, TOPIC + 1, 7, "Wrong topic")
     assert not await store.route_topic_text(other, 820, 810)
-    answers = await asyncio.gather(*(store.route_topic_text(IncomingMessage(update, -42, TOPIC, 7, "It is"), update, 810)
+    answers = await asyncio.gather(*(store.route_topic_text(IncomingMessage(update, -42, TOPIC, 7, "It is"), update, None)
                                      for update in (721, 722)))
     assert sum(answers) == 1
     continuation = await spec_repair_agent.next_turn(store.engine, int(time()), 600)

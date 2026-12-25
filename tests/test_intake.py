@@ -15,7 +15,9 @@ def test_selected_projects_and_original_description(header, aliases):
 @pytest.mark.parametrize(
     ("text", "reason"),
     [
-        ("Sample request", "first line"),
+        ("Sample request", "Enter project aliases"),
+        (": Missing project", "Enter a project alias"),
+        ("api:", "description"),
         ("repos: \nSample request", "alias"),
         ("repos: api,\nSample request", "alias"),
         ("repos: api\n  ", "description"),
@@ -34,3 +36,10 @@ def test_incomplete_requests(text, reason):
 def test_invalid_second_project(alias, reason):
     with pytest.raises(InvalidRequest, match=reason):
         TaskRequest.parse(f"repos: api, {alias}\nSample request").projects(CATALOG)
+
+
+@pytest.mark.parametrize("text", ["api, ui: First line\nSecond line", "api, ui\nFirst line\nSecond line",
+                                  "Repos: api, ui: First line\nSecond line"])
+def test_aliases_with_inline_or_next_line_description(text):
+    request = TaskRequest.parse(text)
+    assert request.aliases == ("api", "ui") and request.description == "First line\nSecond line"

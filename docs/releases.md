@@ -76,7 +76,7 @@ Run the first deployment manually. Empty staging history displays `Deployment is
 
 ## Roll back and verify
 
-1. Deploy two different trusted commits that support release management, waiting for each run to succeed. Record their SHAs, the volume and workspace mounts, and existing task IDs. Check both deployments on the provider and in `/releases harn`. Dates are UTC. The latest success is marked **Current**, even after a failed attempt.
+1. Deploy two different trusted commits that support release management, waiting for each run to succeed. Record their SHAs, the volume and workspace mounts, and existing task IDs. Check both deployments on the provider and in `/rel harn`. Dates are UTC. The latest success is marked **Current**, even after a failed attempt.
 2. From an allowlisted personal account in the configured forum, use `/rollback harn`, choose a history button or supply a successful SHA. Check the confirmation and select **Confirm rollback**. The bot rechecks the project and deployment history. A stale request needs a fresh confirmation.
 3. Follow **View deployment**. After the bot restarts, verify the completion message, detached SHA, SQLite integrity and task IDs, backup file, workspace mounts and contents. Confirm a third deployment for the selected SHA in both histories. Use these checks from the server checkout.
 
@@ -186,7 +186,7 @@ On the first repairable OpenSpec rejection, choose **Repair specs with Codex** i
 
 Harn independently reproduces those additions before publication. Changed or duplicated preserved scenarios, unrelated edits and invented requirements block publication. If preservation is ambiguous, resolve the named conflict or obtain a new approval for a changed delta. Never edit the approved snapshot.
 
-If Codex asks for a decision, reply to the current question. The member who started repair can cancel before publication. harn reruns OpenSpec against the repaired copies, publishes the canonical specs and unchanged archive together on the expected meta-repository head, and resumes unfinished cleanup without another `/delete`.
+If Codex asks for a decision, answer the current question in the topic. Telegram Reply is optional. The member who started repair can cancel before publication. harn reruns OpenSpec against the repaired copies, publishes the canonical specs and unchanged archive together on the expected meta-repository head, and resumes unfinished cleanup without another `/delete`.
 
 If validation fails or the meta-repository branch moves, harn leaves cleanup blocked. Use `/delete` to retry against current state after reconciling the branch. Other blockers, such as an occupied archive path or missing Git permissions, still require manual recovery. For a task already blocked before the upgrade, `/delete` can rerun finalization to classify the blocker and show a repair button if eligible.
 

@@ -2,7 +2,7 @@ from time import time
 
 from aiogram.types import Update
 
-from harn.intake import IncomingMessage, has_repos_header
+from harn.intake import has_repos_header
 
 
 CATALOG = {
@@ -75,11 +75,9 @@ def release_event(number, data, keyboard, *, message_id=800, **kwargs):
 
 
 async def select_draft(store, topic, *, chat_id=-42):
-    async with store.engine.connect() as conn:
-        task = (await conn.exec_driver_sql("SELECT id, start_token FROM tasks WHERE chat_id=? AND thread_id=? "
-                                           "AND state='NEW' AND start_mode='CHOICE'", (chat_id, topic))).first()
-    if task:
-        await store.select_start(IncomingMessage(-task.id, chat_id, topic, 7, ""), task.start_token, "DRAFT")
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE tasks SET start_mode='DRAFT',start_token=NULL WHERE chat_id=? "
+                                   "AND thread_id=? AND state='NEW' AND start_mode='CHOICE'", (chat_id, topic))
 
 
 async def handle_draft_update(update, settings, store, bot=None):

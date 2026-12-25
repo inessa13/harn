@@ -10,15 +10,30 @@ EXPLORE = "EXPLORE"
 ASK = "PRE_DRAFT_ASK"
 LEAVING = "LEAVING_CONVERSATION"
 CONVERSATIONS = (EXPLORE, ASK)
-LABELS = {DRAFT: "Draft specification", EXPLORE: "Explore first", ASK: "Ask"}
-CHOOSE = "Choose Draft specification, Explore first, or Ask."
+LABELS = {DRAFT: "Draft specification", EXPLORE: "Explore", ASK: "Ask"}
+CHOOSE = "Choose Explore or Ask."
 
 
 def keyboard(token: str, *, draft_only: bool = False) -> str:
-    choices = (DRAFT,) if draft_only else LABELS
+    choices = (DRAFT,) if draft_only else CONVERSATIONS
     return json.dumps({"inline_keyboard": [[
         {"text": LABELS[choice], "callback_data": f"start:{token}:{choice}"} for choice in choices
     ]]})
+
+
+async def refresh_pending_choosers(conn: AsyncConnection) -> None:
+    kinds = (("processed_updates", "task_id", "update_id", ""),
+             ("draft_events JOIN draft_runs USING(run_id)", "draft_runs.task_id", "draft_events.id", "AND kind='chooser'"))
+    for source, task, key, condition in kinds:
+        rows = (await conn.exec_driver_sql(f"""
+            SELECT {key} AS event_id,reply,start_token FROM {source} JOIN tasks ON tasks.id={task}
+            WHERE start_mode='CHOICE' AND start_token IS NOT NULL AND next_attempt_at IS NOT NULL
+              AND markup LIKE '%start:'||start_token||':DRAFT%' {condition}
+        """)).all()
+        for row in rows:
+            await conn.exec_driver_sql(f"UPDATE {source.split()[0]} SET markup=?,reply=? WHERE {key}=?",
+                                       (keyboard(row.start_token), row.reply.replace(
+                                           "Choose Draft specification, Explore first, or Ask.", CHOOSE), row.event_id))
 
 
 async def task_in_topic(conn: AsyncConnection, chat_id: int, thread_id: int):

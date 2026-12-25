@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from time import time
 
 from . import session_usage, spec_repair_runs as runs
+from .topic_prompts import instruction
 from .draft_runs import DraftError
 from .interfaces import Blocked
 from .turns import draft_result, reported_thread
@@ -106,7 +107,7 @@ async def finish(engine, run, data=None, session=None, error=None):
             await conn.exec_driver_sql("UPDATE spec_repairs SET state='waiting' WHERE token=?", (row.token,))
             options = "\n".join(f"{index}. {value}" for index, value in enumerate(data["options"], 1))
             await runs.notice(conn, row, "spec-repair-question:" + run.run_id,
-                              f"{question}\n{options}\nRecommendation: {data['recommendation']}\nReply to continue.",
+                              f"{question}\n{options}\nRecommendation: {data['recommendation']}\n{instruction(run.run_id)}",
                               runs.keyboard(row.token, "cancel"))
         else:
             await conn.exec_driver_sql("UPDATE spec_repairs SET state='ready' WHERE token=?", (row.token,))

@@ -120,11 +120,11 @@ async def test_telegram_usage_scopes_and_missing_metrics(tmp_path, settings, sto
             reports.append(bot.send_message.await_args.kwargs["text"])
     first, second, general, unknown = reports
     assert "Task #1" in first and "Input tokens: 40 (cached: 5)" in first and "Output tokens: 5" in first
-    assert "Estimated cost: 0.00$" in first and "Excluded from cost: 2. Missing rates: 1" in first
-    assert "cached input 1" in first and "Requests without a task: 1" in first
+    assert "Estimated cost: 0.00$+" in first and "All time" not in first
+    assert "Missing" not in first and "Excluded" not in first and "Requests without a task: 1" in first
     assert "Task #2" in second and "Estimated cost: 0.00$" in second and "Excluded" not in second
     assert "Service" in general and "Input tokens: 60 (cached: 10)" in general and "Estimated cost: 0.00$" in general
-    assert "Missing rates: 2" in general and "Requests without a task: 1" in general
+    assert "Estimated cost: 0.00$+" in general and "Requests without a task: 1" in general
     assert "registered task topic" in unknown
     with sqlite3.connect(path) as db:
         assert db.execute("SELECT COUNT(*) FROM responses").fetchone() == (5,)
@@ -143,12 +143,16 @@ def test_usage_calendar_and_rounding(tmp_path):
               (2, 1050, 0, 1000, 0, "2026-12-02 00:00:00")])
     now = datetime(2026, 12, 2, tzinfo=UTC)
     _, lifetime = usage.report(path, 1, now=now).split("\n\n")
-    assert lifetime.startswith("All time\nRequests: 2")
+    assert lifetime.startswith("Requests: 2")
     assert "Estimated cost: 0.13$" in lifetime
-    assert "All time\nRequests: 0\nInput tokens: 0 (cached: 0)" in usage.report(path, 3, now=now)
+    empty = usage.report(path, 3, now=now)
+    assert "Requests: 0\nInput tokens: 0 (cached: 0)\nOutput tokens: 0\nEstimated cost: 0.00$" in empty
+    assert "All time" not in empty and "$+" not in empty
     general = usage.report(path, None, now=now)
     assert "All time (5 days)\nRequests: 3" in general
     assert "This month (UTC)\nRequests: 2" in general
     assert "Today (UTC)\nRequests: 1\nInput tokens: 1.1k (cached: 0)" in general
-    assert "Today (UTC)\nRequests: 0" in usage.report(path, None, now=datetime(2026, 12, 3, tzinfo=UTC))
+    assert usage.report(path, None, now=datetime(2026, 12, 3, tzinfo=UTC)).endswith(
+        "Today (UTC)\nRequests: 0\nInput tokens: 0 (cached: 0)\nOutput tokens: 0\nEstimated cost: 0.00$"
+    )
     assert [usage.compact(count) for count in (999, 1000, 999949, 999950)] == ["999", "1.0k", "999.9k", "1.0M"]

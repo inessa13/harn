@@ -1,4 +1,3 @@
-import re
 import sqlite3
 from functools import partial
 from unittest.mock import patch
@@ -37,7 +36,7 @@ async def test_command_reply_replay_after_failed_send(thread, is_topic, settings
         assert not await deliver_one(bot, store)
     first, second = bot.send_message.await_args_list
     assert first == second
-    args = dict(chat_id=-42, text="Repositories (1/1)\napi\nui")
+    args = dict(chat_id=-42, text="Alias | url\napi | https://github.com/example/api\nui | https://bitbucket.org/example/ui")
     if thread == 10:
         args["message_thread_id"] = 10
     assert first.kwargs == args
@@ -64,7 +63,8 @@ async def test_other_bot_unknown_and_arguments(settings, store, bot, catalog):
         ("/retry 1", "Usage: /retry"), ("/typo@HarnBot", "Unknown command."),
         ("/help 1", "Usage: /help"), ("/details a", "Usage: /details"),
         ("/clearchat 10", "Usage: /clearchat"), ("/delete 10", "Usage: /delete"), ("/status\ntwo", "Usage: /status"),
-        ("/repos+ 1", "Usage: /repos+"), ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
+        ("/repos+ 1", "Unknown command."), ("/releases", "Unknown command."),
+        ("/repos 0", REPOS_USAGE), ("/repos -2", REPOS_USAGE),
         ("/repos 1 2", REPOS_USAGE), ("/repos invalid", REPOS_USAGE),
     ], 2):
         await handle_update(event(number, command), settings, store, bot)
@@ -84,8 +84,8 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
     assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "usage", "clearchat",
-                                               "notes", "ask", "delete", "decline", "releases", "rollback"]
-    assert "/repos+" in next(item.description for item in menu if item.command == "repos")
+                                               "notes", "ask", "delete", "decline", "rel", "rollback"]
+    assert "settings" in next(item.description for item in menu if item.command == "repos")
     assert next(item.description for item in menu if item.command == "help") == "List available commands"
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
@@ -105,15 +105,16 @@ async def test_catalog_pages_and_errors(settings, store, bot, catalog):
         await deliver_one(bot, store)
         text = bot.send_message.await_args.kwargs["text"]
         assert len(text) <= 4096
-        header, *rows = text.splitlines()
-        assert re.fullmatch(rf"Repositories \({page}/\d+\)", header)
+        rows = text.splitlines()
+        assert not text.startswith("Repositories (")
+        assert "url\nurl" in text
         if not rows[-1].startswith("Next:"):
             listing.extend(rows)
             break
         assert rows.pop() == f"Next: /repos {page + 1}"
         listing.extend(rows)
         page += 1
-    assert listing == aliases and page > 1
+    assert [row for row in listing if row.startswith("api-")] == aliases and page > 1
     await handle_update(event(50, "/repos 9000"), settings, store, bot)
     await deliver_one(bot, store)
     assert f"1–{page}" in bot.send_message.await_args.kwargs["text"]
@@ -141,7 +142,7 @@ async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_
     await handle_update(event(3, "тест", thread_id=None, is_topic=False), settings, store)
     assert not await deliver_one(bot, store)
     for number, (command, thread, expected) in enumerate([
-        ("тест", 10, "Choose Draft specification, Explore first, or Ask."), ("тест", 11, "Start the first line"),
+        ("тест", 10, "Choose Explore or Ask."), ("тест", 11, "Enter project aliases"),
         ("repos: api", 10, "Add a task description"), ("Repos:\nTest", 10, "Enter a project alias"),
         ("/status", 10, "Task #1 · NEW · waiting for start selection"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
         ("/status", 11, EXAMPLE), ("/details", 11, EXAMPLE),
@@ -251,17 +252,12 @@ async def test_long_details_queued_in_full_across_restart(settings, store, open_
     assert not await deliver_one(bot, store)
 
 
-async def test_oversized_catalog_alias_fits_text_pages(settings, store, bot, catalog):
+async def test_oversized_catalog_entry_is_a_lossless_attachment(settings, store, bot, catalog):
     alias = "a" * 5000
     catalog.return_value = {alias: {"url": "url"}}
-    parts = []
-    for page in (1, 2):
-        await handle_update(event(page, f"/repos {page}"), settings, store)
-        await deliver_one(bot, store)
-        text = bot.send_message.await_args.kwargs["text"]
-        assert len(text) <= 4096
-        parts.append(text.splitlines()[1])
-    assert "".join(parts) == alias
+    await handle_update(event(1, "/repos"), settings, store)
+    assert await deliver_one(bot, store)
+    assert bot.send_document.await_args.kwargs["document"].data.decode() == alias + "\nurl\nurl"
 
 
 @pytest.mark.parametrize(("command", "fields", "expected"), [

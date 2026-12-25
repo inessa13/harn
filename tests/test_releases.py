@@ -58,12 +58,12 @@ async def request(settings, store, bot, command="/rollback api"):
 
 async def test_overview_pages_and_select(settings, store, bot, api):
     api.history.side_effect = [[], ProviderError(Host.BITBUCKET, "deployments", Failure.DENIED, 403)]
-    await handle_update(event(1, "/releases", thread_id=None, is_topic=False), settings, store, bot)
+    await handle_update(event(1, "/rel", thread_id=None, is_topic=False), settings, store, bot)
     text, _ = await reply(bot, store)
     assert "api · Deployment is not configured" in text and "ui · bitbucket.org" in text and "access denied" in text
     api.history.side_effect = None
     api.history.return_value += [release(i, C) for i in range(5, 12)]
-    await handle_update(event(2, "/releases api"), settings, store, bot)
+    await handle_update(event(2, "/rel api"), settings, store, bot)
     text, rows = await reply(bot, store)
     assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 10
     assert rows[-2][0].text == "Next"
@@ -80,7 +80,7 @@ async def test_overview_pages_and_select(settings, store, bot, api):
 async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, api, monkeypatch):
     tags = AsyncMock(return_value={B: "v1.10.0"})
     monkeypatch.setattr(GitHub, "version_tags", tags)
-    await handle_update(event(1, "/releases api"), settings, store, bot)
+    await handle_update(event(1, "/rel api"), settings, store, bot)
     text, buttons = await reply(bot, store)
     assert "v1.10.0 (bbbbbbb)" in text and "aaaaaaa" in text and B not in text
     tags.assert_awaited_once_with({A, B, C})
@@ -98,7 +98,7 @@ async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, 
 
 @pytest.mark.parametrize("args", [{"chat_id": -100}, {"user_id": 9}, {"is_forum": False}, {"is_bot": True}])
 async def test_access(settings, store, bot, api, args):
-    for i, text in enumerate(["/releases", "/rollback api"], 1):
+    for i, text in enumerate(["/rel", "/rollback api"], 1):
         await handle_update(event(i, text, **args), settings, store, bot)
     api.history.assert_not_awaited()
 
@@ -169,12 +169,12 @@ async def test_scope_before_api(settings, store, bot, api, catalog):
 
     await handle_update(event(40, "repos: api\nTest"), settings, store, bot)
     await reply(bot, store)
-    await handle_update(event(41, "/releases"), settings, store, bot)
+    await handle_update(event(41, "/rel"), settings, store, bot)
     text, _ = await reply(bot, store)
     assert "api" in text and "ui" not in text
     api.history.assert_awaited_once()
     api.history.reset_mock()
-    await handle_update(event(42, "/releases ui 2"), settings, store, bot)
+    await handle_update(event(42, "/rel ui 2"), settings, store, bot)
     assert "registered" in (await reply(bot, store))[0]
     key = project_key("ui", CATALOG["ui"]["url"])
     for n, data in enumerate((f"rel:p:{key}:2", f"rel:t:{key}:{B}"), 43):
@@ -182,7 +182,7 @@ async def test_scope_before_api(settings, store, bot, api, catalog):
         await handle_update(release_event(n, data, legacy, message_id=n, topic=10), settings, store, bot)
         assert "registered" in (await reply(bot, store))[0]
     catalog.return_value = {"api": {"url": "https://github.com/other/app"}, "ui": CATALOG["ui"]}
-    await handle_update(event(45, "/releases"), settings, store, bot)
+    await handle_update(event(45, "/rel"), settings, store, bot)
     assert "unavailable" in (await reply(bot, store))[0]
     api.history.assert_not_awaited()
     await handle_update(event(46, "/rollback ui"), settings, store, bot)
@@ -198,7 +198,7 @@ async def test_dismiss_history(settings, store, bot, api, monkeypatch, open_stor
     method = DeleteMessage(chat_id=-42, message_id=800)
     settings.allowed_user_ids = frozenset({7, 8})
     api.history.return_value += [release(n, A) for n in range(5, 12)]
-    await handle_update(event(100, f"/releases api {page}", thread_id=topic), settings, store, bot)
+    await handle_update(event(100, f"/rel api {page}", thread_id=topic), settings, store, bot)
     _, keyboard = await reply(bot, store)
     if page == 2:
         assert len(keyboard) == 2 and keyboard[0][0].text == "Previous"
@@ -250,7 +250,7 @@ async def test_dismiss_keeps_rollback_and_other_pages(settings, store, bot, api)
     yes, _ = await request(settings, store, bot)
     for n in (2, 3):
         bot.send_message.return_value = event(800+n).message
-        await handle_update(event(n, "/releases api"), settings, store, bot)
+        await handle_update(event(n, "/rel api"), settings, store, bot)
         _, keyboard = await reply(bot, store)
         if n == 2:
             first = keyboard

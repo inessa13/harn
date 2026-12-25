@@ -190,11 +190,13 @@ async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, 
             # Reopen SQLite after delivering the summary and before delivering its card.
             await deliver_one(bot, store)
             if turn:
+                assert "Context window" in bot.send_message.await_args.kwargs["text"]
+            if turn:
                 with sqlite3.connect(db_path) as db:
                     deliveries = db.execute(
                         "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
                     ).fetchall()
-                assert deliveries == [("card", None), ("context", None), ("summary", 810 + turn)]
+                assert deliveries == [("card", None), ("summary", 810 + turn)]
             await store.engine.dispose()
             store = await open_store()
             queue = DraftQueue(store.engine, settings)
@@ -206,13 +208,13 @@ async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, 
             while await deliver_one(bot, store):
                 pass
             if turn:
-                assert "Context window" in bot.send_message.await_args.kwargs["text"]
+                assert "Context window" not in delivery["text"]
                 read, approve = delivery["reply_markup"].inline_keyboard[0]
                 with sqlite3.connect(db_path) as db:
                     deliveries = db.execute(
                         "SELECT kind, message_id FROM draft_events WHERE run_id=? ORDER BY kind", (run.run_id,)
                     ).fetchall()
-                assert deliveries == [("card", 820 + turn), ("context", 830 + turn), ("summary", 810 + turn)]
+                assert deliveries == [("card", 820 + turn), ("summary", 810 + turn)]
                 reader_id = 840 + turn
                 bot.send_message.return_value = event(reader_id).message
                 await handle_update(approval_event(10 + turn, read.callback_data, message_id=820 + turn, topic=10),

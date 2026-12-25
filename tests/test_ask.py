@@ -165,22 +165,19 @@ async def test_questions_resume_in_order_and_deliver_saved_answers(reviewed, set
     await drain(bot, store)
     linked = [(call.kwargs["reply_parameters"].message_id, call.kwargs["text"])
               for call in bot.send_message.await_args_list if "reply_parameters" in call.kwargs]
-    assert len(linked) == 6 and linked[-3:] == [
-        (41, "Context window occupied: 20%."),
-        (42, "Follow-up answer."),
-        (42, "Context window occupancy: unavailable."),
-    ]
-    assert "".join(text for message_id, text in linked[:3]) == long_answer
+    assert len(linked) == 4 and linked[-1] == (42, "Follow-up answer.\n\nContext window occupancy: unavailable.")
+    assert all(message_id == 41 for message_id, _ in linked[:-1])
+    assert "".join(text for _, text in linked[:-1]) == long_answer + "\n\nContext window occupied: 20%."
     assert all(len(text.encode("utf-16-le")) <= 8192 for _, text in linked)
     task = await store.task(-42, 55)
     assert task.state == "WAITING_APPROVAL" and task.card_sent and task.revision == 1
 
     await handle_update(topic(43, "/ask"), settings, store)
-    await handle_update(topic(44, "Revise the proposal", reply_to_message=event(801).message), settings, store)
+    await handle_update(topic(44, "Change: revise the proposal"), settings, store)
     await process_turn(queue, runtime, await queue.next_run(now, 600), settings)
     revision = await queue.next_run(now, 600)
     assert revision.stage == "SPEC_DRAFTING" and revision.resume_thread == thread
-    assert revision.input == "Revise the proposal"
+    assert revision.input == "Change: revise the proposal"
 
 
 async def test_pending_question_blocks_review_actions_until_failure(reviewed, settings, store, bot, db_path):
@@ -190,7 +187,7 @@ async def test_pending_question_blocks_review_actions_until_failure(reviewed, se
     await handle_update(topic(52, "/ask"), settings, store)
     await asyncio.gather(
         handle_update(approval_event(53, key), settings, store, bot),
-        handle_update(topic(54, "Please edit the spec", reply_to_message=event(801).message), settings, store),
+        handle_update(topic(54, "Please edit the spec"), settings, store),
     )
     assert bot.answer_callback_query.await_args.kwargs["text"] == ASK_PENDING
     await handle_update(approval_event(55, key.replace("approve:", "read:")), settings, store, bot)
@@ -209,7 +206,7 @@ async def test_pending_question_blocks_review_actions_until_failure(reviewed, se
     assert any(text.startswith(ASK_PENDING) and "Use /decline" in text for text in texts)
     assert any("did not return a valid answer" in text and "Resend" in text for text in texts)
     failure = next(index for index, text in enumerate(texts) if "Question failed" in text)
-    assert texts[failure + 1] == "Context window occupancy: unavailable."
+    assert texts[failure].endswith("\n\nContext window occupancy: unavailable.")
     assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"
     await handle_update(approval_event(53, key), settings, store, bot)
     assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"

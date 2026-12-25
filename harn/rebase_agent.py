@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from docker.types import Mount
 
-from . import rebase_runs, session_usage
+from . import rebase_runs, session_usage, topic_prompts
 from .draft_runs import DraftError, effective_model
 from .interfaces import Blocked
 from .rebase_git import directory
@@ -154,7 +154,7 @@ async def finish(engine, run, thread=None, data=None, error=None):
             question = (
                 f"Rebase conflict · {data['question']}\n"
                 + "\n".join(f"{i}. {s}" for i, s in enumerate(data["options"], 1))
-                + f"\nRecommendation: {data['recommendation']}\nReply to this message to continue."
+                + f"\nRecommendation: {data['recommendation']}\n{topic_prompts.instruction(run.run_id)}"
             )
             markup = json.dumps(
                 {"inline_keyboard": [[{"text": "Cancel rebase", "callback_data": f"rel:k:{run.token}"}]]}

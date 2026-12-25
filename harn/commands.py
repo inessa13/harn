@@ -13,7 +13,7 @@ class Command(NamedTuple):
 
 COMMANDS = [
     Command(command="help", description="List available commands"),
-    Command(command="repos", description="List repository aliases. Type /repos+ for all settings."),
+    Command(command="repos", description="List repository aliases and settings"),
     Command(command="status", description="Show task state in its topic or orchestrator status in General"),
     Command(command="details", description="Show this topic's task details"),
     Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
@@ -24,11 +24,11 @@ COMMANDS = [
     Command(command="ask", description="Exit a pre-draft conversation or toggle review questions"),
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
-    Command(command="releases", description="List staging releases or show a project's history"),
+    Command(command="rel", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
 TEXT_LIMIT = 4096
-EXAMPLE = "repos: api\nVerify the API response"
+EXAMPLE = "api: Verify the API response"
 HELP = "\n".join(f"/{item.command} — {item.description}" for item in COMMANDS)
 TOPIC_HINT = "Open the task's dedicated topic to use this command."
 CHAT_HINT = "Use /status to see this task or /help for available commands."
@@ -39,44 +39,47 @@ def available_aliases(catalog: dict[str, dict]) -> list[str]:
     return sorted(alias for alias, entry in catalog.items() if project_url(entry))
 
 
-def repository_details(catalog: dict[str, dict]) -> str:
-    blocks = []
-    for alias in available_aliases(catalog):
-        lines = [alias]
-        for key, value in catalog[alias].items():
-            lines.append(f"{key} = {json.dumps(value, ensure_ascii=False, default=str)}")
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks) or "There are no available repositories."
-
-
 def repository_page(catalog: dict[str, dict], requested: str) -> str:
     aliases = available_aliases(catalog)
     if not aliases:
         return "There are no available repositories."
 
-    # Reserve room for navigation even when a single TOML key spans multiple pages.
-    upper_bound = sum(len(alias) + 1 for alias in aliases)
-    capacity = TEXT_LIMIT - len(f"Repositories ({upper_bound}/{upper_bound})\n\nNext: /repos {upper_bound}")
-    pages: list[list[str]] = [[]]
-    size = 0
+    entries = []
     for alias in aliases:
-        for start in range(0, max(1, len(alias)), capacity):
-            part = alias[start:start + capacity]
-            if pages[-1] and size + 1 + len(part) > capacity:
-                pages.append([])
-                size = 0
-            if pages[-1]:
-                size += 1  # Newline between aliases.
-            pages[-1].append(part)
-            size += len(part)
+        entry = {"url": project_url(catalog[alias])}
+        for key, value in catalog[alias].items():
+            if key not in {"url", "verification_image"}:
+                entry[key] = value if isinstance(value, str) and value else json.dumps(value, ensure_ascii=False, default=str)
+        entries.append(entry)
+    columns = list(dict.fromkeys(key for entry in entries for key in entry))
+    rows = [" | ".join(["Alias", *columns])]
+    rows.extend(" | ".join([alias, *(entry.get(key, "") for key in columns)])
+                for alias, entry in zip(aliases, entries))
+    compact = all(len(row) <= 100 and "\n" not in row and "\r" not in row for row in rows)
+    separator = "\n" if compact else "\n\n"
+    heading = rows[0] + separator if compact else ""
+    blocks = rows[1:] if compact else [
+        "\n".join([alias, *(f"{key}\n{value}" for key, value in entry.items())])
+        for alias, entry in zip(aliases, entries)
+    ]
+    capacity = TEXT_LIMIT - len(f"\nNext: /repos {len(aliases)}")
+    pages: list[str] = []
+    page = ""
+    for block in blocks:
+        candidate = f"{page}{separator}{block}" if page else block
+        if page and len((heading + candidate).encode("utf-16-le")) > capacity * 2:
+            pages.append(heading + page)
+            page = block
+        else:
+            page = candidate
+    pages.append(heading + page)
     total = len(pages)
     digits = requested.lstrip("0")
     if len(digits) > len(str(total)) or int(digits) > total:
         return f"Available repository pages: 1–{total}. Use /repos 1."
     number = int(digits)
-    listing = "\n".join(pages[number - 1])
     footer = f"\nNext: /repos {number + 1}" if number < total else ""
-    return f"Repositories ({number}/{total})\n{listing}{footer}"
+    return pages[number - 1] + footer
 
 
 def task_progress(task: Task) -> list[str]:
@@ -92,7 +95,7 @@ def task_progress(task: Task) -> list[str]:
                       "launched": "Drafting is running.", "completed": "Draft is saved."}.get(
                           task.drafting, "Use /retry to start drafting."))
     elif task.state == "WAITING_CLARIFICATION":
-        lines.append("Reply to the current question." if task.prompt_sent else "The question is waiting for delivery.")
+        lines.append("Answer the current question in this topic." if task.prompt_sent else "The question is waiting for delivery.")
     elif task.state == "WAITING_APPROVAL":
         review = f"Revision v{task.revision}" if task.revision is not None else "Specification review"
         lines.append(f"{review}: " + ("waiting for approval." if task.card_sent else "waiting for delivery."))
@@ -123,10 +126,13 @@ def task_details(task: Task) -> str:
     ]
     if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
         fields.append(start_modes.CHOOSE + " Use /ask to show the buttons again.")
+        fields.append("Explore inspects the repositories. Ask starts a read-only conversation. Draft specification comes later.")
     elif task.state in start_modes.CONVERSATIONS:
         fields.append(f"{start_modes.LABELS[task.state]} is active. Send a message or use /ask to return to the choices.")
         if task.conversation_pending:
             fields.append("A conversation turn is queued or running.")
+        elif task.draft_action:
+            fields.append("Use Draft specification on the latest result when you are ready to draft.")
     elif task.state == start_modes.LEAVING:
         fields.append("Returning to the start choices after accepted conversation turns finish.")
     elif task.state in {"NEW", "PREPARING"} and task.start_mode in start_modes.LABELS:
@@ -143,12 +149,12 @@ def task_details(task: Task) -> str:
         fields.append(messages[task.drafting])
     if task.state == "WAITING_APPROVAL":
         if task.card_sent:
-            fields.append(f"Open Read v{task.revision} on the review card or reply to the card or summary with requested edits. "
+            fields.append(f"Open Read v{task.revision} on the review card or send requested edits in this topic. "
                           "The card offers approval when all files are readable.")
         else:
             fields.append(f"Revision v{task.revision} is waiting for delivery to this topic.")
     if task.state == "WAITING_CLARIFICATION":
-        fields.append("Reply to the current question message to continue drafting." if task.prompt_sent
+        fields.append("Answer the current question in this topic to continue drafting." if task.prompt_sent
                       else "The clarification questions are waiting for delivery to this topic.")
     if task.spec_url:
         fields.append(f"Recorded revision v{task.approved_revision}: {task.spec_commit[:7]}")

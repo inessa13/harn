@@ -169,17 +169,26 @@ async def test_upgrade_and_review_redelivery(draft_meta, settings, store, open_s
     feedback = event(20, "Use the new rules", thread_id=55, reply_to_message=event(800).message)
     await handle_update(feedback, settings, store)
     await handle_update(feedback, settings, store)
+    while await deliver_one(bot, store):
+        pass
     queue = DraftQueue(store.engine, settings)
     new = await queue.next_run(int(time()), 100)
     assert new.resume_thread == "saved-thread" and new.input == "Use the new rules"
-    await queue.finish(new, result={"summary": "Updated the rules"}, snapshot=capture(settings.workspace_root, 2))
+    summary = "Updated the rules " + "🌍" * 2030
+    await queue.observe_context(new, 20)
+    await queue.finish(new, result={"summary": summary}, snapshot=capture(settings.workspace_root, 2))
     await queue.cleaned(new)
-    bot.send_message.return_value = event(851).message
+    bot.send_message.reset_mock()
+    bot.send_message.side_effect = [event(message_id).message for message_id in (849, 850, 851)]
     while await deliver_one(bot, store):
         pass
-    assert any("Updated the rules" in call.kwargs["text"] for call in bot.send_message.await_args_list)
-    second_card = next(call.kwargs for call in reversed(bot.send_message.await_args_list)
-                       if call.kwargs.get("reply_markup") and "SHA-256:" in call.kwargs["text"])
+    bot.send_message.side_effect = None
+    parts = [call.kwargs for call in bot.send_message.await_args_list]
+    assert len(parts) == 3
+    assert "".join(part["text"] for part in parts[:-1]) == f"Task #2 · revision v2\n{summary}\n\nContext window occupied: 20%."
+    assert all(len(part["text"].encode("utf-16-le")) <= 8192 for part in parts)
+    second_card = parts[-1]
+    assert "SHA-256:" in second_card["text"] and "Context window" not in second_card["text"]
     assert second_card["reply_markup"].inline_keyboard[0][1].text == "Approve v2"
     retired = bot.edit_message_reply_markup.await_args.kwargs
     assert retired["message_id"] == 801 and retired["reply_markup"].inline_keyboard == [[read_v1]]

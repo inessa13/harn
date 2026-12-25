@@ -36,7 +36,7 @@ from .catalog import CatalogUnavailable, load_catalog
 from .cleanup import PERMISSION, can_delete
 from .commands import (
     CHAT_HINT, COMMANDS, EXAMPLE, HELP, REPOS_USAGE, TEXT_LIMIT, TOPIC_HINT,
-    repository_details, repository_page, task_details, task_progress,
+    repository_page, task_details, task_progress,
 )
 from .config import Settings
 from .delivery import dispatch
@@ -87,9 +87,9 @@ async def handle_command(
         bot_username = (await bot.me()).username if bot else None
         if not bot_username or username.casefold() != bot_username.casefold():
             return
-    if command != "repos+" and command not in {item.command for item in COMMANDS}:
+    if command not in {item.command for item in COMMANDS}:
         reply = "Unknown command. Use /help for available commands."
-    elif command in ("releases", "rollback"):
+    elif command in ("rel", "rollback"):
         catalog = await asyncio.to_thread(load_catalog, settings)
         try:
             text, markup = await releases.browse(settings, store, incoming, catalog, command, arguments)
@@ -117,9 +117,6 @@ async def handle_command(
             return
     elif arguments:
         reply = f"Usage: /{command}"
-    elif command == "repos+":
-        catalog = await asyncio.to_thread(load_catalog, settings)
-        reply = repository_details(catalog)
     elif command == "help":
         reply = HELP
     elif command == "usage":
@@ -210,7 +207,7 @@ async def handle_command(
                 if command == "status" and task.state == "IMPLEMENTED":
                     for project in services:
                         if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
-                            extra = " · reply to the current question" if project.rebase.phase == "WAITING" else ""
+                            extra = " · awaiting an answer" if project.rebase.phase == "WAITING" else ""
                             reply += f"\n{project.alias}: rebase {project.rebase.phase.lower()}{extra}."
                         elif project.state != "RELEASED":
                             progress = {"PENDING": "waiting for release", "FAILED": "release failed; see /details for recovery",
@@ -243,7 +240,7 @@ async def handle_command(
                             if r.reason:
                                 reply += f"\n{r.reason}"
                             if r.phase == "WAITING":
-                                reply += ("\nReply to the latest rebase question." if r.delivered
+                                reply += (f"\nAnswer the rebase question ({r.question_run[:12]}): {r.question}" if r.delivered
                                           else "\nQuestion waiting for delivery.")
                         if p.run_url:
                             reply += f"\n{p.run_url}"

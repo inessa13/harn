@@ -64,7 +64,7 @@ async def test_logs_update_without_message(settings, store, intake_log):
 @pytest.mark.parametrize(
     ("text", "reply_reason", "log_reason"),
     [
-        ("Sample request", "first line", "missing 'repos:' header"),
+        ("Sample request", "Enter project aliases", "missing alias or description separator"),
         ("repos: \nSample request", "alias", "empty project alias"),
         ("repos: api", "description", "missing task description"),
         ("repos: api, secret-alias\nSample request", "'secret-alias'", "unknown project alias"),
@@ -84,7 +84,7 @@ async def test_corrected_request_after_rejection(settings, store, bot, intake_lo
         assert db.execute("SELECT id FROM tasks").fetchone() is None
 
     description = "Исправлено"
-    await handle_update(event(11, f"repos: api\n{description}"), settings, store)
+    await handle_update(event(11, f"api: {description}"), settings, store)
     assert await deliver_one(bot, store)
     with sqlite3.connect(settings.database_path) as db:
         [(task_id, state, saved_description)] = db.execute("SELECT id, state, description FROM tasks WHERE thread_id=10")
@@ -95,7 +95,7 @@ async def test_corrected_request_after_rejection(settings, store, bot, intake_lo
     assert (sent["chat_id"], sent["message_thread_id"], sent["text"]) == (
         -42, 10, f"Task #{task_id} registered. How would you like to start?")
     assert [button.text for button in sent["reply_markup"].inline_keyboard[0]] == [
-        "Draft specification", "Explore first", "Ask"]
+        "Explore", "Ask"]
 
     await handle_update(event(12, "repos: ui\nAnother request in this topic"), settings, store)
     assert f"Request accepted update_id=12 task_id={task_id}" in intake_log.messages
@@ -137,7 +137,7 @@ async def test_confirmation_retried_after_restart(settings, store, open_store, b
     sent = first_send.kwargs
     assert (sent["chat_id"], sent["message_thread_id"], sent["text"]) == (
         -42, 10, f"Task #{task_id} registered. How would you like to start?")
-    assert len(sent["reply_markup"].inline_keyboard[0]) == 3
+    assert [button.text for button in sent["reply_markup"].inline_keyboard[0]] == ["Explore", "Ask"]
 
 
 async def test_polling_retries_uncommitted_update(settings, store, bot, intake_log):

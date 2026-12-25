@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import start_modes, verification_runs
+from . import start_modes, topic_prompts, verification_runs
 from .config import Settings
 from .implementation import clarification, report
 from .revisions import Snapshot, binding
@@ -62,13 +62,17 @@ def parse_exploration(message: str | None) -> dict:
     return parse_answer(message)
 
 
-def answer_parts(answer: str):
-    encoded = answer.encode("utf-16-le")
+def outcome_parts(text: str, footer: str):
+    encoded = text.encode("utf-16-le")
+    suffix = "\n\n" + footer
+    final_capacity = 8192 - len(suffix.encode("utf-16-le"))
     offset = 0
-    while offset < len(encoded):
-        part = encoded[offset:offset + 8192].decode("utf-16-le", errors="ignore")
+    while len(encoded) - offset > final_capacity:
+        size = min(8192, len(encoded) - offset - 256)
+        part = encoded[offset:offset + size].decode("utf-16-le", errors="ignore")
         yield part
         offset += len(part.encode("utf-16-le"))
+    yield encoded[offset:].decode("utf-16-le") + suffix
 
 
 def context_footer(percent: int | None) -> str:
@@ -111,6 +115,7 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
         ("stage", "TEXT NOT NULL DEFAULT 'SPEC_DRAFTING'"),
         ("revision", "INTEGER"), ("sha256", "TEXT"), ("spec_commit", "TEXT"),
         ("initialized", "INTEGER NOT NULL DEFAULT 0"), ("context_percent", "INTEGER"),
+        ("source_run", "TEXT"), ("member_update", "INTEGER"), ("member_user", "INTEGER"),
         ("reply_to", "INTEGER"), ("rollout_offset", "INTEGER"),
         ("isolated_implementation", "INTEGER NOT NULL DEFAULT 0"),
         ("meta_url", "TEXT"), ("meta_branch", "TEXT"), ("meta_sha", "TEXT"),
@@ -222,9 +227,12 @@ async def migrate(conn: AsyncConnection, legacy_model: str) -> None:
                 (str(exc), row.run_id),
             )
             await record_failure(conn, row.run_id, row.task_id, str(exc))
+            await attach_context(conn, row.run_id)
             continue
         if "questions" in result:
             await ask_questions(conn, row.run_id, row.task_id, result["questions"])
+            await attach_context(conn, row.run_id)
+    await migrate_context(conn)
 
 
 async def record_failure(conn: AsyncConnection, run_id: str, task_id: int, error: str,
@@ -237,21 +245,47 @@ async def record_failure(conn: AsyncConnection, run_id: str, task_id: int, error
     await conn.exec_driver_sql("UPDATE tasks SET state = 'FAILED', latest_failure = ? WHERE id = ?", (failure, task_id))
 
 
-async def queue_context(conn: AsyncConnection, run_id: str) -> None:
-    context = (await conn.exec_driver_sql(
-        "SELECT context_percent FROM draft_runs WHERE run_id = ?", (run_id,),
-    )).scalar_one()
-    await conn.exec_driver_sql("""
-        INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'context', ?)
-        ON CONFLICT(run_id, kind) DO NOTHING
-    """, (run_id, context_footer(context)))
+async def attach_context(conn: AsyncConnection, run_id: str, footer: str | None = None) -> None:
+    outcome = (await conn.exec_driver_sql("""
+        SELECT e.id,e.kind,e.reply,e.markup,e.next_attempt_at,r.context_percent
+        FROM draft_events e JOIN draft_runs r USING(run_id)
+        WHERE run_id=? AND next_attempt_at IS NOT NULL AND message_id IS NULL
+          AND (kind IN ('question','summary','implementation','failure','correction')
+               OR kind LIKE 'ask:%' OR kind LIKE 'conversation:%')
+        ORDER BY e.id DESC LIMIT 1
+    """, (run_id,))).first()
+    if outcome is None:
+        return
+    footer = footer or context_footer(outcome.context_percent)
+    parts = ([outcome.reply + "\n\n" + footer] if outcome.kind == "question"
+             else list(outcome_parts(outcome.reply, footer)))
+    await conn.exec_driver_sql("UPDATE draft_events SET reply=?,markup=? WHERE id=?",
+                               (parts[0], outcome.markup if len(parts) == 1 else None, outcome.id))
+    for index, part in enumerate(parts[1:], 1):
+        await conn.exec_driver_sql("""
+            INSERT INTO draft_events(run_id,kind,reply,markup,next_attempt_at) VALUES(?,?,?,?,?)
+        """, (run_id, f"{outcome.kind}:{index}", part, outcome.markup if index == len(parts) - 1 else None,
+              outcome.next_attempt_at))
+
+
+async def migrate_context(conn: AsyncConnection) -> None:
+    footers = (await conn.exec_driver_sql("""
+        SELECT e.id,e.run_id,e.reply,e.kind,r.context_percent FROM draft_events e JOIN draft_runs r USING(run_id)
+        WHERE e.next_attempt_at IS NOT NULL AND (e.kind='context' OR (
+            e.kind LIKE 'ask:%' AND e.id=(SELECT MAX(id) FROM draft_events WHERE run_id=r.run_id)
+            AND EXISTS (SELECT 1 FROM draft_events p WHERE p.run_id=e.run_id AND p.id<e.id AND p.kind LIKE 'ask:%')))
+    """)).all()
+    for footer in footers:
+        if footer.kind == "context" or footer.reply == context_footer(footer.context_percent):
+            await conn.exec_driver_sql("UPDATE draft_events SET next_attempt_at=NULL WHERE id=?", (footer.id,))
+            await attach_context(conn, footer.run_id, footer.reply)
 
 
 async def ask_questions(conn: AsyncConnection, run_id: str, task_id: int, questions: list[str]) -> None:
     await conn.exec_driver_sql("UPDATE tasks SET state = 'WAITING_CLARIFICATION' WHERE id = ?", (task_id,))
     await conn.exec_driver_sql(
         "INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'question', ?)",
-        (run_id, "\n".join(questions)),
+        (run_id, "\n".join(questions) + "\n\n" + topic_prompts.instruction(run_id)),
     )
 
 
@@ -268,20 +302,21 @@ async def enqueue_initial(conn: AsyncConnection, task_id: int) -> bool:
     return bool(inserted.rowcount)
 
 
-async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str, *, reopening: bool = False) -> bool:
+async def enqueue_continuation(conn: AsyncConnection, task_id: int, answer: str, *, source_run: str,
+                               member_update: int, member_user: int, reopening: bool = False) -> bool:
     """Call within the transaction that accepts a reply to the current question."""
     inserted = await conn.exec_driver_sql("""
-        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, auto_corrected)
+        INSERT INTO draft_runs(run_id, task_id, input, resume_thread, state, auto_corrected, source_run, member_update, member_user)
         SELECT ?, s.task_id, ?, s.thread_id, 'queued', COALESCE((
             SELECT r.auto_corrected FROM draft_runs r JOIN tasks t ON t.id=r.task_id
             WHERE r.task_id=s.task_id AND t.state='WAITING_CLARIFICATION'
             ORDER BY r.rowid DESC LIMIT 1
-        ), 0) FROM draft_sessions s
+        ), 0), ?, ?, ? FROM draft_sessions s
         WHERE s.task_id = ? AND (s.thread_id IS NOT NULL OR ?) AND NOT EXISTS (
             SELECT 1 FROM draft_runs WHERE task_id = s.task_id
             AND state IN ('queued','reserved','launched')
         )
-    """, (uuid4().hex, answer, task_id, reopening))
+    """, (uuid4().hex, answer, source_run, member_update, member_user, task_id, reopening))
     return bool(inserted.rowcount)
 
 
@@ -538,12 +573,9 @@ class DraftQueue:
             if changed.rowcount:
                 text = (f"Task #{run.task_id} · Question failed\n{error}\n"
                         "Resend your question with /ask mode on to try again." if error else result["answer"])
-                context = (await conn.exec_driver_sql(
-                    "SELECT context_percent FROM draft_runs WHERE run_id = ?", (run.run_id,),
-                )).scalar_one()
-                await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply) VALUES (?, ?, ?)",
-                                           [(run.run_id, f"ask:{position}", part)
-                                            for position, part in enumerate((*answer_parts(text), context_footer(context)))])
+                await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'ask:0', ?)",
+                                           (run.run_id, text))
+                await attach_context(conn, run.run_id)
 
     async def finish_conversation(self, run: Run, result: dict | None, error: str | None) -> None:
         async with self.engine.begin() as conn:
@@ -561,23 +593,22 @@ class DraftQueue:
             if error:
                 if run.stage == start_modes.EXPLORE and state == run.stage and not pending:
                     await record_failure(conn, run.run_id, run.task_id, error, run.stage)
-                    await queue_context(conn, run.run_id)
+                    await attach_context(conn, run.run_id)
                     await conn.exec_driver_sql("UPDATE tasks SET start_token = NULL WHERE id = ?", (run.task_id,))
                     return
                 advice = " Resend your message to try again." if state == run.stage else ""
-                parts = [f"Task #{run.task_id} · {start_modes.LABELS[run.stage]} turn failed: {error}{advice}"]
+                text = f"Task #{run.task_id} · {start_modes.LABELS[run.stage]} turn failed: {error}{advice}"
             elif "questions" in result:
-                parts = ["\n".join(f"{number}. {question}" for number, question in enumerate(result["questions"], 1))]
+                text = "\n".join(f"{number}. {question}" for number, question in enumerate(result["questions"], 1))
             else:
-                parts = list(answer_parts(result["answer"]))
-            if not error and state == start_modes.EXPLORE and not pending:
+                text = result["answer"]
+            if not error and state == run.stage and not pending:
                 token = uuid4().hex
                 await conn.exec_driver_sql("UPDATE tasks SET start_token = ? WHERE id = ?", (token, run.task_id))
                 markup = start_modes.keyboard(token, draft_only=True)
-            await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply, markup) VALUES (?, ?, ?, ?)",
-                                       [(run.run_id, f"conversation:{index}", part, markup if index == len(parts) - 1 else None)
-                                        for index, part in enumerate(parts)])
-            await queue_context(conn, run.run_id)
+            await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply,markup) VALUES (?, 'conversation:0', ?, ?)",
+                                       (run.run_id, text, markup))
+            await attach_context(conn, run.run_id)
             if state == start_modes.LEAVING and not pending:
                 chooser = await start_modes.choose_again(conn, run.task_id)
                 await conn.exec_driver_sql("INSERT INTO draft_events(run_id, kind, reply, markup) VALUES (?, 'chooser', ?, ?)",
@@ -612,6 +643,7 @@ class DraftQueue:
                     await conn.exec_driver_sql("""
                         INSERT INTO draft_events(run_id, kind, reply) VALUES (?, 'correction', ?)
                     """, (run_id, f"Task #{task_id} · OpenSpec conflict. Codex will try one correction.\n{error}"))
+                    await attach_context(conn, run_id)
                     return
             if error:
                 await record_failure(conn, run_id, task_id, error, stage)
@@ -647,8 +679,7 @@ class DraftQueue:
                      (run_id, "card", "")],
                 )
 
-            if not legacy:
-                await queue_context(conn, run_id)
+            await attach_context(conn, run_id)
 
     async def cleaned(self, run: Run) -> None:
         async with self.engine.begin() as conn:

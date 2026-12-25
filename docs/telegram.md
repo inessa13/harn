@@ -5,10 +5,9 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 
 | Command | Where | Reply or action |
 | --- | --- | --- |
-| `/help` | Any topic, including General | List menu commands and explain the three task start choices |
-| `/repos` | Any topic, including General | List available aliases alphabetically. Use `/repos 2` for the next page when offered. |
-| `/repos+` | Any topic, including General | Type `/repos+` or `/repos+@YourBotName` manually, without arguments. One reply shows every configured field for each available alias from one catalog revision. Empty strings appear as `""`. Long replies arrive as a UTF-8 text file. |
-| `/releases` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/releases harn` or `/releases harn 2` for ten entries per page with rollback buttons. |
+| `/help` | Any topic, including General | List the commands and their menu descriptions. |
+| `/repos` | Any topic, including General | List available aliases and their settings alphabetically. URLs omit credentials and verification images are not shown. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
+| `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for ten entries per page with rollback buttons. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
@@ -22,26 +21,28 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/delete <id>` | General | Confirm cleanup of an eligible task whose original topic is missing. |
 | `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
 
-On `/releases harn` or `/releases harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
+On `/rel harn` or `/rel harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
 ## Start a task
 
-To register a task, send both lines in a single message in its dedicated topic, substituting an alias from `/repos`.
+To register a task, send a project alias and description in its empty dedicated topic. Find valid aliases with `/repos`.
 
 ```text
-repos: api
-Verify the API response
+api: Verify the API response
 ```
 
-The task stays in `NEW` until an allowlisted member selects one of three buttons. Send `/ask` to show the choices again.
+You can also put comma-separated aliases on the first line and start the description on the next. The case-insensitive `repos:` prefix is optional for registration and can still be used to check a registration in an existing task topic.
 
-- **Draft specification** prepares the shared change and starts drafting. If drafting needs clarification, use Telegram’s Reply action on the latest question. The first accepted reply resumes the saved session.
-- **Explore first** reads the selected repositories and posts any questions together. Answer or ask a follow-up with an ordinary topic message. Telegram Reply is optional. Even with no open questions, the bot waits for **Draft specification**.
+The task stays in `NEW` until an allowlisted member selects one of two buttons:
+
+- **Explore** reads the selected repositories and posts any questions together. Answer or ask a follow-up with an ordinary topic message.
 - **Ask** starts a read-only conversation without a draft. If the task has no conversation yet, the registration description is the first question. Continue with ordinary messages.
 
-Send `/ask` during Explore or pre-draft Ask to return to all three buttons. Already accepted turns finish first. During this time the task shows `LEAVING_CONVERSATION` and does not accept new turns. In Explore you can also choose **Draft specification** on the latest answer. Old buttons expire when you send a follow-up or change modes. Draft reuses the conversation and the original repository commits. Implementation still requires review and approval.
+After either mode's latest successful result, choose **Draft specification** to prepare the shared change using the saved conversation and the original repository commits. The action appears once accepted turns finish. Old buttons expire when you send a follow-up or change modes. To return to **Explore** and **Ask** instead, send `/ask`. While accepted turns finish the task shows `LEAVING_CONVERSATION` and does not accept new turns. Implementation still requires review and approval.
+
+When drafting, implementation, rebase or spec repair asks for clarification, send a plain answer in the topic or use Telegram Reply on the current question. If several questions are open, use `answer <id>: <text>` with the identifier on the intended prompt. The first eligible answer continues that question. Replies to retired prompts do not answer new ones.
 
 Choosing Explore or Ask turns off notes mode. Leave the conversation before enabling `/notes` again. While notes mode is on, the bot ignores ordinary messages, including `repos:` requests. Outside notes mode, a repeated `repos:` request keeps the original task and never becomes a question.
 
@@ -49,7 +50,7 @@ Use `/details` to inspect pending work. For failed preparation or a task marked 
 
 ## Clear recent messages
 
-For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can then clear a dedicated topic. harn tracks incoming messages and its own replies from the upgrade onward. Only tracked messages under 48 hours old are eligible. The topic creation message, pre-upgrade history, newer messages and the registered task stay in place. If Telegram rejects some messages, the bot reports a partial cleanup.
+For cleanup, grant the bot the **Delete messages** administrator right (`can_delete_messages`). An ordinary allowlisted member can request cleanup in General or a dedicated topic. Only tracked messages under 48 hours old through the command are eligible. The confirmation, topic creation message, pre-upgrade history, newer messages and the registered task stay in place. The same confirmation message shows the outcome, including any partial cleanup or permission error. If Telegram won't let harn edit it, harn logs the failure without posting another status message.
 
 ## Check model usage
 
@@ -59,7 +60,7 @@ Task topics show one all-time total and the number of distinct Codex sessions, w
 
 In General the all-time heading counts calendar days since service accounting began, including idle days. The month and day use UTC boundaries. Both report scopes show requests, input with cached tokens, output and estimated cost. Token totals use rounded `k` or `M` labels when applicable; USD estimates are rounded to cents after summing.
 
-The report counts requests without a task separately. Only General includes their tokens and costs. Available token counts still contribute when rates or other counts are missing. The report lists excluded requests and missing counts by category. A request may have several gaps. Requests still in progress can appear as gaps until the proxy receives their final metrics.
+The report counts requests without a task separately. Only General includes their tokens and costs. A trailing `+`, as in `Estimated cost: 0.13$+`, means at least one request in that total has no cost estimate. Available token counts still contribute. Requests in progress can leave the estimate incomplete until the proxy receives their final metrics.
 
 ## Read task titles and forum status
 
@@ -95,13 +96,13 @@ Deleting a topic in Telegram leaves task data and artifacts intact. In General, 
 
 In `WAITING_APPROVAL`, the bot posts a numbered summary and review card with the snapshot's SHA-256. Tap **Read vN** to open **Proposal**, **Design** and **Tasks** shortcuts in a separate message. **More** opens the full file list. **Files** returns to the menu or list page you opened the file from, even after you change file pages. **Previous revision** in the full list opens the preceding saved revision, including ZIP-era revisions. **Cancel** removes the reader message and its buttons.
 
-To request changes, reply to the current summary or card. The first accepted reply withdraws approval for that card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
+To request changes, send feedback in the topic while review Ask is off. The first accepted message withdraws approval for the current card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
 Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. Approval removes **Read** and **Approve** from the card and deletes the open readers. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot on the meta-repository branch checked during [draft validation](drafting.md#validate-and-deliver-a-revision) and posts the revision, short commit label and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
 
 ### Ask about the draft without requesting edits
 
-Send `/ask` after the review card is posted, then type questions directly in the topic. The agent can use earlier answers when you ask a follow-up or later request a revision. Answers do not change the draft. Each answer or terminal question failure ends with the percentage of the model's context window occupied for that turn, or an unavailable notice when there is no measurement. This is not cumulative token usage. Send `/ask` again to stop sending ordinary text to the agent, then reply to the review card or summary if you want an edit. If questions are still pending, wait for them to finish before retrying an edit or approval. `/notes` and `/ask` cannot be on together.
+Send `/ask` after the review card is posted, then type questions directly in the topic. The agent can use earlier answers when you ask a follow-up or later request a revision. Answers do not change the draft. Each agent outcome ends with the percentage of the model's context window occupied for that turn, or an unavailable notice. On a saved draft, this appears on the summary rather than the review card. This is not cumulative token usage. Send `/ask` again before sending ordinary feedback. If questions are still pending, wait for them to finish before retrying an edit or approval. `/notes` and `/ask` cannot be on together.
 
 ## Follow implementation
 
@@ -204,7 +205,7 @@ Use `/status` for the count or `/details` for each service's state, PR, commit, 
 
 Select **🚀 Release harn** to review the release.
 
-The preview says whether a rebase is needed and whether the isolated replay found conflicts. **Resolve conflicts and release** starts Codex and confirms continuing all the way through merge and deployment if the tested update and release checks pass. Reply to any clarification in the topic; successful resolution does not require another release confirmation. Standalone **Resolve conflicts** still only updates the PR. If the replay cannot be classified safely or confirmed inputs change, resolve the reported blocker and request a fresh preview.
+The preview says whether a rebase is needed and whether the isolated replay found conflicts. **Resolve conflicts and release** starts Codex and confirms continuing all the way through merge and deployment if the tested update and release checks pass. Answer any clarification in the topic; successful resolution does not require another release confirmation. Standalone **Resolve conflicts** still only updates the PR. If the replay cannot be classified safely or confirmed inputs change, resolve the reported blocker and request a fresh preview.
 
 ```text
 Confirm release
@@ -241,10 +242,10 @@ Application revisions display a verified version tag alongside the seven-charact
 
 For the Compose commands, live proxy probe and controlled delivery restart on the test server, see the [test server guide](staging.md).
 
-1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. For a new task, choose **Draft specification** after registration. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
-2. Restart `harn` during the run. Reply to the question using an allowlisted personal account. Check that the same task receives the v1 summary and card.
+1. Use a dedicated topic with a prepared GitHub and Bitbucket task. In the task description, ask for one clarification before drafting and request a UTF-8 file longer than 3,500 characters. For a new task, choose **Explore** or **Ask**, then **Draft specification** on a successful result. Record the task ID and both base SHAs. For a pre-upgrade task with no run, send `/retry` in its topic.
+2. Restart `harn` during the run. Answer the question in an ordinary message from an allowlisted personal account. Check that the same task receives the v1 summary and card.
 3. On a phone, tap **Read v1**, open the long file from **More**, and use **Next**, **Previous** and **Files**. Switch to another file, then tap **Cancel**. Check that navigation updates the same reader and cancellation leaves the card intact.
-4. Reply to the v1 summary or card with one specific edit. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
+4. Send one specific edit as an ordinary message for v1. Check that **Approve v1** disappears and that **Read v1** still works. Restart during v2 delivery, between the summary and card if possible. Open **Read v2**, verify the edit and use **Previous revision** to check that the earlier text is still available.
 5. Tap **Approve v2** on the phone. Verify **Read** and the open readers disappear. Restart `harn` again, then use `/status` to check for `IMPLEMENTING`, `VERIFYING`, `PUBLISHING`, `IMPLEMENTED` or `DONE` after the commit notice arrives. Open the link and compare its commit prefix with `/details`. Compare the card hash, the SHA-256 computed from SQLite's archive bytes and the SHA-256 stored with the approval. Compare the reviewed text in Telegram with the matching file in the saved snapshot.
 
 Substitute the actual task ID and the path read in Telegram in this check.
@@ -317,10 +318,10 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General and select `/help`. Check that the reply lists the same commands and descriptions in order, followed by the three start choices. Repeat in a dedicated topic. Type `/repos+` to see the settings for the listed repositories.
+1. Open the command menu in General and select `/help`. Check that the reply contains only the same commands and descriptions in order. Repeat in a dedicated topic. Type `/repos` to see the settings and `/rel` to see staging release history.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
-4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check the cleanup result and send `/status` to verify the original ID and state.
+4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check that the result replaces the confirmation text, then send `/status` to verify the original ID and state.
 5. From a personal account outside the allowlist, send `/help` and confirm the bot stays silent.
 6. Send `/model` in General and select a model. Check that the same message confirms the selected model ID and no longer has buttons. Send `/model` again in General to reopen the picker, and in a dedicated topic to check that it shows the choice without buttons.
 

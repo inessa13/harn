@@ -32,7 +32,7 @@ def card(revision) -> tuple[str, InlineKeyboardMarkup | None]:
     try:
         files = snapshot_files(revision.archive, revision.sha256)
     except RevisionError as exc:
-        return f"{text}\n\n{exc} Reply to this card to request a new revision.", None
+        return f"{text}\n\n{exc} Send feedback in this topic to request a new revision.", None
     unreadable = [path for path, contents in files.items() if contents is None]
     buttons = [read_button(revision)] if getattr(revision, "readable", True) else []
     if revision.pending and not unreadable:
@@ -40,7 +40,7 @@ def card(revision) -> tuple[str, InlineKeyboardMarkup | None]:
     if unreadable:
         notice = f"\n\nUnreadable as UTF-8:\n" + "\n".join(unreadable)
         text += shorten(notice, 3650)
-        text += "\n\nOpen Files to see their paths. Reply to this card to request edits."
+        text += "\n\nOpen Files to see their paths. Send feedback in this topic to request edits."
     return text, InlineKeyboardMarkup(inline_keyboard=[buttons]) if buttons else None
 
 

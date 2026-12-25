@@ -127,19 +127,19 @@ async def scope(store, message, catalog):
 
 
 async def browse(settings, store, message, catalog, command, args):
-    if command == "releases":
+    if command == "rel":
         available, missing = await scope(store, message, catalog)
         if available is not catalog and args and args[0] not in available:
             return RESTRICTED, None
         catalog = available
-    if command == "releases" and not args:
+    if command == "rel" and not args:
         lines = await asyncio.gather(*(summary(alias, catalog[alias], settings)
                                        for alias in available_aliases(catalog)))
         return "\n".join(["Latest staging releases · UTC", *lines, *missing]), None
     arg = args[1] if len(args) == 2 else ""
-    if command == "releases":
+    if command == "rel":
         if len(args) > 2 or (arg and not re.fullmatch("[1-9][0-9]{0,6}", arg)):
-            return "Usage: /releases [project [page]]", None
+            return "Usage: /rel [project [page]]", None
         number = int(arg or 1)
     elif not args or len(args) > 2 or (arg and not re.fullmatch("[a-fA-F0-9]{4,40}", arg)):
         return "Usage: /rollback project [SHA]", None
@@ -152,7 +152,7 @@ async def browse(settings, store, message, catalog, command, args):
     except ValueError:
         return UNCONFIGURED, None
     api = Deployments(repo, settings)
-    if command == "releases":
+    if command == "rel":
         history = await api.history(limit=number * PAGE_SIZE + 1)
         return await page(alias, repo, history, number, settings) if history else (UNCONFIGURED, None)
     history = await api.history(prefix=arg.lower())
@@ -209,7 +209,7 @@ async def callback(settings, store, message, data):
         allowed, _ = await scope(store, message, catalog)
         for alias in available_aliases(allowed):
             if project_key(alias, project_url(catalog[alias])) == args[0]:
-                command = "releases" if action == "p" else "rollback"
+                command = "rel" if action == "p" else "rollback"
                 text, markup = await browse(settings, store, message, catalog, command, [alias, args[1]])
                 await store.queue_reply(message, text, markup=markup)
                 return None
