@@ -6,10 +6,12 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from . import verification_images
 from .revision_labels import project_labels, short
 
 
 async def migrate(conn: AsyncConnection) -> None:
+    await verification_images.migrate(conn)
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS verification_requests (
             implementation_id TEXT PRIMARY KEY REFERENCES draft_runs(run_id),
@@ -113,6 +115,7 @@ class Check:
     state: str
     deadline: int
     rebase: str | None = None
+    profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -120,9 +123,13 @@ class Result:
     exit_code: int | None
     log: str
     interruption: str | None = None
+    defect: str | None = None
+    seconds: float | None = None
 
     def failure(self, check: Check) -> tuple[str | None, str | None]:
         """Use runtime evidence and the shell exit convention, never log text."""
+        if self.defect:
+            return "defect", self.defect
         if self.interruption:
             return "infrastructure", self.interruption
         code = self.exit_code
@@ -149,9 +156,10 @@ async def progress(conn: AsyncConnection, implementation_id: str):
 async def pending(conn: AsyncConnection) -> Check | None:
     row = (await conn.exec_driver_sql("""
         SELECT r.run_id, r.implementation_id, q.task_id, r.alias, r.sha,
-               p.verification_image, p.verification_command, r.state, r.deadline
+               p.verification_image, p.verification_command, r.state, r.deadline, NULL, f.snapshot
         FROM verification_runs r JOIN verification_projects p USING(implementation_id, alias)
         JOIN verification_requests q USING(implementation_id)
+        LEFT JOIN verification_profiles f ON f.task_id=q.task_id AND f.alias=r.alias
         WHERE r.cleaned = 0 ORDER BY r.rowid LIMIT 1
     """)).first()
     return Check(*row) if row else None
@@ -184,8 +192,9 @@ async def validate_inputs(conn, request, projects):
 
 async def rebase_check(conn):
     row = (await conn.exec_driver_sql("""
-        SELECT c.run_id,r.implementation,r.task_id,r.alias,c.sha,c.image,c.command,c.state,c.deadline,r.token
+        SELECT c.run_id,r.implementation,r.task_id,r.alias,c.sha,c.image,c.command,c.state,c.deadline,r.token,f.snapshot
         FROM rebase_checks c JOIN rebases r USING(token)
+        LEFT JOIN verification_profiles f ON f.task_id=r.task_id AND f.alias=r.alias
         WHERE c.cleaned=0 ORDER BY c.state='queued',c.rowid LIMIT 1
     """)).first()
     return Check(*row) if row else None
@@ -231,6 +240,10 @@ class VerificationQueue:
 
     async def launched(self, check: Check) -> bool:
         async with self.engine.begin() as conn:
+            if check.profile:
+                await conn.exec_driver_sql("""
+                    UPDATE verification_environments SET phase='testing' WHERE run_id=? AND phase='ready'
+                """, (check.run_id,))
             if check.rebase:
                 return bool((await conn.exec_driver_sql("""
                     UPDATE rebase_checks SET state='launched' WHERE run_id=? AND token=? AND sha=? AND state='reserved'
@@ -266,6 +279,7 @@ class VerificationQueue:
                 if check != await rebase_check(conn) or check.state not in ("reserved", "launched"):
                     return
                 kind, reason = result.failure(check)
+                await verification_images.record_result(conn, check, kind, result.seconds)
                 await conn.exec_driver_sql("""
                     UPDATE rebase_checks SET state=?,exit_code=?,log=?,reason=? WHERE run_id=?
                 """, ("failed" if kind else "passed", result.exit_code, result.log, reason, check.run_id))
@@ -305,6 +319,7 @@ class VerificationQueue:
                         rationale = report.get("no_changes")
                     if not isinstance(rationale, str) or not rationale.strip():
                         reason, kind = "Missing rationale for unchanged projects.", "defect"
+            await verification_images.record_result(conn, check, kind, result.seconds)
             await conn.exec_driver_sql("""
                 UPDATE verification_runs SET state = ?, exit_code = ?, log = ?, failure_kind = ?, reason = ?
                 WHERE run_id = ?
@@ -384,6 +399,7 @@ async def details(conn: AsyncConnection, implementation_id: str, settings=None, 
     if not request:
         return None
     lines = ["Independent verification"]
+    environments = await verification_images.details(conn, implementation_id)
     projects = await progress(conn, implementation_id)
     labels = await project_labels(settings, repositories or {}, {p.alias: p.sha for p in projects})
     for p in projects:
@@ -392,6 +408,11 @@ async def details(conn: AsyncConnection, implementation_id: str, settings=None, 
             state = "retry queued"
         code = f" (exit {p.exit_code})" if p.exit_code is not None and state != "retry queued" else ""
         lines.append(f"{p.alias}: {labels[p.alias]} · {state}{code}")
+        for rebased in (False, True):
+            if description := environments.get((p.alias, rebased)):
+                if rebased:
+                    lines.append(f"Rebase / release · {p.alias}")
+                lines.append(description)
         if state == "failed":
             action = "implementation" if p.failure_kind == "defect" else "verification"
             lines.append(f"Check: {p.verification_command}\nUse /retry to resume {action}.")

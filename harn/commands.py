@@ -50,7 +50,7 @@ def repository_page(catalog: dict[str, dict], requested: str) -> str:
     for alias in aliases:
         entry = {"url": project_url(catalog[alias])}
         for key in sorted(catalog[alias], key=lambda field: (field != "target_branch", field)):
-            if key not in {"url", "verification_image", "verification_command"}:
+            if key not in {"url", "verification_image", "verification_command", "_verification_profile"}:
                 value = catalog[alias][key]
                 entry[key] = value if isinstance(value, str) and value else json.dumps(value, ensure_ascii=False, default=str)
         entries.append(entry)

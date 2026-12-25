@@ -29,6 +29,8 @@ def project_settings(catalog: dict[str, dict], alias: str, url: str, *, verify: 
             value = entry.get(field)
             if not isinstance(value, str) or not value.strip():
                 raise WorkspaceError(f"Set {field} to a nonblank string in projects.toml.")
+        if entry["verification_image"].strip().startswith("build://") and not entry.get("_verification_profile"):
+            raise WorkspaceError("Restore the trusted verification profile in the catalog.")
     target = entry.get("target_branch", "")
     if not isinstance(target, str):
         raise WorkspaceError("Set target_branch to a branch name or omit it to use the default.")
@@ -80,7 +82,8 @@ async def prepare_claimed(settings, store, job):
                 if not await preparing(store, job):
                     return
                 base = await store.save_base(
-                    job.task_id, project, ProjectBase(url, branch, sha, image, command)
+                    job.task_id, project, ProjectBase(url, branch, sha, image, command),
+                    profile=catalog[project].get("_verification_profile") if drafting else None,
                 )
                 bases[project] = base
             await asyncio.to_thread(prepare_checkout, root, project, base, local_branch)

@@ -33,6 +33,16 @@ class Policy(Protocol):
     def validate(self, path: Path, previous: str, version: Version) -> None: ...
 
 
+def harn_metadata(project, lock):
+    version = project["project"]["version"]
+    entries = [package for package in lock["package"]
+               if package["name"] == "harn" and package.get("source", {}).get("virtual") == "."]
+    if (project["project"]["name"] != "harn" or stable_version(version) is None
+            or len(entries) != 1 or entries[0].get("version") != version):
+        raise ValueError
+    return version, project, lock, entries[0]
+
+
 class HarnPolicy:
     files = ("pyproject.toml", "uv.lock")
 
@@ -46,13 +56,7 @@ class HarnPolicy:
 
         project = tomllib.loads(read("pyproject.toml"))
         lock = tomllib.loads(read("uv.lock"))
-        version = project["project"]["version"]
-        entries = [package for package in lock["package"]
-                   if package["name"] == "harn" and package.get("source", {}).get("virtual") == "."]
-        if (project["project"]["name"] != "harn" or stable_version(version) is None
-                or len(entries) != 1 or entries[0].get("version") != version):
-            raise ValueError
-        return version, project, lock, entries[0]
+        return harn_metadata(project, lock)
 
     def plan(self, path, base, evidence):
         patch, minor = next_versions(self.metadata(path, base)[0])

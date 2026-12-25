@@ -52,3 +52,10 @@ harn SHALL keep a persistent Git copy beside SQLite for each meta-repository URL
 - **WHEN** a listing and a preparation attempt refresh the same copy concurrently
 - **THEN** each refresh completes or falls back before the next refresh begins
 - **AND** each caller receives entries from a single revision when a readable revision is available
+
+### Requirement: Freeze trusted image profiles
+For build:// profiles harn SHALL retain the catalog revision, trusted Dockerfiles, dependency file names and installation options at preparation. Plain tags SHALL retain their existing behavior.
+
+#### Scenario: Catalog changes after preparation
+- **WHEN** a task reaches development verification, rebase or release after a catalog update
+- **THEN** the saved profile still applies and only newly prepared tasks see the update

@@ -18,6 +18,8 @@ from .config import Settings
 from .interfaces import Blocked
 from .rebase_git import directory
 from .status import checkpoint, retrying
+from .verification_images import maintain, resolve_image
+from .verification_profiles import DependencyError, ImageError
 from .verification_runs import Check, Result, VerificationQueue
 from .workspace import WorkspaceError, checkout_path
 
@@ -43,9 +45,10 @@ class SetupError(Exception):
 
 
 class VerificationRuntime:
-    def __init__(self, client: docker.DockerClient, settings: Settings):
+    def __init__(self, client: docker.DockerClient, settings: Settings, lock_fd: int | None = None):
         self.client = client
         self.settings = settings
+        self.lock_fd = lock_fd
 
     def resource(self, collection, check, suffix="", *, cleanup=False):
         name = "harn-verify-" + check.run_id + suffix
@@ -61,7 +64,7 @@ class VerificationRuntime:
             raise SetupError("Verification resource ownership mismatch.")
         return obj
 
-    def create(self, check, helper=False):
+    def create(self, check, helper=False, *, image_id=None):
         client = self.client
         name = "harn-verify-" + check.run_id
         labels = {LABEL: check.run_id}
@@ -89,9 +92,11 @@ class VerificationRuntime:
             if not self.resource(client.networks, check):
                 client.networks.create(name, labels=labels)
             network = name
-            image = check.image
+            if check.image.startswith("build://") and not image_id:
+                raise SetupError("Missing resolved verification image.")
+            image = image_id or check.image
             entry, command = "/bin/sh", ["-c", check.command]
-        install_packages = not helper and check.alias in self.settings.verification_package_projects
+        install_packages = not helper and not image_id and check.alias in self.settings.verification_package_projects
         return client.containers.create(
             image, command, entrypoint=entry, working_dir="/checkout", name=name, labels=labels,
             mounts=mounts, network_mode=network, use_config_proxy=False, detach=True, auto_remove=False,
@@ -101,8 +106,8 @@ class VerificationRuntime:
             nano_cpus=1_000_000_000, log_config=LogConfig(type="json-file", config={"max-size": "1m", "max-file": "2"}),
         )
 
-    def prepare(self, check: Check) -> bool:
-        """Return true only after both the offline checkout and check creation."""
+    def prepare(self, check: Check):
+        """Return a completed helper when a trusted profile needs image resolution."""
         containers = self.client.containers
         if self.resource(containers, check):
             return True
@@ -121,6 +126,8 @@ class VerificationRuntime:
         state = helper.attrs["State"]
         if helper.status != "exited" or state.get("ExitCode") != 0 or state.get("OOMKilled") or state.get("Error"):
             raise SetupError("Offline checkout failed. Check the saved SHA and local Git objects.")
+        if check.image.startswith("build://"):
+            return helper
         self.create(check)
         return True
 
@@ -162,7 +169,13 @@ class VerificationRuntime:
                 reason = "Verification timed out."
         except (ValueError, KeyError, TypeError, OverflowError, OSError):
             reason = "Invalid verification completion time."
-        return Result(code, diagnostic(output, self.settings.bot_token.get_secret_value()), reason)
+        seconds = None
+        if not reason and state.get("StartedAt"):
+            try:
+                seconds = max(0, finished - datetime.fromisoformat(state["StartedAt"]).timestamp())
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+        return Result(code, diagnostic(output, self.settings.bot_token.get_secret_value()), reason, seconds=seconds)
 
     def cleanup(self, check: Check) -> None:
         for suffix in ("", "-checkout"):
@@ -179,26 +192,43 @@ async def reconcile(queue: VerificationQueue, runtime: VerificationRuntime, chec
     if check.state in ("passed", "failed"):
         await asyncio.to_thread(runtime.cleanup, check)
         await queue.cleaned(check)
+        if check.profile:
+            try:
+                await maintain(queue, runtime)
+            except (DockerException, RequestException, OSError) as exc:
+                log.warning("Verification cache cleanup deferred after %s.", type(exc).__name__)
         return
     if not await queue.active(check):
         return
     try:
         if check.state == "reserved":
             ready = await asyncio.to_thread(runtime.prepare, check)
-            if ready:
-                await queue.launched(check)
+            if not ready:
+                return
+            if ready is not True:
+                image_id = await resolve_image(queue, runtime, check, ready)
+                if not image_id or not await queue.active(check):
+                    return
+                if time() >= check.deadline:
+                    raise SetupError("Verification timed out preparing the image.")
+                await asyncio.to_thread(runtime.create, check, image_id=image_id)
+            await queue.launched(check)
             return
         result = await asyncio.to_thread(runtime.observe, check)
-    except SetupError as exc:
+    except DependencyError as exc:
+        result = Result(None, "", defect=str(exc))
+    except (SetupError, ImageError) as exc:
         result = Result(None, "", str(exc))
     except ImageNotFound:
         result = Result(None, "", "Required Docker image is unavailable.")
     except APIError as exc:
-        if exc.status_code in (409, 502, 503, 504):
+        if exc.status_code in (409, 502, 503, 504) and not check.profile:
             raise
         result = Result(None, "", "Docker could not set up or run the verification check.")
-    except RequestException:
-        raise
+    except (DockerException, RequestException):
+        if not check.profile:
+            raise
+        result = Result(None, "", "Docker connection failed during verification.")
     except (Blocked, WorkspaceError, OSError, RuntimeError):
         result = Result(None, "", "Unable to prepare the saved checkout.")
     if result is not None:
@@ -221,8 +251,13 @@ async def run_verification(settings: Settings, queue: VerificationQueue) -> None
                     check = await queue.next_run(int(time()), CHECK_SECONDS)
                     if check:
                         if client is None:
-                            client = await asyncio.to_thread(docker.from_env)
-                        await reconcile(queue, VerificationRuntime(client, settings), check)
+                            try:
+                                client = await asyncio.to_thread(docker.from_env)
+                            except (DockerException, RequestException):
+                                if check.profile and check.state in ("reserved", "launched"):
+                                    await queue.finish(check, Result(None, "", "Docker is unavailable."))
+                                raise
+                        await reconcile(queue, VerificationRuntime(client, settings, lock.fileno()), check)
                 except (OperationalError, DockerException, RequestException) as exc:
                     retrying(5)
                     log.warning("Verification scheduler will retry after %s.", type(exc).__name__)

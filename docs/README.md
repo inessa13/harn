@@ -6,6 +6,8 @@ For member commands and manual test scenarios, see the [Telegram guide](telegram
 
 For Git access, catalog settings, preparation recovery, independent verification and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
 
+See [verification images](verification-images.md) for cache keys, staging rollout and manual cleanup.
+
 For worker mounts, model access and upgrade behavior, see the [Codex runtime](drafting.md).
 
 [Merges into `master`](releases.md#merge-into-master) require a pull request and a merge commit (`--no-ff`).

@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import Settings
 from .git_transport import git_environment
 from .git_urls import Repository, credential_free_url
+from .verification_profiles import snapshot
 
 
 log = logging.getLogger(__name__)
@@ -38,6 +39,22 @@ def _read_projects(repo: Path, revision: str) -> dict[str, dict]:
     projects = tomllib.loads(contents.decode("utf-8")).get("projects")
     if not isinstance(projects, dict) or not all(isinstance(v, dict) for v in projects.values()):
         raise ValueError("Invalid [projects] table")
+
+    def read(path):
+        if not _git(repo, "ls-tree", revision, "--", path).startswith((b"100644 ", b"100755 ")):
+            raise ValueError("Missing regular verification profile file")
+        return _git(repo, "show", f"{revision}:{path}").decode()
+
+    sha = None
+    for alias, entry in projects.items():
+        entry.pop("_verification_profile", None)
+        image = entry.get("verification_image")
+        if isinstance(image, str) and image.strip().startswith("build://"):
+            sha = sha or _git(repo, "rev-parse", "--verify", revision + "^{commit}").decode().strip()
+            try:
+                entry["_verification_profile"] = snapshot(alias, image.strip(), sha, read)
+            except ValueError:
+                log.warning("Invalid verification profile for %s", alias)
     return projects
 
 
