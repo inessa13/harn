@@ -4,7 +4,7 @@ import argparse
 import subprocess
 import tomllib
 
-from harn.versions import stable_version
+from harn.versions import next_versions, stable_version
 
 
 def git(*args):
@@ -39,8 +39,14 @@ def check(base, commit):
     parents = git("show", "-s", "--format=%P", commit).split()
     if len(parents) != 2 or parents[0] != base:
         raise ValueError("Expected the PR's test merge commit with the recorded base as first parent.")
-    tag = bump(base, commit)
-    if tag and remote_tag(tag) is not None:
+    if git("merge-base", base, parents[1]) != base:
+        raise ValueError("The PR head must be up to date with master.")
+    previous, version = version_at(base), version_at(commit)
+    patch, minor = next_versions(previous)
+    if version not in (patch, minor):
+        raise ValueError(f"Version {version} must advance from {previous} to {patch} (patch) or {minor} (minor).")
+    tag = f"v{version}"
+    if remote_tag(tag) is not None:
         raise ValueError(f"{tag} already exists; choose an unused version.")
 
 

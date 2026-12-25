@@ -29,6 +29,11 @@ jobs:
             git diff --exit-code "$BASE" "$MERGE" -- pyproject.toml uv.lock
             exit 0
           fi
+          live_master=$(git ls-remote --exit-code origin refs/heads/master | cut -f1)
+          if [ "$live_master" != "$BASE" ]; then
+            echo 'Master changed. Update the PR and rerun the release version check.' >&2
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/release-check/harn"
           git show "$BASE:scripts/release_version.py" > "$RUNNER_TEMP/release-check/check.py"
           git show "$BASE:harn/versions.py" > "$RUNNER_TEMP/release-check/harn/versions.py"

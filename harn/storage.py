@@ -1057,6 +1057,7 @@ class Store:
             await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
             await spec_repair_runs.bind(conn, reply, message_id)
             if reply.source == "release":
+                await conn.exec_driver_sql("UPDATE release_events SET message_id=? WHERE id=?", (message_id, reply.id))
                 await conn.exec_driver_sql("""
                     UPDATE rebase_turns SET message_id=? WHERE message_id IS NULL AND 'question:'||run_id=(
                         SELECT event_key FROM release_events WHERE id=?)

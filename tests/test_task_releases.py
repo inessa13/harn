@@ -234,6 +234,68 @@ async def start(store, settings, svc, update=500):
     return text
 
 
+@pytest.mark.parametrize("first", ["pending", "conflicting", "timeout", "unavailable", "tagless", "historical"])
+async def test_external_versioned_release_checks_exact_tag_after_restart(
+    store, settings, services, open_store, db_path, monkeypatch, first
+):
+    gh, _ = services
+    gh.merged, gh.tip = True, D
+    tag = "release/2026.12"
+    version = None if first == "historical" else {
+        "policy": "calendar-v1", "version": "2026.12", "tag": None if first == "tagless" else tag,
+    }
+    monkeypatch.setattr(releases, "release_policy", lambda api, repo: "calendar-v1")
+
+    def merged_plan(repo, policy, master, evidence, *, merge, parent):
+        assert (repo, policy, master, merge, parent) == (gh.repo, "calendar-v1", D, C, A)
+        return version
+
+    monkeypatch.setattr(releases.versioning, "read_plan", merged_plan)
+    state = first
+
+    def target(repo, expected):
+        assert repo == gh.repo and expected == tag
+        if state == "unavailable":
+            raise releases.WorkspaceError("Not reachable")
+        return {"matching": C, "conflicting": D}.get(state)
+
+    monkeypatch.setattr(releases.versioning, "tag_target", target)
+    text = await start(store, settings, gh)
+    if first in ("tagless", "historical"):
+        await releases.check_releases(settings, store)
+        assert gh.dispatches == [D] and not gh.writes
+        assert "Expected tag" not in text
+        return
+    assert f"Release version: 2026.12 · Expected tag: {tag}" in text and "proven merge" in text
+    await releases.check_releases(settings, store)
+    assert not gh.dispatches and not gh.writes
+    if first == "timeout":
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE release_attempts SET updated_at=datetime('now','-10 minutes')")
+        await releases.check_releases(settings, store)
+    if first in ("timeout", "conflicting"):
+        with sqlite3.connect(db_path) as db:
+            phase, merge, candidate, reason = db.execute(
+                "SELECT phase,merge_sha,candidate,reason FROM release_attempts"
+            ).fetchone()
+        assert (phase, merge, candidate) == ("FAILED", C, C)
+        assert tag in reason and C in reason
+    else:
+        with sqlite3.connect(db_path) as db:
+            notice, = db.execute("SELECT reply FROM release_events WHERE event_key LIKE 'tag-wait:%'").fetchone()
+        assert tag in notice and "Deployment has not started" in notice
+    await store.engine.dispose()
+    store = await open_store()
+    state = "matching"
+    if first in ("timeout", "conflicting"):
+        monkeypatch.setattr(releases.versioning, "read_plan", lambda *args, **kwargs: pytest.fail("Replanned tag"))
+        text = await start(store, settings, gh, 501)
+        assert "No merge will occur" in text
+    for _ in range(3):
+        await releases.check_releases(settings, store)
+    assert gh.dispatches == [C] and not gh.writes
+
+
 async def test_restart_retry(store, settings, services, open_store, db_path):
     gh, bb = services
     gh.merged, gh.tip = True, D
@@ -449,7 +511,8 @@ async def test_access_stale_cancel(store, settings, services, db_path, monkeypat
     gh.current = B
     text, key = await preview(store, settings, gh)
     assert text == (
-        f"Confirm release\n\nTask: #8\nService: api\nEnvironment: staging\nPull request: #7 {gh.p.pr_url}\n"
+        "Confirm release\n\nTask: #8\nService: api\nEnvironment: staging\nRelease versioning is not configured for this project.\n"
+        f"Pull request: #7 {gh.p.pr_url}\n"
         f"Branch: ai/task-8 → master\nVerified commit: {gh.p.sha[:7]}\n"
         f"Current master: {A[:7]}\nCurrent staging: {B[:7]}\n\n"
         "No rebase needed.\n\nNext steps\n1. Merge into master after required checks pass\n2. Deploy the merge commit to staging\n"

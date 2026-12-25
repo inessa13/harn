@@ -16,6 +16,7 @@ from . import rebase_agent, rebase_git
 from . import rebase_runs as journal
 from . import release_runs as releases
 from . import task_releases as release
+from . import release_versioning as versioning
 from .git_transport import PushRejected, WorkspaceError, push_verified
 from .git_urls import Repository
 from .interfaces import Blocked, PullState
@@ -173,8 +174,9 @@ async def validate(settings, store, row):
         raise Blocked("Requester is no longer authorized.")
     p = await checked_project(store, row)
     data = json.loads(row.snapshot)
+    kwargs = {"prepared": True} if row.confirmed and data.get("versioning") else {}
     fresh, api, live = await release.proposal(
-        settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed
+        settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed, **kwargs
     )
     if row.confirmed:
         merge_snapshot(data, row.candidate)
@@ -183,10 +185,22 @@ async def validate(settings, store, row):
 
 
 async def prepare(settings, store, row):
-    p, _, _ = await validate(settings, store, row)
     data = json.loads(row.snapshot)
+    plan = data.get("versioning")
+    if plan:
+        async with store.engine.connect() as conn:
+            notice = (await conn.exec_driver_sql("""
+                SELECT e.message_id,e.next_attempt_at FROM release_previews p
+                LEFT JOIN release_events e ON e.event_key='auto-release:'||p.token
+                WHERE p.token=? AND p.automation_id IS NOT NULL
+            """, (row.token,))).first()
+        if notice and not notice.message_id:
+            if notice.next_attempt_at is None:
+                raise Blocked("The automatic version plan could not be delivered to the task topic.")
+            return
+    p, _, _ = await validate(settings, store, row)
     source = data.get("external_head", row.head)
-    if data["current"] and source == row.head:
+    if not plan and data["current"] and source == row.head:
         if "previous_pr" in data:
             async with store.engine.begin() as conn:
                 await journal.move(conn, row, "UPDATED", confirmed=1, candidate=source, remote_tip=source, pr_tip=source)
@@ -226,6 +240,9 @@ async def prepare(settings, store, row):
         raise Blocked("The previously approved conflict was not reproduced. Open a fresh preview.")
     if context:
         await asyncio.to_thread(rebase_git.prepare_context, settings.workspace_root, row.token, context, files)
+    elif plan:
+        path = rebase_git.directory(settings.workspace_root, row.token) / "checkout"
+        candidate = await asyncio.to_thread(versioning.prepare, path, Repository.parse(p.repository), plan, candidate)
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if context:
@@ -242,11 +259,12 @@ async def prepare(settings, store, row):
 async def send(settings, store, row):
     data = json.loads(row.snapshot)
     source = data.get("external_head", row.head)
-    if (source == row.candidate) != data["current"]:
+    unchanged = source == row.candidate
+    if (unchanged and not data["current"]) or (not data.get("versioning") and unchanged != data["current"]):
         raise Blocked("Candidate differs from the confirmed update plan.")
     with TemporaryDirectory() as temp:
         bare = Path(temp) / "trusted.git"
-        if not data["current"]:
+        if not unchanged:
             await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare)
         p, _, _ = await validate(settings, store, row)
         async with store.engine.begin() as conn:
@@ -263,7 +281,7 @@ async def send(settings, store, row):
                 )
             ).first():
                 raise Blocked("No matching successful rebase check.")
-            if data["current"]:
+            if unchanged:
                 await journal.move(conn, row, "UPDATED", confirmed=1, remote_tip=source, pr_tip=source)
                 return
             if not await journal.move(conn, row, "PUSHING"):
@@ -341,7 +359,7 @@ async def updated(settings, store, row):
             and row.user_id in settings.allowed_user_ids
         ):
             preview, _, _ = await release.proposal(settings, p)
-            if preview["action"] != "merge" or preview["master"] != row.master:
+            if preview["action"] not in ("merge", "update") or preview["master"] != row.master:
                 preview = None
         await stop(store, row, text, "DONE", preview=preview, settings=settings)
         return
@@ -352,7 +370,9 @@ async def updated(settings, store, row):
                 raise Blocked(f"PR destination {live.destination} has not refreshed to master {live.master}. Wait for refresh.")
             raise Blocked("Provider checks still block merge. Review checks and confirm again.")
         return
-    reason = ("Verified commit accepted." if data["current"] else
+    source = data.get("external_head", row.head)
+    reason = ("Release version verified." if data.get("versioning") else
+              "Verified commit accepted." if data["current"] and row.candidate == source else
               "Conflict resolution verified." if row.conflicted else "Clean rebase verified.")
     await stop(store, row, reason + " Continuing release.", "DONE", merge_snapshot(data, row.candidate))
 

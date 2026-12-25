@@ -202,6 +202,8 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 | External and current | Not offered | Test, accept, merge and deploy |
 | External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
 
+For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. A policy that requires a tag gates deployment; standalone Rebase does neither.
+
 A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. If replay conflicts, only **Resolve conflicts and release** confirms continuing to release once the verified update and provider checks pass.
 
 ### Release a service
@@ -218,6 +220,7 @@ Confirm release
 Task: #11
 Service: harn
 Environment: staging
+Release version: 0.4.1 · Expected tag: v0.4.1
 Pull request: #8 https://github.com/inessa13/harn/pull/8
 Branch: ai/task-11 → master
 Verified commit: dcdd0ea
@@ -227,15 +230,19 @@ Current staging: c7570f0
 No rebase needed.
 
 Next steps
-1. Merge into master after required checks pass
-2. Deploy the merge commit to staging
+1. Prepare or reuse the release version
+2. Run saved tests on the exact candidate
+3. Update the existing PR branch if the candidate changed
+4. Merge into master after required checks pass
+5. Wait for the expected tag on the merge commit
+6. Deploy the merge commit to staging
 ```
 
 Every release preview shows the first seven characters of each SHA, including an older PR destination or a deployment candidate. Confirmation checks the full SHAs.
 
 - Review any warning about removing staging changes. A confirmed clean replay or explicitly confirmed **Resolve conflicts and release** continues automatically after independent verification, the guarded update and the required provider checks. Only the proven merge commit is deployed.
-- After a manual merge, the preview says **Already merged** and shows the current master SHA. Review later changes before deploying. No merge will occur.
-- After definite deployment failure, **🚀 Retry deployment harn** proposes the saved SHA. Confirm again. `/retry` applies to development and publication only.
+- After a manual merge, the preview says **Already merged**. A release that expects a tag uses the proven merge; an unversioned release uses current `master` and can include later changes. No merge will occur.
+- After a tag wait times out or a deployment definitively fails, **🚀 Retry deployment harn** proposes the saved SHA. Confirm the existing deployment retry, not a new merge. For a missing or conflicting tag, follow the [release guide](releases.md#version-a-harn-release). `/retry` applies to development and publication only.
 
 Follow **View deployment**. A success reports the deployed SHA and updated progress such as `Release progress: 1/2`. The last success queues a single full-release notice. For `UNKNOWN`, follow the [recovery guide](releases.md#recover-a-task-release). Manual deployments appear only in history.
 

@@ -52,6 +52,8 @@ async def migrate(conn):
             reply TEXT NOT NULL, markup TEXT, next_attempt_at INTEGER DEFAULT 0
         )
     """)
+    if "message_id" not in {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_events)")}:
+        await conn.exec_driver_sql("ALTER TABLE release_events ADD COLUMN message_id INTEGER")
     for r in await conn.exec_driver_sql("SELECT token,url FROM rollbacks WHERE service IS NULL"):
         await conn.exec_driver_sql("UPDATE rollbacks SET service=? WHERE token=?", (service(r.url), r.token))
     await rebase_runs.migrate(conn)
@@ -98,8 +100,10 @@ async def free(conn, token):
 
 async def published(conn, task_id):
     batch = (await conn.exec_driver_sql("""
-        SELECT b.implementation_id,b.approval,t.projects FROM publication_batches b JOIN tasks t ON t.id=b.task_id
+        SELECT b.implementation_id,b.approval,t.projects,json_extract(d.result,'$.changes') AS evidence
+        FROM publication_batches b JOIN tasks t ON t.id=b.task_id
         JOIN verification_requests q USING(implementation_id)
+        LEFT JOIN draft_runs d ON d.run_id=b.implementation_id AND d.stage='IMPLEMENTING' AND json_valid(d.result)
         WHERE t.id=? AND t.state IN ('IMPLEMENTED','RELEASED','CLEANING_UP','DONE')
         AND b.state='done' AND q.state='passed' AND q.task_id=t.id
     """, (task_id,))).first()
@@ -118,10 +122,12 @@ async def published(conn, task_id):
     changed = {v.alias: v.sha for v in checks if v.base != v.sha}
     rows = (await conn.exec_driver_sql("""
         SELECT p.*,p.rowid AS selection,COALESCE(a.state,'PENDING') AS state,
-               a.candidate,a.merge_sha,a.run_url,a.reason,a.id AS attempt_id,t.chat_id,t.thread_id
+               a.candidate,a.merge_sha,a.run_url,a.reason,a.id AS attempt_id,t.chat_id,t.thread_id,
+               json_extract(COALESCE(r.merge_snapshot,v.snapshot),'$.versioning') AS release_versioning
         FROM publications p JOIN tasks t ON t.id=p.task_id
         LEFT JOIN release_attempts a ON a.id=(SELECT MAX(id) FROM release_attempts
             WHERE task_id=p.task_id AND alias=p.alias)
+        LEFT JOIN release_previews v ON v.token=a.token LEFT JOIN rebases r ON r.token=a.token
         WHERE p.task_id=? ORDER BY p.rowid
     """, (task_id,))).all()
     if len(rows) != len(changed):
@@ -140,6 +146,8 @@ async def published(conn, task_id):
     projects = []
     for row in rows:
         project = await rebase_runs.project(conn, row, batch.implementation_id)
+        project.release_evidence = batch.evidence if isinstance(batch.evidence, str) else ""
+        project.release_versioning = json.loads(row.release_versioning) if row.release_versioning else None
         project.busy = await generation(conn, service(row.repository)) is None
         projects.append(project)
     return projects
@@ -272,10 +280,25 @@ async def active(store, chat_id, token=None):
     async with store.engine.connect() as conn:
         return (await conn.exec_driver_sql("""
             SELECT a.*,COALESCE(r.merge_snapshot,p.snapshot) AS snapshot,p.chat_id,p.thread_id,p.user_id,p.automation_id,
-                   unixepoch()-unixepoch(a.created_at) AS age FROM release_attempts a
+                   unixepoch()-unixepoch(a.created_at) AS age,
+                   unixepoch()-unixepoch(a.updated_at) AS phase_age FROM release_attempts a
             JOIN release_previews p USING(token) LEFT JOIN rebases r USING(token)
             WHERE p.chat_id=? AND a.state NOT IN ('FAILED','RELEASED') AND (? IS NULL OR a.token=?)
         """, (chat_id, token, token))).all()
+
+
+async def waiting_for_tag(store, row, tag):
+    reason = (f"PR merged at {row.merge_sha}. Waiting for release tag {tag} on that merge. "
+              "Deployment has not started.")
+    text = f"Task #{row.task_id} · {row.alias}\n{reason}"
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("""
+            UPDATE release_attempts SET reason=? WHERE id=? AND state='MERGED' AND merge_sha=? AND reason IS NULL
+        """, (reason, row.id, row.merge_sha))
+        await conn.exec_driver_sql("""
+            INSERT OR IGNORE INTO release_events(event_key,task_id,reply)
+            SELECT ?,task_id,? FROM release_attempts WHERE id=? AND state='MERGED' AND merge_sha=?
+        """, (f"tag-wait:{row.token}", text, row.id, row.merge_sha))
 
 
 async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None,
@@ -316,14 +339,17 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                     f"Commit: {revision or short(row.candidate or info['head'])}\nPull request: {info['url']}")
             if state in ("UNKNOWN", "FAILED"):
                 stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
-                         "MERGED": "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
+                         "MERGED": "Checking release tag and staging" if (info.get("versioning") or {}).get("tag")
+                         else "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
                 text += f"\nPR #{info['number']} · Stage: {stage}"
                 update = (await conn.exec_driver_sql("""
                     SELECT p.snapshot FROM rebases r JOIN release_previews p USING(token)
                     WHERE r.token=? AND r.confirmed=1
                 """, (row.token,))).first()
                 if update:
-                    effect = "Accepted verified commit" if json.loads(update.snapshot).get("current") else "Branch updated to"
+                    initial = json.loads(update.snapshot)
+                    effect = ("Accepted verified commit" if initial.get("current") and
+                              info["head"] == initial.get("external_head", initial["head"]) else "Branch updated to")
                     text += f"\n{effect} {info['head']}."
                 if attempt.phase in ("CONFIRMED", "MERGING"):
                     text += ("\nMerge outcome uncertain." if state == "UNKNOWN" else "\nNo merge completed.")

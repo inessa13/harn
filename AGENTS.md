@@ -8,7 +8,7 @@ Keep the root README limited to a project overview, links to documentation, and 
 
 # Branches
 
-Always merge into `master` with `git merge --no-ff`. Follow the [release guide](docs/releases.md#merge-into-master).
+Always merge into `master` with `git merge --no-ff`. Every PR needs a stable next patch (fixes and maintenance) or next minor (features, breaking or mixed changes) in `pyproject.toml` and `uv.lock`; never bump major. Follow the [release guide](docs/releases.md#version-a-harn-release) for the required check, exact-tag wait and recovery. When reporting implementation changes, use one conventional summary per line (for example, `fix: Handle a missing value` or `feat: Add an export`) so the release backend can recognize maintenance-only work without a model call.
 
 # OpenSpec
 
