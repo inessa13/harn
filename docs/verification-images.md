@@ -71,7 +71,7 @@ docker compose start harn
 
 ## Acceptance
 
-On a disposable Docker daemon with the pinned python:3.12-bookworm base available, run the integration test below. It builds an isolated fixture, repairs a failed SHA and checks reuse, the five second warm target and container isolation.
+On a disposable Docker daemon with the pinned python:3.12-bookworm base available, run the integration test below. It builds a fixture from a clean checkout, checks reuse on a source-only edit within five seconds, then confirms that changing a locked dependency creates a new image. Each attempt checks container isolation.
 
 ```sh
 HARN_TEST_DOCKER=1 HARN_TEST_IMAGE_CACHE=1 uv run --locked --group dev pytest -q tests/test_verification_docker.py::test_profile_across_implementations

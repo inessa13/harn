@@ -161,7 +161,7 @@ async def test_lost_after_launch_intent(settings, store, tmp_path, db_path, open
 
 @pytest.mark.skipif(os.getenv("HARN_TEST_IMAGE_CACHE") != "1", reason="requires disposable Docker image cache")
 async def test_profile_across_implementations(settings, store, tmp_path, db_path, open_store):
-    """Build without network downloads, restart before launch and reuse on a repaired SHA."""
+    """Reconcile real checkout archives across source-only and dependency changes."""
     import json
     from uuid import uuid4
 
@@ -172,22 +172,32 @@ async def test_profile_across_implementations(settings, store, tmp_path, db_path
     settings.verification_package_projects = frozenset({"api"})
     await recorded_task(store, settings, db_path)
     root = await projects(store, settings, tmp_path)
-    profile = json.dumps(dict(image="build://demo", revision="a"*40, manifest="inputs=[]",
-                              recipes=[f"FROM {base}\nLABEL test={uuid4().hex}\n"]))
+    recipe = f"FROM {base}\nLABEL test={uuid4().hex}\nCOPY pyproject.toml uv.lock .python-version /inputs/\n"
+    profile = json.dumps(dict(image="build://demo", revision="a"*40, recipes=[recipe],
+                              manifest='inputs=["pyproject.toml","uv.lock",".python-version"]'))
     with sqlite3.connect(db_path) as db:
         db.execute("INSERT INTO verification_profiles VALUES (3,'api',?)", (profile,))
         db.execute("""UPDATE project_bases SET verification_image='build://demo',
-            verification_command='test ! -f marker && touch marker && grep repaired report'
+            verification_command='test ! -f marker && touch marker && cmp uv.lock /inputs/uv.lock && grep repaired report'
             WHERE alias='api'""")
     client = docker.from_env()
     runtime = VerificationRuntime(client, settings)
-    image_id = None
+    built = set()
     try:
-        for attempt, expected in enumerate(("failed", "passed")):
+        for attempt, report in enumerate((b"first", b"second", b"repaired")):
             drafts = DraftQueue(store.engine, settings)
             worker = runtime_for(settings, root)
             run = await launch(drafts, worker)
-            commit(root / "repos/api", "report", b"repaired" if attempt else b"first")
+            repo = root / "repos/api"
+            if attempt == 0:
+                commit(repo, ".python-version", b"3.12")
+                commit(repo, "pyproject.toml", b'[project]\nname="api"\nversion="1"\ndependencies=["demo"]')
+                commit(repo, "Dockerfile", b"FROM scratch\nRUN false")
+            if attempt != 1:
+                lock = ('version=1\n[[package]]\nname="api"\nversion="1"\nsource={virtual="."}\n'
+                        f'[[package]]\nname="demo"\nversion="{attempt+1}"\nsource={{registry="https://example.org"}}')
+                commit(repo, "uv.lock", lock.encode())
+            commit(repo, "report", report)
             await complete(drafts, worker, run, {"changes": "report", "tests": "checked"})
             queue = VerificationQueue(store.engine)
             check = await queue.next_run(int(time()), 120)
@@ -200,6 +210,9 @@ async def test_profile_across_implementations(settings, store, tmp_path, db_path
                     await asyncio.sleep(0.1)
                 assert check.state == "launched", (await store.task(-42, 55)).failure
                 container = runtime.resource(client.containers, check)
+                image_id = container.attrs["Image"]
+                reused = image_id in built
+                built.add(image_id)
                 assert not container.attrs["HostConfig"]["CapAdd"]
                 store = await open_store()
                 queue = VerificationQueue(store.engine)
@@ -207,23 +220,22 @@ async def test_profile_across_implementations(settings, store, tmp_path, db_path
                 container.wait(timeout=20)
                 await reconcile(queue, runtime, check)
                 terminal = await queue.next_run(int(time()), 120)
-                assert terminal.state == expected
+                assert terminal.state == ("passed" if attempt == 2 else "failed")
                 with sqlite3.connect(db_path) as db:
                     current, cache, duration = db.execute("""
                         SELECT image_id,cache,ready-started FROM verification_environments WHERE run_id=?
                     """, (check.run_id,)).fetchone()
-                if attempt:
-                    assert current == image_id and cache == "HIT" and duration < 5
+                assert current == image_id
+                if attempt == 1:
+                    assert reused and cache == "HIT" and duration < 5
                 else:
-                    assert cache == "MISS"
-                    image_id = current
-                assert container.attrs["Image"] == image_id
+                    assert not reused and cache == "MISS"
                 await reconcile(queue, runtime, terminal)
             finally:
                 runtime.cleanup(check)
-            if not attempt:
-                await retry(store, settings)
+            if attempt < 2:
+                await retry(store, settings, 310 + 2 * attempt)
     finally:
-        if image_id:
+        for image_id in built:
             client.images.remove(image_id)
         client.close()
