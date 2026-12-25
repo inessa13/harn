@@ -67,12 +67,27 @@ class TaskRequest:
         return cls(tuple(dict.fromkeys(aliases)), description)
 
     def projects(self, catalog: dict[str, dict]) -> dict[str, str]:
+        keys_by_alias: dict[str, list[str]] = {}
+        for key in catalog:
+            keys_by_alias.setdefault(key.casefold(), []).append(key)
+
         selected = {}
         for alias in self.aliases:
-            if alias not in catalog:
+            matches = keys_by_alias.get(alias.casefold())
+            if not matches:
                 raise InvalidRequest(f"Unknown project alias '{alias}'.", log_reason="unknown project alias")
-            url = project_url(catalog[alias])
+            if len(matches) > 1:
+                conflicts = ", ".join(repr(key) for key in sorted(matches))
+                raise InvalidRequest(
+                    f"Project alias '{alias}' is ambiguous: it matches {conflicts}. "
+                    "Rename the conflicting aliases in projects.toml or choose another alias.",
+                    log_reason="ambiguous project alias",
+                )
+            key = matches[0]
+            if key in selected:
+                continue
+            url = project_url(catalog[key])
             if url is None:
                 raise InvalidRequest(f"Project '{alias}' has no URL.", log_reason="project has no URL")
-            selected[alias] = url
+            selected[key] = url
         return selected

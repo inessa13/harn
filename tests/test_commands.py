@@ -96,7 +96,9 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
 
 async def test_catalog_pages_and_errors(settings, store, bot, catalog):
     aliases = [f"api-{n:03d}-" + "v" * 200 for n in range(46)]
-    catalog.return_value = {name: {"url": " url "} for name in reversed(aliases)}
+    catalog.return_value = {name: {"url": " url ", "target_branch": "main", "description": f"Description for {name}",
+                                   "verification_image": "private-image", "verification_command": "private-command"}
+                            for name in reversed(aliases)}
     catalog.return_value.update({"reserved": {}, "spaces": {"url": " \n"}, "number": {"url": 7}})
     listing = []
     page = 1
@@ -114,7 +116,10 @@ async def test_catalog_pages_and_errors(settings, store, bot, catalog):
         assert rows.pop() == f"Next: /repos {page + 1}"
         listing.extend(rows)
         page += 1
-    assert [row for row in listing if row.startswith("api-")] == aliases and page > 1
+    assert page > 1
+    assert [row for row in listing if row] == [
+        value for alias in aliases for value in (alias, "url", "main", f"Description for {alias}")
+    ]
     await handle_update(event(50, "/repos 9000"), settings, store, bot)
     await deliver_one(bot, store)
     assert f"1–{page}" in bot.send_message.await_args.kwargs["text"]
@@ -255,7 +260,8 @@ async def test_long_details_queued_in_full_across_restart(settings, store, open_
 async def test_oversized_catalog_entry_is_a_lossless_attachment(settings, store, bot, catalog):
     alias = "a" * 5000
     value = "f" * 40
-    catalog.return_value = {alias: {"url": "url", "commit": value}}
+    catalog.return_value = {alias: {"url": "url", "commit": value, "verification_image": "private-image",
+                                    "verification_command": "private-command"}}
     await handle_update(event(1, "/repos"), settings, store)
     assert await deliver_one(bot, store)
     assert bot.send_document.await_args.kwargs["document"].data.decode() == f"{alias}\nurl\n{value}"

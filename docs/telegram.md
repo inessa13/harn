@@ -6,7 +6,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | Command | Where | Reply or action |
 | --- | --- | --- |
 | `/help` | Any topic, including General | List the commands and their menu descriptions. |
-| `/repos` | Any topic, including General | List aliases alphabetically with unlabeled values: safe URL first, then target branch when present. Verification images are omitted. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
+| `/repos` | Any topic, including General | List aliases alphabetically with unlabeled values: safe URL first, then target branch when present. Verification images and commands are omitted. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
 | `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
@@ -35,6 +35,8 @@ api: Verify the API response
 ```
 
 You can also put comma-separated aliases on the first line and start the description on the next. The case-insensitive `repos:` prefix is optional for registration and can still be used to check a registration in an existing task topic.
+
+Registration matches aliases without regard to case, keeps the spelling from `projects.toml`, and selects repeated aliases only once. If several catalog keys match, even an exact spelling is ambiguous. Ask a catalog maintainer to rename the conflicting keys so they no longer match case-insensitively, or choose a different alias.
 
 The task stays in `NEW` until an allowlisted member selects one of two buttons:
 
@@ -67,7 +69,7 @@ The report counts requests without a task separately. Only General includes thei
 
 ## Read task titles and forum status
 
-After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. Queued draft preparation, draft preparation, drafting and recording share the title and status label `Spec`; waiting for clarification or approval remains separate. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
+After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. Queued draft preparation, draft preparation, drafting and recording share the title and status label `Spec`; waiting for clarification or approval remains separate. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed.
 
 In General, `/status` counts in-progress tasks, including tasks awaiting a start choice, clarification or approval. The breakdown includes `EXPLORE`, `PRE_DRAFT_ASK` and `LEAVING_CONVERSATION`. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
 
