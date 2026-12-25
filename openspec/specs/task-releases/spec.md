@@ -48,6 +48,22 @@ On a confirmed merge and deploy request harn SHALL merge an eligible open PR int
 - **WHEN** the PR is closed without merging, targets another branch, still conflicts at merge time, fails required checks or yields an unverified merge result
 - **THEN** harn blocks deployment and distinguishes a definite refusal from an unresolved outcome
 
+### Requirement: Verify workflow changes in GitHub task releases
+
+Before merging a GitHub PR, harn SHALL validate the active dispatch workflow and the Deploy workflow at the final verified PR head, including any verified rebase or version preparation. Before dispatching that merge, harn SHALL require byte-identical `.github/workflows/deploy.yml` files at the verified head, proven merge SHA and live dispatch branch. It MUST preserve all other staging checks and use the saved verified head after a restart.
+
+#### Scenario: The PR updates its own workflow
+- **WHEN** a confirmed or automatic release changes the workflow compatibly and all three revisions agree after merge
+- **THEN** harn dispatches the proven merge SHA once without a retry, provided all other release checks pass
+
+#### Scenario: The proposed workflow is unavailable or incompatible
+- **WHEN** the Deploy workflow at the verified head is missing, unreadable or incompatible with the deployment contract
+- **THEN** harn blocks the merge and reports the workflow problem
+
+#### Scenario: A different workflow or deployment appears after merge
+- **WHEN** the merge or live workflow differs from the verified head, any required read fails, or staging history changes
+- **THEN** harn blocks dispatch and identifies the failed check
+
 ### Requirement: Offer deployment after a manual merge
 
 For a manually merged published PR harn SHALL verify the PR's original repository and effective verified head and prove the merged changes are in current `master`. It SHALL offer deployment of that exact current tip without a rebase or new merge, even when the recorded publication target differs from the live PR destination. It MUST preserve historical publication data.

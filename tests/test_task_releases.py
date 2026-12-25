@@ -29,6 +29,8 @@ from tests.test_releases import A, B, C
 pytestmark = pytest.mark.asyncio
 D = "d" * 40
 NOW = "2026-12-20T10:00:00Z"
+DEPLOY = Path(".github/workflows/deploy.yml").read_bytes()
+UPDATED_DEPLOY = DEPLOY + b"\n# Updated deployment description\n"
 
 
 async def test_short_commit_display_preserves_links_and_checksums():
@@ -50,10 +52,13 @@ class Service(Remote):
         self.parents = [A, p.sha]
         self.dispatches = []
         self.current = A
+        self.deployment_id = 10
         self.report = "success"
         self.result = "success"
         self.environment = "staging"
         self.configured = True
+        self.workflows = {}
+        self.workflow_reads = []
         self.busy = False
         self.lose = False
         self.wrong_sha = False
@@ -120,21 +125,27 @@ class Service(Remote):
                 sha = (B if self.wrong_sha else self.dispatches[-1]) if i else self.current
                 env = self.environment if i else "staging"
                 if self.github:
-                    rows.append(dict(id=i+10, sha=sha, environment=env, created_at=NOW))
+                    rows.append({"id": i + self.deployment_id, "sha": sha, "environment": env, "created_at": NOW})
                 else:
                     state = dict(name="COMPLETED", status=dict(name="SUCCESSFUL" if not i or self.report=="success" else "FAILED"))
                     rows.append(dict(uuid=str(i+10), environment=dict(name=env), state=state, created_on=NOW,
                                      release=dict(commit=dict(hash=sha), pipeline=dict(uuid=str(UUID(int=i))))))
             return httpx.Response(200, json=rows if self.github else dict(values=rows))
         if path.endswith("/statuses"):
-            old = path.endswith("/10/statuses")
+            old = path.endswith(f"/{self.deployment_id}/statuses")
             return httpx.Response(200, json=[dict(state="success" if old else self.report,
                                                   log_url=url.rsplit("/", 1)[0]+"/950" if old else url)])
         if path.endswith("deploy.yml"):
             if not self.configured:
                 return httpx.Response(404)
-            return ok(state="active", path=".github/workflows/deploy.yml",
-                      content=b64encode(Path(".github/workflows/deploy.yml").read_bytes()).decode())
+            if "/contents/" not in path:
+                return ok(state="active", path=".github/workflows/deploy.yml")
+            ref = req.url.params["ref"]
+            self.workflow_reads.append(ref)
+            source = self.workflows.get(self.tip if ref == "master" else ref, DEPLOY)
+            if isinstance(source, int):
+                return httpx.Response(source)
+            return ok(content=b64encode(source).decode())
         if path.endswith("pipelines.yml"):
             value = "deploy" if self.configured else "other"
             return httpx.Response(200, text=f"pipelines: {{custom: {{{value}: [{{step: {{deployment: staging}}}}]}}}}")
@@ -547,6 +558,100 @@ async def test_preflight(store, settings, services):
         with pytest.raises(Blocked):
             await preview(store, settings, svc)
         assert not svc.writes and not svc.dispatches
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_release_workflow_change_across_restart(store, settings, services, open_store, db_path, automatic):
+    gh, bb = services
+    gh.workflows = {gh.p.sha: UPDATED_DEPLOY, C: UPDATED_DEPLOY}
+    if automatic:
+        bb.ready = False
+        await store.toggle_auto(replace(actor, update_id=601), settings)
+        await releases.check_automation(settings, store)
+    else:
+        await start(store, settings, gh)
+    for phase in ("CONFIRMED", "MERGING"):
+        row, = await release_runs.active(store, -42)
+        assert row.phase == phase
+        await releases.check(settings, store, row)
+    assert gh.merged and not gh.dispatches
+    assert gh.p.sha in gh.workflow_reads
+    gh.workflow_reads.clear()
+    await store.engine.dispose()
+    store = await open_store()
+    for _ in range(3):
+        await releases.check_releases(settings, store)
+    assert set(gh.workflow_reads) == {gh.p.sha, C, "master"}
+    assert len(gh.writes) == 1 and gh.dispatches == [C]
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT state,candidate FROM release_attempts").fetchall() == [("RELEASED", C)]
+
+
+@pytest.mark.parametrize("source", [404, 503, b"invalid: [", DEPLOY.replace(b"workflow_dispatch:", b"push:"),
+                                    DEPLOY.replace(b"type: string", b"type: boolean")])
+async def test_unusable_pr_workflow_blocks_merge(store, settings, services, source):
+    gh, _ = services
+    await start(store, settings, gh)
+    gh.workflows[gh.p.sha] = source
+    await releases.check_releases(settings, store)
+    assert not gh.writes and not gh.dispatches
+    async with store.engine.connect() as conn:
+        state, reason = (await conn.exec_driver_sql("SELECT state,reason FROM release_attempts")).one()
+    assert state == "FAILED" and "workflow" in reason.lower()
+
+
+@pytest.mark.parametrize("change", ["merge", "branch", "revert", "staging", "redeploy", "unavailable"])
+async def test_only_verified_workflow_change_can_deploy(store, settings, services, change):
+    gh, _ = services
+    gh.workflows = {gh.p.sha: UPDATED_DEPLOY, C: UPDATED_DEPLOY}
+    await start(store, settings, gh)
+    row, = await release_runs.active(store, -42)
+    await releases.check(settings, store, row)
+    if change == "merge":
+        gh.workflows[C] = DEPLOY
+        gh.tip = D
+        gh.workflows[D] = UPDATED_DEPLOY
+    elif change in ("branch", "revert"):
+        gh.tip = D
+        gh.workflows[D] = DEPLOY if change == "revert" else DEPLOY + b"\n# Unrelated edit\n"
+    elif change == "unavailable":
+        gh.workflows[C] = 503
+    elif change == "redeploy":
+        gh.deployment_id += 1
+    else:
+        gh.current = B
+    await releases.check_releases(settings, store)
+    assert len(gh.writes) == 1 and not gh.dispatches
+    async with store.engine.connect() as conn:
+        state, reason = (await conn.exec_driver_sql("SELECT state,reason FROM release_attempts")).one()
+    assert state == "FAILED"
+    assert ("staging" if change in ("staging", "redeploy") else "workflow") in reason.lower()
+
+
+async def test_workflow_change_before_confirmation_still_requires_review(store, settings, services):
+    gh, _ = services
+    gh.workflows[gh.p.sha] = UPDATED_DEPLOY
+    _, key = await preview(store, settings, gh)
+    gh.workflows[A] = UPDATED_DEPLOY
+    with pytest.raises(Blocked, match="workflow changed"):
+        await releases.callback(settings, store, actor, "c", key)
+    assert not gh.writes and not gh.dispatches
+
+
+async def test_workflow_mismatch_retry_uses_fresh_review_without_merging_again(store, settings, services):
+    gh, _ = services
+    gh.workflows = {gh.p.sha: UPDATED_DEPLOY, C: UPDATED_DEPLOY}
+    await start(store, settings, gh)
+    row, = await release_runs.active(store, -42)
+    await releases.check(settings, store, row)
+    gh.tip = D
+    await releases.check_releases(settings, store)
+    assert not gh.dispatches
+    gh.workflow_reads.clear()
+    assert "Retry deployment" in await start(store, settings, gh, 501)
+    await releases.check_releases(settings, store)
+    assert set(gh.workflow_reads) == {"master"}
+    assert len(gh.writes) == 1 and gh.dispatches == [C]
 
 
 async def test_uncertain(store, settings, services, open_store):
