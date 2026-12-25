@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import start_modes, topic_prompts, verification_runs
+from . import automation, start_modes, topic_prompts, verification_runs
 from .config import Settings
 from .implementation import clarification, report
 from .revisions import Snapshot, binding
@@ -587,7 +587,9 @@ class DraftQueue:
                   error, run.run_id, run.stage))
             if not changed.rowcount:
                 return
-            state = (await conn.exec_driver_sql("SELECT state FROM tasks WHERE id = ?", (run.task_id,))).scalar_one()
+            task = (await conn.exec_driver_sql("SELECT state,start_mode,sources_ready FROM tasks WHERE id = ?",
+                                               (run.task_id,))).one()
+            state = task.state
             pending = await start_modes.pending(conn, run.task_id)
             markup = None
             if error:
@@ -603,9 +605,24 @@ class DraftQueue:
             else:
                 text = result["answer"]
             if not error and state == run.stage and not pending:
-                token = uuid4().hex
-                await conn.exec_driver_sql("UPDATE tasks SET start_token = ? WHERE id = ?", (token, run.task_id))
-                markup = start_modes.keyboard(token, draft_only=True)
+                from . import artifact_runs
+
+                latest = (await conn.exec_driver_sql("""
+                    SELECT run_id FROM draft_runs WHERE task_id=? AND stage=? ORDER BY rowid DESC LIMIT 1
+                """, (run.task_id, run.stage))).scalar_one()
+                grant = (await automation.authorized(conn, run.task_id, self.settings)
+                         if task.start_mode == run.stage == start_modes.EXPLORE and task.sources_ready
+                         and "answer" in result and latest == run.run_id
+                         else None)
+                if grant and not await artifact_runs.job_state(conn, run.task_id):
+                    await start_modes.queue_preparation(conn, run.task_id, start_modes.DRAFT)
+                    await conn.exec_driver_sql("UPDATE draft_runs SET automation_id=? WHERE run_id=?",
+                                               (grant.id, run.run_id))
+                    text += f"\n\nTask #{run.task_id} · Spec\nDraft preparation queued automatically."
+                elif latest == run.run_id:
+                    token = uuid4().hex
+                    await conn.exec_driver_sql("UPDATE tasks SET start_token = ? WHERE id = ?", (token, run.task_id))
+                    markup = start_modes.keyboard(token, draft_only=True)
             await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply,markup) VALUES (?, 'conversation:0', ?, ?)",
                                        (run.run_id, text, markup))
             await attach_context(conn, run.run_id)

@@ -71,10 +71,10 @@ async def claim(store, msg, source, data):
         """, (chat, mid))).first()
         if saved and (saved.thread_id != thread or saved.close_update is not None or data not in callbacks(saved.markup)):
             return None
-        if action in ("h", "p", "t"):
+        if action in ("h", "p", "r", "t"):
             if not saved:
                 # Pages sent before the upgrade had navigation but no dismissal token.
-                if action == "h" or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
+                if action in ("h", "r") or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
                     return None
                 await bind(conn, chat, thread, mid, markup)
                 return True

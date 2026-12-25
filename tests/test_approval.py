@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from datetime import datetime
 from time import time
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -29,7 +30,10 @@ async def review(draft_meta, settings, store, db_path, tmp_path, bot):
     bot.send_message.return_value = event(801).message
     assert await deliver_one(bot, store)
     sent = bot.send_message.await_args.kwargs
-    return sent["reply_markup"].inline_keyboard[0][1].callback_data, sent["text"].split("SHA-256: ")[1]
+    with sqlite3.connect(db_path) as db:
+        digest, = db.execute("SELECT sha256 FROM draft_revisions").fetchone()
+    assert digest not in sent["text"]
+    return sent["reply_markup"].inline_keyboard[0][1].callback_data, digest
 
 
 async def test_reader_cancel_and_approval_cleanup(review, settings, store, bot, open_store):
@@ -91,7 +95,9 @@ async def test_approval_authorization_and_atomic_commit(review, settings, store,
     await handle_update(approved, settings, store, bot)
     await handle_update(approval_event(21, key), settings, store, bot)
     with sqlite3.connect(db_path) as db:
-        [(task, rev, sha, actor, date)] = db.execute("SELECT * FROM draft_approvals").fetchall()
+        [(task, rev, sha, actor, date)] = db.execute(
+            "SELECT task_id,revision,sha256,user_id,approved_at FROM draft_approvals WHERE automation_id IS NULL"
+        ).fetchall()
         assert (task, rev, sha, actor) == (2, 1, digest, 8) and datetime.fromisoformat(date)
         assert db.execute("SELECT state FROM tasks").fetchone() == ("RECORDING_SPEC",)
         assert db.execute("SELECT COUNT(*) FROM draft_runs").fetchone() == (2,)
@@ -110,3 +116,55 @@ async def test_approval_races_with_feedback(review, settings, store, db_path, bo
         assert db.execute("SELECT COUNT(*) FROM draft_events WHERE kind='retire_card'").fetchone() == (1,)
     await handle_update(approval_event(32, key), settings, store, bot)
     assert (await store.task(-42, 55)).state == ("RECORDING_SPEC" if approved else "SPEC_DRAFTING")
+
+
+async def test_auto_approval_waits_for_review_question_and_recovers(review, settings, store, db_path, bot, open_store):
+    key, digest = review
+    thread = str(uuid4())
+    folder = settings.workspace_root / "2/.codex/sessions/2026/12/25"
+    folder.mkdir(parents=True)
+    (folder / f"rollout-test-{thread}.jsonl").touch()
+    with sqlite3.connect(db_path) as db:
+        db.execute("UPDATE draft_sessions SET thread_id=?", (thread,))
+        db.execute("UPDATE draft_runs SET thread_id=? WHERE run_id='ready'", (thread,))
+    await store.check_auto_approvals(settings)
+    assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"
+    await handle_update(event(40, "/ask", thread_id=55), settings, store)
+    await handle_update(event(41, "What does this cover?", thread_id=55), settings, store)
+    await handle_update(event(42, "/auto", thread_id=55), settings, store)
+    await store.engine.dispose()
+    store = await open_store()
+    await store.check_auto_approvals(settings)
+    assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"
+    queue = DraftQueue(store.engine, settings)
+    turn = await queue.next_run(int(time()), 60)
+    assert turn.asking
+    await queue.finish(turn, result={"answer": "Only this service."})
+    await queue.cleaned(turn)
+    await asyncio.gather(store.check_auto_approvals(settings), store.check_auto_approvals(settings))
+    await handle_update(approval_event(43, key), settings, store, bot)
+    await store.engine.dispose()
+    store = await open_store()
+    await store.check_auto_approvals(settings)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT sha256,user_id FROM draft_approvals WHERE automation_id IS NOT NULL").fetchall() == [(digest, 7)]
+        assert db.execute("SELECT count(*) FROM spec_recordings").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM draft_events WHERE kind='auto_approval'").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM processed_updates WHERE update_id=43").fetchone() == (0,)
+    assert (await store.task(-42, 55)).state == "RECORDING_SPEC"
+
+
+@pytest.mark.parametrize("decision", ["approve", "edit", "off"])
+async def test_manual_decision_wins_before_auto_approval(review, settings, store, db_path, bot, decision):
+    key, _ = review
+    await handle_update(event(40, "/auto", thread_id=55), settings, store)
+    if decision == "approve":
+        await handle_update(approval_event(41, key), settings, store, bot)
+    else:
+        text = "/auto" if decision == "off" else "Please edit this."
+        await handle_update(event(41, text, thread_id=55), settings, store, bot)
+    await store.check_auto_approvals(settings)
+    with sqlite3.connect(db_path) as db:
+        assert not db.execute("SELECT 1 FROM draft_approvals WHERE automation_id IS NOT NULL").fetchone()
+    expected = {"approve": "RECORDING_SPEC", "edit": "SPEC_DRAFTING", "off": "WAITING_APPROVAL"}
+    assert (await store.task(-42, 55)).state == expected[decision]

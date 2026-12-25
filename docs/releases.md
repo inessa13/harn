@@ -77,7 +77,7 @@ Run the first deployment manually. Empty staging history displays `Deployment is
 ## Roll back and verify
 
 1. Deploy two different trusted commits that support release management, waiting for each run to succeed. Record their SHAs, the volume and workspace mounts, and existing task IDs. Check both deployments on the provider and in `/rel harn`. Dates are UTC. The latest success is marked **Current**, even after a failed attempt.
-2. From an allowlisted personal account in the configured forum, use `/rollback harn`, choose a history button or supply a successful SHA. Check the confirmation and select **Confirm rollback**. The bot rechecks the project and deployment history. A stale request needs a fresh confirmation.
+2. From an allowlisted personal account in the configured forum, use `/rollback harn [SHA]`, or browse `/rel harn` and select **Rollback** to reveal targets for that five-entry page. Choose a target, review the separate confirmation and select **Confirm rollback**. The bot rechecks the project and deployment history. A stale request needs a fresh confirmation. **Cancel** on a history page only closes that page.
 3. Follow **View deployment**. After the bot restarts, verify the completion message, detached SHA, SQLite integrity and task IDs, backup file, workspace mounts and contents. Confirm a third deployment for the selected SHA in both histories. Use these checks from the server checkout.
 
 ```sh
@@ -102,6 +102,8 @@ Verify the default-branch deployment contract with a manual staging run. GitHub 
 ## Recover a task release
 
 Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity, CI configuration or the PR require a fresh review. A successful run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
+
+With task `/auto` on, harn checks each published service independently and reports automatic admissions in the original topic. A clean replay still requires independent verification, a guarded branch update and passing provider checks before merge. Conflicts, uncertain replay, changed release inputs, staging divergence, external heads, manual merges and deployment retries require manual review. Use `/details` for the affected service; never retry an uncertain write. Automation never rolls back or starts a standalone rebase.
 
 Inspect the journal from the server checkout. Keep the database private.
 

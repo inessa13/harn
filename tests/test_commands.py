@@ -36,7 +36,7 @@ async def test_command_reply_replay_after_failed_send(thread, is_topic, settings
         assert not await deliver_one(bot, store)
     first, second = bot.send_message.await_args_list
     assert first == second
-    args = dict(chat_id=-42, text="Alias | url\napi | https://github.com/example/api\nui | https://bitbucket.org/example/ui")
+    args = dict(chat_id=-42, text="api | https://github.com/example/api\nui | https://bitbucket.org/example/ui")
     if thread == 10:
         args["message_thread_id"] = 10
     assert first.kwargs == args
@@ -84,7 +84,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
     assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "usage", "clearchat",
-                                               "notes", "ask", "delete", "decline", "rel", "rollback"]
+                                               "notes", "ask", "delete", "decline", "auto", "rel", "rollback"]
     assert "settings" in next(item.description for item in menu if item.command == "repos")
     assert next(item.description for item in menu if item.command == "help") == "List available commands"
     for number, thread in enumerate([None, 10], 1):
@@ -107,7 +107,7 @@ async def test_catalog_pages_and_errors(settings, store, bot, catalog):
         assert len(text) <= 4096
         rows = text.splitlines()
         assert not text.startswith("Repositories (")
-        assert "url\nurl" in text
+        assert "url\nurl" not in text and "\nurl\n" in text
         if not rows[-1].startswith("Next:"):
             listing.extend(rows)
             break
@@ -189,7 +189,7 @@ async def test_details_legacy_and_failures(settings, store, bot, catalog):
     await handle_update(event(5, "/details"), settings, store)
     await deliver_one(bot, store)
     text = bot.send_message.await_args.kwargs["text"]
-    assert "Task #1 · SPEC_DRAFTING\nCreated: unknown" in text
+    assert "Task #1 · Spec\nCreated: unknown" in text
     assert "workspace is ready" in text and "Use /retry" in text
     assert "Latest execution failure" not in text and "latest reason" not in text
 
@@ -214,7 +214,7 @@ async def test_details_follow_state_across_retry_and_restart(settings, store, op
             await store.engine.dispose()
             store = await open_store()
         text = await details(update_id)
-        assert "Task #1 · PREPARING" in text
+        assert "Task #1 · Spec" in text
         assert "Latest execution failure" not in text and "First failure" not in text
 
     job = await store.claim_preparation()
@@ -225,7 +225,7 @@ async def test_details_follow_state_across_retry_and_restart(settings, store, op
     await deliver_one(bot, store)
     await store.finish_preparation(await store.claim_preparation(), None)
     text = await details(8)
-    assert "Task #1 · SPEC_DRAFTING" in text
+    assert "Task #1 · Spec" in text
     assert "Latest execution failure" not in text and "Second failure" not in text
 
 
@@ -254,10 +254,11 @@ async def test_long_details_queued_in_full_across_restart(settings, store, open_
 
 async def test_oversized_catalog_entry_is_a_lossless_attachment(settings, store, bot, catalog):
     alias = "a" * 5000
-    catalog.return_value = {alias: {"url": "url"}}
+    value = "f" * 40
+    catalog.return_value = {alias: {"url": "url", "commit": value}}
     await handle_update(event(1, "/repos"), settings, store)
     assert await deliver_one(bot, store)
-    assert bot.send_document.await_args.kwargs["document"].data.decode() == alias + "\nurl\nurl"
+    assert bot.send_document.await_args.kwargs["document"].data.decode() == f"{alias}\nurl\n{value}"
 
 
 @pytest.mark.parametrize(("command", "fields", "expected"), [

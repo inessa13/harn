@@ -6,8 +6,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | Command | Where | Reply or action |
 | --- | --- | --- |
 | `/help` | Any topic, including General | List the commands and their menu descriptions. |
-| `/repos` | Any topic, including General | List available aliases and their settings alphabetically. URLs omit credentials and verification images are not shown. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
-| `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for ten entries per page with rollback buttons. |
+| `/repos` | Any topic, including General | List aliases alphabetically with unlabeled values: safe URL first, then target branch when present. Verification images are omitted. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
+| `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
@@ -20,8 +20,9 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/delete` | Task's dedicated topic | Request artifact cleanup or get a fresh **Delete topic** button after cleanup. |
 | `/delete <id>` | General | Confirm cleanup of an eligible task whose original topic is missing. |
 | `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
+| `/auto` | Registered task's original topic | Toggle automation for this task only. `/details` shows whether it is on. |
 
-On `/rel harn` or `/rel harn 2`, **Cancel** closes just that page. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. Other pages and rollback prompts stay open. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
+On `/rel harn` or `/rel harn 2`, select **Rollback** to reveal eligible targets on that page. Choosing a target opens a separate confirmation. **Cancel** closes just that page, without affecting other pages or rollback prompts. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
@@ -41,6 +42,8 @@ The task stays in `NEW` until an allowlisted member selects one of two buttons:
 - **Ask** starts a read-only conversation without a draft. If the task has no conversation yet, the registration description is the first question. Continue with ordinary messages.
 
 After either mode's latest successful result, choose **Draft specification** to prepare the shared change using the saved conversation and the original repository commits. The action appears once accepted turns finish. Old buttons expire when you send a follow-up or change modes. To return to **Explore** and **Ask** instead, send `/ask`. While accepted turns finish the task shows `LEAVING_CONVERSATION` and does not accept new turns. Implementation still requires review and approval.
+
+Automation is off for new and existing tasks. Turn on `/auto` in a registered task's original topic to queue drafting when Explore finishes without outstanding questions, approve an eligible saved revision, and release eligible published services to staging. It never selects the initial mode, starts a draft from an Ask answer, or acts on a past Explore result. Answer questions normally; eligible work resumes when the workflow clears them. Harn identifies automatic decisions in the topic. Turning automation off prevents new automatic admissions, but does not cancel work already admitted. See [staging release](releases.md#recover-a-task-release) for manual-only decisions.
 
 When drafting, implementation, rebase or spec repair asks for clarification, send a plain answer in the topic or use Telegram Reply on the current question. If several questions are open, use `answer <id>: <text>` with the identifier on the intended prompt. The first eligible answer continues that question. Replies to retired prompts do not answer new ones.
 
@@ -64,7 +67,7 @@ The report counts requests without a task separately. Only General includes thei
 
 ## Read task titles and forum status
 
-After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
+After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. Queued draft preparation, draft preparation, drafting and recording share the title and status label `Spec`; waiting for clarification or approval remains separate. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed. The `repos:` header is case-insensitive; catalog aliases still match exactly.
 
 In General, `/status` counts in-progress tasks, including tasks awaiting a start choice, clarification or approval. The breakdown includes `EXPLORE`, `PRE_DRAFT_ASK` and `LEAVING_CONVERSATION`. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
 

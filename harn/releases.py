@@ -18,7 +18,7 @@ from .revision_labels import label, labels, short
 
 UNCONFIGURED = "Deployment is not configured"
 UNAVAILABLE = "This rollback is unavailable or already handled."
-PAGE_SIZE = 10
+PAGE_SIZE = 5
 
 
 def keyboard(rows):
@@ -53,6 +53,28 @@ async def summary(alias, entry, settings):
     return f"{alias} · {status}"
 
 
+def page_key(history, entries):
+    active = current(history)
+    inputs = (active.sha if active else None, [(entry.id, entry.sha, entry.state) for entry in entries])
+    return sha256(repr(inputs).encode()).hexdigest()[:20]
+
+
+def page_labels(entries):
+    groups = {}
+    for entry in entries:
+        groups.setdefault(short(entry.sha), {}).setdefault(entry.sha, None)
+    return {sha: prefix if len(group) == 1 else f"{prefix} #{index}"
+            for prefix, group in groups.items() for index, sha in enumerate(group, 1)}
+
+
+def rollback_targets(key, active, entries):
+    targets = list(dict.fromkeys(entry.sha for entry in entries
+                                if active and entry.state == "success" and entry.sha != active.sha))
+    revisions = page_labels(entries)
+    buttons = [Button(text=revisions[target], callback_data=f"rel:t:{key}:{target}") for target in targets]
+    return [buttons[offset:offset + 3] for offset in range(0, len(buttons), 3)]
+
+
 async def page(alias, repo, history, number, settings=None):
     active = current(history)
     key = project_key(alias, repo.url)
@@ -61,27 +83,59 @@ async def page(alias, repo, history, number, settings=None):
     if not entries:
         return "No releases on this page.", None
     revisions = await labels(settings, repo, (entry.sha for entry in entries))
+    prefixes = page_labels(entries)
     lines = [f"{alias} · staging · UTC · Page {number}"]
     buttons = []
-    shown = set()
     for entry in entries:
         title = entry.title.splitlines()[0][:110] if entry.title else ""
         if entry.state in ("failure", "error"):
             title = "Deployment failed"
         revision = revisions[entry.sha]
+        prefix = short(entry.sha)
+        revision = (prefixes[entry.sha] if revision == prefix else
+                    revision.removesuffix(f" ({prefix})") + f" ({prefixes[entry.sha]})")
         lines.append(describe(entry, active, revision) + (f"\n   {title}" if title else ""))
-        if entry.state == "success" and entry.sha != active.sha and entry.sha not in shown:
-            shown.add(entry.sha)
-            buttons.append([Button(text=f"Rollback to {revision}", callback_data=f"rel:t:{key}:{entry.sha}")])
-    navigation = []
+    navigation = [Button(text="Rollback", callback_data=f"rel:r:{key}:{number}:{page_key(history, entries)}")]
     if number > 1:
         navigation.append(Button(text="Previous", callback_data=f"rel:p:{key}:{number - 1}"))
     if len(history) > end:
         navigation.append(Button(text="Next", callback_data=f"rel:p:{key}:{number + 1}"))
-    if navigation:
-        buttons.append(navigation)
+    buttons.append(navigation)
     buttons.append([Button(text="Cancel", callback_data=f"rel:h:{token_hex(16)}")])
     return "\n\n".join(lines), keyboard(buttons)
+
+
+async def reveal(settings, store, message, data, saved):
+    _, _, key, number, expected = data.split(":")
+    catalog = await asyncio.to_thread(load_catalog, settings)
+    allowed, _ = await scope(store, message, catalog)
+    alias = next((name for name in available_aliases(allowed) if project_key(name, project_url(allowed[name])) == key), None)
+    if alias is None:
+        return RESTRICTED
+    repo = Repository.parse(project_url(allowed[alias]))
+    end = int(number) * PAGE_SIZE
+    history = await Deployments(repo, settings).history(limit=end + 1)
+    entries = history[end - PAGE_SIZE:end]
+    if page_key(history, entries) != expected:
+        return "Release history changed. Reopen the project history."
+    targets = rollback_targets(key, current(history), entries)
+    if not targets:
+        return "There is no eligible rollback target on this page."
+    original = InlineKeyboardMarkup.model_validate_json(saved.markup)
+    controls = [[button for button in row if button.callback_data != data] for row in original.inline_keyboard]
+    markup = keyboard(targets + [row for row in controls if row])
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        fresh = (await conn.exec_driver_sql("""
+            SELECT 1 FROM release_messages WHERE chat_id=? AND thread_id=? AND message_id=? AND revision=?
+              AND close_update IS NULL
+        """, (message.chat_id, message.thread_id, saved.message_id, saved.revision))).first()
+        if not fresh or not await store.save_topic_update(conn, message):
+            return UNAVAILABLE
+        await conn.exec_driver_sql("""
+            UPDATE release_messages SET markup=?,revision=revision+1,edit_at=0 WHERE chat_id=? AND message_id=?
+        """, (markup, message.chat_id, saved.message_id))
+    return None
 
 
 async def propose(store, message, alias, repo, history, prefix, settings=None):

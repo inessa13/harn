@@ -29,6 +29,25 @@ async def sync_title(bot, store, settings):
     return await topic_titles.sync_one(store.engine, settings.chat_id, partial(edit_title, bot))
 
 
+async def test_spec_title_and_forum_count_share_one_display_state(store, settings, bot):
+    for topic, state, mode in ((10, "NEW", "DRAFT"), (11, "SPEC_DRAFTING", "DRAFT"),
+                               (12, "RECORDING_SPEC", "DRAFT"), (13, "PREPARING", "EXPLORE"),
+                               (14, "WAITING_APPROVAL", "DRAFT")):
+        await store.register(IncomingMessage(topic, -42, topic, 7, ""), "Display state", GIT_URLS)
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("UPDATE tasks SET state=?,start_mode=? WHERE thread_id=?", (state, mode, topic))
+    for _ in range(5):
+        assert await sync_title(bot, store, settings)
+    assert [call.kwargs["name"].split("]")[0] for call in bot.edit_forum_topic.await_args_list] == [
+        "[Spec", "[Spec", "[Spec", "[Explore preparation", "[WAITING_APPROVAL",
+    ]
+    await update_state(store, 10, "PREPARING")
+    assert not await sync_title(bot, store, settings)
+    text = await status.forum_status(store.engine, store.health, -42)
+    assert "In-progress tasks: 5" in text and "Spec: 3" in text and "Explore preparation: 1" in text
+    assert not any(phase in text for phase in ("NEW", "PREPARING", "SPEC_DRAFTING", "RECORDING_SPEC"))
+
+
 async def test_titles_follow_latest_task_state_and_member_name(settings, store, bot, open_store, catalog):
     await handle_update(event(10, None, forum_topic_created={"name": "Fix checkout", "icon_color": 0}), settings, store)
     await handle_update(event(11, None, forum_topic_created={"name": "Notes", "icon_color": 0}, thread_id=11),

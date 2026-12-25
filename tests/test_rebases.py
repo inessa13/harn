@@ -266,6 +266,34 @@ async def test_task_11_update(store, settings, tmp_path, monkeypatch, open_store
     assert host.merges == [check.sha] and host.deployments == ["f" * 40] and len(host.pushes) == 1
 
 
+async def test_automatic_clean_replay_verifies_and_recovers_before_release(store, settings, tmp_path, monkeypatch, open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
+    ancestor = host.ancestor
+
+    async def includes(base, tip):
+        return base in (host.master, tip) if tip == "f" * 40 else await ancestor(base, tip)
+
+    monkeypatch.setattr(host, "ancestor", includes)
+    await store.toggle_auto(replace(actor, update_id=8000), settings)
+    await task_releases.check_automation(settings, store)
+    with sqlite3.connect(settings.database_path) as db:
+        key, = db.execute("SELECT token FROM release_previews WHERE automation_id IS NOT NULL").fetchone()
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "VERIFYING"
+    assert not host.pushes and not host.merges
+    check = await verify(store)
+    await rebases.poll(settings, store)
+    assert (await status(store, key)).phase == "PUSHING"
+    await store.engine.dispose()
+    store = await open_store()
+    await rebases.poll(settings, store)
+    await rebases.poll(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert (await status(store, key)).phase == "DONE"
+    assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
+    assert host.merges == [check.sha] and host.deployments == ["f" * 40]
+
+
 @pytest.mark.parametrize("alias", ["api", "ui"])
 async def test_questions(store, settings, tmp_path, monkeypatch, open_store, bot, alias):
     host = await setup(store, settings, tmp_path, monkeypatch, alias)

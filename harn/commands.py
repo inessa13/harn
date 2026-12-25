@@ -3,6 +3,7 @@ from typing import NamedTuple
 
 from . import start_modes
 from .catalog import project_url
+from .display_state import display
 from .storage import DRAFTING_NOTICE, Task
 
 
@@ -24,6 +25,7 @@ COMMANDS = [
     Command(command="ask", description="Exit a pre-draft conversation or toggle review questions"),
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
+    Command(command="auto", description="Toggle automatic progression for this task"),
     Command(command="rel", description="List staging releases or show a project's history"),
     Command(command="rollback", description="Request a rollback to a successful staging release"),
 ]
@@ -47,35 +49,30 @@ def repository_page(catalog: dict[str, dict], requested: str) -> str:
     entries = []
     for alias in aliases:
         entry = {"url": project_url(catalog[alias])}
-        for key, value in catalog[alias].items():
+        for key in sorted(catalog[alias], key=lambda field: (field != "target_branch", field)):
             if key not in {"url", "verification_image"}:
+                value = catalog[alias][key]
                 entry[key] = value if isinstance(value, str) and value else json.dumps(value, ensure_ascii=False, default=str)
         entries.append(entry)
-    columns = list(dict.fromkeys(key for entry in entries for key in entry))
-    rows = [" | ".join(["Alias", *columns])]
-    rows.extend(" | ".join([alias, *(entry.get(key, "") for key in columns)])
-                for alias, entry in zip(aliases, entries))
+    values = [[alias, *entry.values()] for alias, entry in zip(aliases, entries)]
+    rows = [" | ".join(entry) for entry in values]
     compact = all(len(row) <= 100 and "\n" not in row and "\r" not in row for row in rows)
     separator = "\n" if compact else "\n\n"
-    heading = rows[0] + separator if compact else ""
-    blocks = rows[1:] if compact else [
-        "\n".join([alias, *(f"{key}\n{value}" for key, value in entry.items())])
-        for alias, entry in zip(aliases, entries)
-    ]
+    blocks = rows if compact else ["\n".join(entry) for entry in values]
     capacity = TEXT_LIMIT - len(f"\nNext: /repos {len(aliases)}")
     pages: list[str] = []
     page = ""
     for block in blocks:
         candidate = f"{page}{separator}{block}" if page else block
-        if page and len((heading + candidate).encode("utf-16-le")) > capacity * 2:
-            pages.append(heading + page)
+        if page and len(candidate.encode("utf-16-le")) > capacity * 2:
+            pages.append(page)
             page = block
         else:
             page = candidate
-    pages.append(heading + page)
+    pages.append(page)
     total = len(pages)
     digits = requested.lstrip("0")
-    if len(digits) > len(str(total)) or int(digits) > total:
+    if not digits or len(digits) > len(str(total)) or int(digits) > total:
         return f"Available repository pages: 1–{total}. Use /repos 1."
     number = int(digits)
     footer = f"\nNext: /repos {number + 1}" if number < total else ""
@@ -86,6 +83,8 @@ def task_progress(task: Task) -> list[str]:
     lines = []
     if task.progress:
         lines.append(task.progress)
+    elif task.state == "NEW" and task.start_mode != start_modes.CHOICE:
+        lines.append("Workspace preparation is queued.")
     elif task.state == "PREPARING":
         lines.append("Preparing the workspace.")
     elif task.state in start_modes.CONVERSATIONS:
@@ -119,8 +118,9 @@ def task_progress(task: Task) -> list[str]:
 
 def task_details(task: Task) -> str:
     fields = [
-        f"Task #{task.id} · {task.state}",
+        f"Task #{task.id} · {display(task.state, task.start_mode)}",
         f"Created: {task.created_at or 'unknown'}",
+        f"Automation: {'on' if task.auto_enabled else 'off'}",
         f"Repositories: {', '.join(task.projects)}",
         f"Description:\n{task.description}",
     ]

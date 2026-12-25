@@ -68,3 +68,9 @@ async def choose_again(conn: AsyncConnection, task_id: int) -> str:
         UPDATE tasks SET state = 'NEW', start_mode = ?, start_token = ?, latest_failure = NULL WHERE id = ?
     """, (CHOICE, token, task_id))
     return keyboard(token)
+
+
+async def queue_preparation(conn: AsyncConnection, task_id: int, mode: str, *, ready: bool = False) -> None:
+    await conn.exec_driver_sql("""
+        UPDATE tasks SET state = ?, start_mode = ?, start_token = NULL, latest_failure = NULL WHERE id = ?
+    """, (mode if ready else "NEW", mode, task_id))

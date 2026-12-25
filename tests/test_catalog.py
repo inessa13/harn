@@ -152,9 +152,8 @@ verification_image = "python:3.12"
 target_branch = "develop"
 options = { required = true, versions = [1, 2] }
 """)
-    expected = ('Alias | url | verification_command | target_branch | options\n'
-                'api | https://github.com/example/api | "" | develop | {"required": true, "versions": [1, 2]}\n'
-                'web | web-url |  |  | ')
+    expected = ('api | https://github.com/example/api | develop | {"required": true, "versions": [1, 2]} | ""\n'
+                'web | web-url')
     await handle_update(event(1, "/repos@haRNBot", thread_id=None, is_topic=False), settings, store, bot)
     assert await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs == {"chat_id": -42, "text": expected}
@@ -168,7 +167,7 @@ options = { required = true, versions = [1, 2] }
         assert await deliver_one(bot, store)
         args = bot.send_document.await_args.kwargs
         assert args["message_thread_id"] == 10
-        assert args["document"].data.decode("utf-8") == f'api\nurl\napi-url\ndescription\n{description}'
+        assert args["document"].data.decode("utf-8") == f'api\napi-url\n{description}'
     assert not await deliver_one(bot, store)
 
 

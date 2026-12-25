@@ -350,6 +350,100 @@ async def test_both_open(store, settings, services, db_path):
         assert db.execute("SELECT count(*) FROM cleanup_announcements WHERE task_id=8").fetchone() == (1,)
 
 
+@pytest.mark.parametrize("blocker", [None, "warning", "checks", "busy"])
+async def test_automatic_release_is_per_service_and_recovers(store, settings, services, open_store, db_path, blocker):
+    gh, bb = services
+    if blocker == "warning":
+        gh.current = B
+    if blocker == "checks":
+        gh.ready = False
+    if blocker == "busy":
+        async with store.engine.begin() as conn:
+            await conn.exec_driver_sql("BEGIN IMMEDIATE")
+            assert await release_runs.reserve(conn, release_runs.service(gh.p.repository), "other-operation")
+    await releases.check_automation(settings, store)
+    assert not await release_runs.active(store, -42)
+    await store.toggle_auto(replace(actor, update_id=601), settings)
+    await asyncio.gather(releases.check_automation(settings, store), releases.check_automation(settings, store))
+    attempts = await release_runs.active(store, -42)
+    assert {attempt.alias for attempt in attempts} == ({"api", "ui"} if blocker is None else {"ui"})
+    assert all(attempt.phase == "CONFIRMED" and attempt.automation_id for attempt in attempts)
+    assert not any(svc.writes or svc.dispatches for svc in services)
+    await store.toggle_auto(replace(actor, update_id=602), settings)
+    await store.engine.dispose()
+    store = await open_store()
+    for _ in range(3):
+        await releases.check_releases(settings, store)
+    assert (len(bb.writes), bb.dispatches) == (1, [C])
+    assert (len(gh.writes), gh.dispatches) == ((0, []) if blocker else (1, [C]))
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT state FROM tasks WHERE id=8").fetchone() == (("IMPLEMENTED" if blocker else "RELEASED"),)
+        assert db.execute("SELECT count(*) FROM release_previews WHERE automation_id IS NOT NULL AND origin_update IS NULL").fetchone() == (len(attempts),)
+        if blocker:
+            assert db.execute("SELECT 1 FROM release_events WHERE event_key LIKE 'auto-%:8:api'").fetchone()
+
+
+async def test_automatic_stale_plan_stops_without_replanning(store, settings, services, db_path):
+    gh, bb = services
+    bb.ready = False
+    await store.toggle_auto(replace(actor, update_id=601), settings)
+    await releases.check_automation(settings, store)
+    gh.current = B
+    await releases.check_releases(settings, store)
+    gh.current = A
+    await releases.check_automation(settings, store)
+    assert not gh.writes and not gh.dispatches
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT state FROM release_attempts WHERE alias='api'").fetchall() == [("FAILED",)]
+
+
+async def test_auto_off_during_provider_checks_prevents_admission(store, settings, services, monkeypatch):
+    await store.toggle_auto(replace(actor, update_id=601), settings)
+    checked, resume = asyncio.Event(), asyncio.Event()
+    original = releases.proposal
+
+    async def wait(*args, **kwargs):
+        checked.set()
+        await resume.wait()
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(releases, "proposal", wait)
+    evaluation = asyncio.create_task(releases.check_automation(settings, store))
+    await checked.wait()
+    await store.toggle_auto(replace(actor, update_id=602), settings)
+    resume.set()
+    await evaluation
+    assert not await release_runs.active(store, -42)
+    assert not any(svc.writes or svc.dispatches for svc in services)
+
+
+@pytest.mark.parametrize("replay", ["clean", "conflict-digest", "unavailable"])
+async def test_automatic_replay_requires_a_clean_bound_plan(store, settings, services, db_path, monkeypatch, replay):
+    gh, bb = services
+    bb.ready = False
+    original = releases.proposal
+
+    async def behind(*args, **kwargs):
+        data, api, live = await original(*args, **kwargs)
+        return dict(data, action="update", current=False, replay=replay), api, live
+
+    monkeypatch.setattr(releases, "proposal", behind)
+    await store.toggle_auto(replace(actor, update_id=601), settings)
+    await releases.check_automation(settings, store)
+    with sqlite3.connect(db_path) as db:
+        rows = db.execute("SELECT r.phase,p.snapshot,p.automation_id FROM rebases r JOIN release_previews p USING(token)").fetchall()
+        if replay == "clean":
+            [(phase, snapshot, grant)] = rows
+            assert phase == "PREPARING" and grant
+            assert json.loads(snapshot)["head"] == gh.p.sha
+        else:
+            assert not rows
+            assert "conflicting or inconclusive" in db.execute(
+                "SELECT reply FROM release_events WHERE event_key='auto-blocked:8:api'"
+            ).fetchone()[0]
+    assert not any(svc.writes or svc.dispatches for svc in services)
+
+
 async def test_access_stale_cancel(store, settings, services, db_path, monkeypatch, bot):
     gh, bb = services
     gh.current = B

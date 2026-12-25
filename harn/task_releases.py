@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_git, release_controls as controls
+from . import automation, draft_runs, rebase_git, release_controls as controls
 from . import release_runs as journal
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .deployments import Deployments, Run
@@ -444,6 +444,7 @@ def new_deployment(repo, deployment, staging):
 
 async def resume(settings, store, row):
     data = json.loads(row.snapshot)
+    automatic = getattr(row, "automation_id", None)
     if row.phase == "DEPLOYING":
         if not row.run_id:
             if row.state != "UNKNOWN":
@@ -500,8 +501,12 @@ async def resume(settings, store, row):
         return
     if (not merging and live.master != data["master"]) or not await api.ancestor(row.candidate, live.master):
         raise Blocked(STALE)
+    if automatic and live.master != row.candidate:
+        raise Blocked("Master changed after the merge. Review the deployment plan manually.")
     revision = await label(settings, data["repository"], row.candidate)
     compare(data, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
+    if automatic and not await api.ancestor(data["staging"]["sha"], row.candidate):
+        raise Blocked("Deployment may remove staging changes. Review the deployment plan manually.")
     intent = await journal.advance(store, row, "DEPLOYING")
     if not intent:
         return
@@ -517,7 +522,8 @@ async def resume(settings, store, row):
 
 async def check(settings, store, row):
     try:
-        if row.user_id not in settings.allowed_user_ids and row.phase != "DEPLOYING":
+        reconciling = row.phase == "DEPLOYING" or (getattr(row, "automation_id", None) and row.phase == "MERGING")
+        if row.user_id not in settings.allowed_user_ids and not reconciling:
             raise Blocked("Requester is no longer authorized.")
         await resume(settings, store, row)
     except OperationalError:
@@ -527,6 +533,101 @@ async def check(settings, store, row):
             await journal.advance(store, row, "FAILED", settings=settings, reason=f"{diagnostic(exc)} {RETRY}")
         else:
             await journal.advance(store, row, "UNKNOWN", settings=settings, reason=f"{diagnostic(exc)} {UNKNOWN}")
+
+
+def auto_plan(data):
+    if data["action"] not in ("merge", "update") or data.get("external_head") or data.get("previous_pr"):
+        raise Blocked("An external head, replacement PR, manual merge or deployment retry requires manual confirmation.")
+    if data["warning"]:
+        raise Blocked("This plan may remove staging changes. Review the staging warning manually.")
+    if data["action"] == "update" and data.get("replay") != "clean":
+        raise Blocked("Replay is conflicting or inconclusive. Review the release plan manually.")
+
+
+async def auto_event(conn, task_id, key, text):
+    await conn.exec_driver_sql("""
+        INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
+    """, (key, task_id, f"Task #{task_id} · Automatic release\n{text}"))
+
+
+async def awaiting_answer(conn, task_id):
+    return await draft_runs.questions_pending(conn, task_id) or bool((await conn.exec_driver_sql("""
+        SELECT 1 FROM rebases WHERE task_id=? AND phase='WAITING' LIMIT 1
+    """, (task_id,))).first())
+
+
+async def auto_admit(settings, store, task, project, grant):
+    task_id, alias = task.id, project.alias
+    blocker = f"auto-blocked:{task_id}:{alias}"
+    async with store.engine.connect() as conn:
+        if (await conn.exec_driver_sql("SELECT 1 FROM release_events WHERE event_key=?", (blocker,))).first():
+            return
+        version = await journal.generation(conn, journal.service(project.repository))
+    reason = None
+    if project.attempt_id or project.rebase:
+        reason = "Existing release or rebase requires manual review."
+    elif version is not None:
+        try:
+            if project.broken:
+                raise Blocked("Verification history is inconsistent.")
+            data, api, _ = await proposal(settings, project, preview=True)
+            auto_plan(data)
+            if data["action"] == "update" and not await api.ancestor(data["staging"]["sha"], data["master"]):
+                raise Blocked("Replay may remove staging changes. Review the staging warning manually.")
+        except OperationalError:
+            raise
+        except Exception as exc:
+            reason = diagnostic(exc)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if (await automation.authorized(conn, task_id, settings) != grant
+                or await awaiting_answer(conn, task_id) or await journal.discard_accepted(conn, task_id)):
+            return
+        current = next((p for p in await journal.published(conn, task_id) if p.alias == alias), None)
+        if not current or current.state not in ("PENDING", "FAILED"):
+            return
+        if current.attempt_id != project.attempt_id or current.rebase != project.rebase:
+            return
+        if current.busy or version is None:
+            await auto_event(conn, task_id, f"auto-busy:{task_id}:{alias}",
+                             f"{alias}: a service operation is active or unresolved. Review /details or contact an operator.")
+            return
+        bound = ("task_id", "repository", "source", "sha", "approval", "pr_number", "pr_url", "implementation")
+        if (any(getattr(current, field) != getattr(project, field) for field in bound)
+                or await journal.generation(conn, journal.service(current.repository)) != version):
+            reason = "The checked publication or service reservation changed."
+        if reason:
+            await auto_event(conn, task_id, blocker, f"{alias}: {reason} {RETRY}")
+            return
+        scope = SimpleNamespace(chat_id=task.chat_id, thread_id=task.thread_id, user_id=grant.user_id)
+        token = await journal.save_preview(conn, scope, current, version, data, automation_id=grant.id)
+        if await journal.consume_locked(conn, scope, token, True):
+            await auto_event(conn, task_id, f"auto-release:{token}",
+                             f"{alias}: staging release admitted automatically. Follow progress here or in /details.")
+
+
+async def check_automation(settings, store):
+    await store.check_auto_approvals(settings)
+    async with store.engine.connect() as conn:
+        tasks = (await conn.exec_driver_sql("""
+            SELECT t.id,t.chat_id,t.thread_id FROM task_topics t JOIN automation_grants g ON g.task_id=t.id
+            WHERE t.chat_id=? AND t.state='IMPLEMENTED' AND NOT t.missing AND g.disabled_at IS NULL
+        """, (settings.chat_id,))).all()
+    for task in tasks:
+        async with store.engine.connect() as conn:
+            grant = await automation.authorized(conn, task.id, settings)
+            if await awaiting_answer(conn, task.id) or await journal.discard_accepted(conn, task.id):
+                continue
+            projects = await journal.published(conn, task.id) if grant else []
+        if not projects:
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                if await automation.grant(conn, task.id):
+                    await auto_event(conn, task.id, f"auto-ineligible:{task.id}",
+                                     "No eligible publication or valid task authorization. Review /details.")
+            continue
+        await asyncio.gather(*(auto_admit(settings, store, task, project, grant) for project in projects
+                               if project.state in ("PENDING", "FAILED")))
 
 
 async def check_releases(settings, store):
@@ -558,6 +659,7 @@ async def run_releases(settings, store):
         while True:
             try:
                 await check_releases(settings, store)
+                await check_automation(settings, store)
             except OperationalError:
                 retrying(15)
                 log.warning("SQLite temporarily unavailable for release tracking")

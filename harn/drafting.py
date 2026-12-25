@@ -67,8 +67,8 @@ def codex_command(run: Run | AgentTurn) -> list[str]:
         if run.stage == start_modes.EXPLORE:
             instructions = ('Explore the task before drafting. Inspect the selected projects, surface relevant trade-offs '
                             'and open questions, and answer the member’s follow-ups. Return only JSON: '
-                            '{"questions":["..."]} for open questions or {"answer":"..."} for an answer or when '
-                            'no clarification is needed.')
+                            '{"questions":["..."]} whenever any clarification remains, including after a follow-up. '
+                            'Return {"answer":"..."} only when no clarification remains.')
         else:
             instructions = ('Answer the member’s input using the selected projects and any saved conversation. '
                             'Do not require a decision or lead an exploration. Return only JSON: {"answer":"..."}.')

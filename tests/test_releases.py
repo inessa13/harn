@@ -65,14 +65,21 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     api.history.return_value += [release(i, C) for i in range(5, 12)]
     await handle_update(event(2, "/rel api"), settings, store, bot)
     text, rows = await reply(bot, store)
-    assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 10
-    assert rows[-2][0].text == "Next"
+    assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 5
+    assert [button.text for button in rows[0]] == ["Rollback", "Next"]
     assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
     bot.send_message.return_value = event(802).message
-    await handle_update(release_event(3, rows[-2][0].callback_data, rows, topic=10), settings, store, bot)
+    await handle_update(release_event(3, rows[0][1].callback_data, rows, topic=10), settings, store, bot)
     text, page = await reply(bot, store)
-    assert "Page 2" in text and page[-2][0].text == "Previous"
+    assert "Page 2" in text and [button.text for button in page[0]] == ["Rollback", "Previous", "Next"]
     await handle_update(release_event(4, rows[0][0].callback_data, rows, topic=10), settings, store, bot)
+    edited = bot.edit_message_reply_markup.await_args.kwargs
+    assert edited["message_id"] == 800
+    targets = edited["reply_markup"].inline_keyboard
+    assert targets[0][0].callback_data.endswith(B) and targets[0][1].callback_data.endswith(C)
+    assert targets[-1] == rows[-1] and targets[-2] == rows[-2][1:]
+    assert await store.next_reply(0) is None
+    await handle_update(release_event(5, targets[0][0].callback_data, targets, topic=10), settings, store, bot)
     assert "Confirm rollback" in (await reply(bot, store))[0]
     api.dispatch.assert_not_awaited()
 
@@ -84,16 +91,37 @@ async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, 
     text, buttons = await reply(bot, store)
     assert "v1.10.0 (bbbbbbb)" in text and "aaaaaaa" in text and B not in text
     tags.assert_awaited_once_with({A, B, C})
-    button = buttons[0][0]
-    assert button.text == "Rollback to v1.10.0 (bbbbbbb)" and button.callback_data.endswith(B)
-    await handle_update(release_event(2, button.callback_data, buttons, topic=10), settings, store, bot)
+    await handle_update(release_event(2, buttons[0][0].callback_data, buttons, topic=10), settings, store, bot)
+    targets = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+    button = targets[0][0]
+    assert button.text == "bbbbbbb" and button.callback_data.endswith(B)
+    await handle_update(release_event(3, button.callback_data, targets, topic=10), settings, store, bot)
     text, confirm = await reply(bot, store)
     assert "Target:  v1.10.0 (bbbbbbb)" in text and B not in text
     tags.side_effect = ProviderError(Host.GITHUB, "version tags", Failure.DENIED)
-    await handle_update(approval_event(3, confirm[0][0].callback_data, topic=10), settings, store, bot)
+    await handle_update(approval_event(4, confirm[0][0].callback_data, topic=10), settings, store, bot)
     text, _ = await reply(bot, store)
     assert "Target: bbbbbbb" in text and B not in text
     api.dispatch.assert_awaited_once_with(B)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_rollback_reveal_refuses_unbound_or_ineligible_history(settings, store, bot, api, changed):
+    api.history.return_value = [release(5, A), release(4, A), release(3, B, "failure")]
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    text, buttons = await reply(bot, store)
+    assert text.count("Current") == 1
+    reveal = buttons[0][0].callback_data
+    for update, args in enumerate(({"topic": 11}, {"topic": 10, "actor": 8}, {"topic": 10, "message_id": 900}), 2):
+        await handle_update(release_event(update, reveal, buttons, **args), settings, store, bot)
+    bot.edit_message_reply_markup.assert_not_awaited()
+    if changed:
+        api.history.return_value.insert(0, release(6, B))
+    await handle_update(release_event(5, reveal, buttons, topic=10), settings, store, bot)
+    explanation, _ = await reply(bot, store)
+    assert ("history changed" if changed else "no eligible rollback target") in explanation
+    bot.edit_message_reply_markup.assert_not_awaited()
+    api.dispatch.assert_not_awaited()
 
 
 @pytest.mark.parametrize("args", [{"chat_id": -100}, {"user_id": 9}, {"is_forum": False}, {"is_bot": True}])
@@ -201,7 +229,7 @@ async def test_dismiss_history(settings, store, bot, api, monkeypatch, open_stor
     await handle_update(event(100, f"/rel api {page}", thread_id=topic), settings, store, bot)
     _, keyboard = await reply(bot, store)
     if page == 2:
-        assert len(keyboard) == 2 and keyboard[0][0].text == "Previous"
+        assert len(keyboard) == 2 and keyboard[0][1].text == "Previous"
     cancel, = keyboard[-1]
     assert cancel.text == "Cancel" and cancel.callback_data.startswith("rel:h:")
     assert all(len(b.callback_data.encode()) <= 64 for row in keyboard for b in row)
