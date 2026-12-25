@@ -14,7 +14,6 @@ import pytest
 from harn import finalization, finalization_runs, spec_repair_agent, spec_repair_files, spec_repair_runs
 from harn.intake import IncomingMessage
 from harn.spec_blocks import operations, requirements
-from harn.storage import PendingReply
 from tests.test_finalization import META, STAMP, worker_result
 from tests.test_recording import TOPIC, git, remote
 
@@ -82,10 +81,11 @@ async def test_repair_approved_task_17(settings, tmp_path, store, open_store, re
     assert await finalization.finalize_one(settings, store)
     async with store.engine.connect() as conn:
         offer = await spec_repair_runs.latest(conn, 17)
-        notice = (await conn.exec_driver_sql("SELECT id,reply,markup FROM release_events")).one()
+    notice = await store.next_reply(int(time()))
     assert offer.state == "offered" and offer.head == HEAD
+    assert notice.source == "release_cleanup"
     assert "Repair specs with Codex" in notice.markup
-    await store.finish_delivery(PendingReply(notice.id, -42, TOPIC, notice.reply, "release", notice.markup), 800, 1)
+    await store.finish_delivery(notice, 800, 1)
     # Reopen with the pre-upgrade draft schema and an already delivered button.
     async with store.engine.begin() as conn:
         for column in ("meta_url", "meta_branch", "meta_sha", "meta_files", "checked_sha", "auto_corrected"):

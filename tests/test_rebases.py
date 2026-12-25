@@ -40,6 +40,7 @@ class Host:
         self.ready = True
         self.merges = []
         self.deployments = []
+        self.workflow_checks = []
         self.reported = None
 
     def resolve_branch(self, source):
@@ -66,8 +67,13 @@ class Host:
         distance = git(self.remote, "rev-list", "--left-right", "--count", f"{base}...{tip}")
         return await self.ancestor(base, tip), tuple(map(int, distance.split()))
 
+    async def verified_workflow(self, head, merge=None):
+        self.workflow_checks.append((head, merge))
+        return "updated"
+
     async def preflight(self, sha):
-        return {"sha": self.master, "branch": "master", "latest": "0", "current": "0"}
+        return {"sha": self.master, "branch": "master", "latest": "0", "current": "0",
+                "config": "updated" if self.merges and self.p.alias == "api" else "original"}
 
     async def merge(self, live):
         assert live.ready and live.master == self.master
@@ -293,10 +299,11 @@ async def test_automatic_clean_replay_verifies_and_recovers_before_release(store
     assert (await status(store, key)).phase == "DONE"
     assert host.pushes == [(check.sha + ":refs/heads/ai/task-11", (11, host.p.sha))]
     assert host.merges == [check.sha] and host.deployments == ["f" * 40]
+    assert host.workflow_checks[-1] == (check.sha, "f" * 40)
 
 
 @pytest.mark.parametrize("mode", ["manual-patch", "manual-conflict", "automatic-minor", "already-bumped", "stale-policy"])
-async def test_versioned_update_verifies_before_merge(store, settings, tmp_path, monkeypatch, bot, mode):
+async def test_versioned_update_verifies_before_merge(store, settings, tmp_path, monkeypatch, bot, mode, open_store):
     host = await setup(store, settings, tmp_path, monkeypatch, conflict=mode == "manual-conflict")
     backend = release_versioning.HarnPolicy()
     monkeypatch.setitem(release_versioning.DEFAULTS, host.repo, "fixture-v1")
@@ -369,6 +376,14 @@ async def test_versioned_update_verifies_before_merge(store, settings, tmp_path,
     await rebases.poll(settings, store)
     await task_releases.check_releases(settings, store)
     assert host.merges == [check.sha] and not host.deployments
+    assert host.workflow_checks[-1] == (check.sha, None)
+    if mode == "manual-patch":
+        await store.engine.dispose()
+        store = await open_store()
+        monkeypatch.setattr(release_versioning, "tag_target", lambda repo, tag: "f" * 40)
+        await task_releases.check_releases(settings, store)
+        assert host.workflow_checks[-1] == (check.sha, "f" * 40)
+        assert host.merges == [check.sha] and host.deployments == ["f" * 40]
 
 
 @pytest.mark.parametrize("alias", ["api", "ui"])

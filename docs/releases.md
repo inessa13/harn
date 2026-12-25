@@ -113,9 +113,17 @@ Check branch protection, merge commits and required checks on each provider. Kee
 
 Verify the default-branch deployment contract with a manual staging run. GitHub needs an active manual `deploy.yml` with a string `version` input and deployment status `log_url` pointing to the Actions run. Bitbucket needs a custom `deploy` pipeline with a staging step in the candidate revision and a pipeline UUID in deployment history. Verify the runner serializes deployments. Empty history, missing configuration, denied reads, incompatible reporting and competing runs block releases. Support for `davo-tools` remains unconfirmed. Verify its protections, workflow and reporting before enabling releases.
 
+### Release a GitHub workflow change
+
+When harn merges a PR, it checks the active Deploy workflow on the dispatch branch and validates `.github/workflows/deploy.yml` at the verified PR head before merging. After a rebase or version update it uses the final verified head. A missing, unreadable or incompatible workflow blocks the merge.
+
+Before dispatch, harn compares the exact workflow bytes at that head, the proven merge commit and the live dispatch branch. A matching change can deploy on the first attempt, including with `/auto`. Staging history must still match the confirmed preview. If the workflow differs, inspect all three revisions and the staging history before authorizing a retry in `/details`. A retry uses the saved commit and a fresh review of the live workflow.
+
+To check this after rollout, release a task that adds a comment to `deploy.yml`. Confirm that the task journal shows one attempt, one merge SHA and one Actions run, and that the matching staging deployment reaches `RELEASED` without a retry.
+
 ## Recover a task release
 
-Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity, CI configuration or the PR require a fresh review. A successful run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
+Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity or the PR and unexpected CI configuration changes require a fresh review. A successful run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
 
 With task `/auto` on, harn checks each published service independently and reports automatic admissions in the original topic. A clean replay still requires independent verification, a guarded branch update and passing provider checks before merge. Conflicts, uncertain replay, changed release inputs, staging divergence, external heads, manual merges and deployment retries require manual review. Use `/details` for the affected service; never retry an uncertain write. Automation never rolls back or starts a standalone rebase.
 

@@ -224,6 +224,8 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             raise Blocked("The saved deployment commit is no longer eligible.")
     staging, included = None, True
     if not standalone:
+        if action == "merge" and pr.repository.host == Host.GITHUB:
+            await ci.verified_workflow(pr.sha)
         staging = await ci.preflight(candidate or pr.sha)
         included = await api.ancestor(staging["sha"], candidate or live.master)
         if not candidate and not included:
@@ -357,9 +359,13 @@ def compare(expected, observed):
         if before == after:
             continue
         if field == "staging" and before and after:
+            if before["sha"] == after["sha"]:
+                if before.get("branch") != after.get("branch"):
+                    raise Blocked("Deployment branch changed. Review the CI configuration.")
+                if before.get("config") != after.get("config"):
+                    raise Blocked("Deployment workflow changed. Review the CI configuration.")
+                raise Blocked("Staging deployment changed. Review the latest deployment.")
             before, after = before["sha"], after["sha"]
-            if before == after:
-                raise Blocked("Staging deployment or CI configuration changed. Review the latest deployment.")
         if full_sha(before) and full_sha(after):
             reason = " (same short label)" if short(before) == short(after) else ""
             raise Blocked(f"{label} changed{reason}. Expected: {short(before)}\nObserved: {short(after)}\nReview the new revision.")
@@ -560,7 +566,12 @@ async def resume(settings, store, row):
     if tag and not await tag_ready(store, row, repo, tag):
         return
     revision = await label(settings, data["repository"], row.candidate)
-    compare(data, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
+    expected = data
+    if merging and repo.host == Host.GITHUB:
+        # Only the workflow may change as part of this merge. Keep the confirmed staging history.
+        digest = await ci.verified_workflow(data["head"], row.candidate)
+        expected = dict(data, staging=dict(data["staging"], config=digest))
+    compare(expected, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
     if automatic and not await api.ancestor(data["staging"]["sha"], row.candidate):
         raise Blocked("Deployment may remove staging changes. Review the deployment plan manually.")
     intent = await journal.advance(store, row, "DEPLOYING")

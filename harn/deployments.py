@@ -168,6 +168,36 @@ class Deployments:
                 raise exc from None
         raise ProviderError(self.repo.host, "default branch", Failure.MALFORMED)
 
+    async def _workflow_digest(self, client: httpx.AsyncClient, ref: str) -> str:
+        try:
+            response = await request(client, self.repo.host, "Deploy workflow",
+                                     f"{self.root}/contents/.github/workflows/deploy.yml", params={"ref": ref})
+            source = b64decode(response.json()["content"])
+            config = yaml.safe_load(source)
+            # PyYAML interprets the unquoted Actions key 'on' as boolean True.
+            triggers = config.get("on", config.get(True))
+            version = triggers["workflow_dispatch"]["inputs"]["version"]
+            if (version.get("type", "string") != "string" or "push" in triggers
+                    or not isinstance(config["jobs"], dict) or not config["jobs"]):
+                raise ValueError
+        except ProviderError as exc:
+            if exc.status == 404:
+                raise Blocked(f"Deploy workflow missing or inaccessible at {ref}. Check deploy.yml.") from None
+            raise
+        except (yaml.YAMLError, KeyError, AttributeError, TypeError, ValueError, RecursionError):
+            raise Blocked(f"Incompatible Deploy workflow at {ref}. Check deploy.yml jobs and manual version input.") from None
+        return sha256(source).hexdigest()
+
+    async def verified_workflow(self, head: str, merge: str | None = None) -> str:
+        """Read immutable GitHub revisions, including after a restart or branch deletion."""
+        if not self.github or not full_sha(head) or (merge is not None and not full_sha(merge)):
+            raise ValueError
+        async with self.client("Deploy workflow") as client:
+            expected = await self._workflow_digest(client, head)
+            if merge is not None and await self._workflow_digest(client, merge) != expected:
+                raise Blocked("Deploy workflow on the merge commit differs from the verified PR. Review deploy.yml.")
+            return expected
+
     async def preflight(self, revision: str):
         """Snapshot the dispatch contract, live activity and staging boundary."""
         if not full_sha(revision):
@@ -193,22 +223,16 @@ class Deployments:
                         raise Blocked("Enable the Deploy workflow.")
                     if self.repo.path.endswith("/harn") and branch != "master":
                         raise Blocked("harn requires master as the workflow ref.")
-                    file = (await read("contents/.github/workflows/deploy.yml", ref=branch)).json()
-                    source = b64decode(file["content"])
-                    config = yaml.safe_load(source)
-                    # PyYAML interprets the unquoted Actions key 'on' as boolean True.
-                    triggers = config.get("on", config.get(True))
-                    version = triggers["workflow_dispatch"]["inputs"]["version"]
+                    digest = await self._workflow_digest(client, branch)
                     run_link = f"https://github.com/{self.repo.path}/actions/runs/"
-                    if (version.get("type", "string") != "string" or "push" in triggers
-                            or not config["jobs"] or not re.fullmatch(re.escape(run_link) + r"[1-9][0-9]*",
-                                                                    active.run_url or "", re.I)):
-                        raise Blocked("Deploy needs manual version input and staging reporting with run links.")
+                    if not re.fullmatch(re.escape(run_link) + r"[1-9][0-9]*", active.run_url or "", re.IGNORECASE):
+                        raise Blocked("Deploy needs staging reporting with run links.")
                     runs = (await read(workflow + "/runs", per_page=100)).json()["workflow_runs"]
                     if any(r["status"] != "completed" for r in runs):
                         raise Blocked("Another Deploy run is pending.")
                 else:
                     source = (await read(f"src/{revision}/bitbucket-pipelines.yml")).content
+                    digest = sha256(source).hexdigest()
                     steps = yaml.safe_load(source)["pipelines"]["custom"]["deploy"]
                     if not any(s.get("step", {}).get("deployment") == "staging" for s in steps):
                         raise Blocked("Configure a staging step in the custom deploy pipeline.")
@@ -225,8 +249,10 @@ class Deployments:
                 raise
             except (yaml.YAMLError, KeyError, AttributeError, TypeError, ValueError, RecursionError):
                 raise Blocked("Incompatible deployment configuration. Check the staging contract.") from None
-            return dict(branch=branch, config=sha256(source).hexdigest(), current=active.id,
-                        sha=active.sha, latest=latest.id, state=latest.state, latest_sha=latest.sha)
+            return {
+                "branch": branch, "config": digest, "current": active.id, "sha": active.sha,
+                "latest": latest.id, "state": latest.state, "latest_sha": latest.sha,
+            }
 
     async def evidence(self, run: Run, sha: str):
         """A terminal CI status alone cannot prove a staging deployment."""
