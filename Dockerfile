@@ -11,7 +11,8 @@ RUN sed -i "s|http://deb.debian.org|https://deb.debian.org|g" /etc/apt/sources.l
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir -r requirements.txt uv==0.13.5
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements.txt
+RUN python -m pip install --no-cache-dir uv==0.13.5
 
 COPY --from=validator /usr/local/bin/node /usr/local/bin/node
 COPY --from=validator /usr/local/lib/node_modules/@fission-ai/openspec /opt/openspec
