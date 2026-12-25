@@ -695,3 +695,17 @@ def test_invalid_provider_fails_before_git(url):
         workspace.resolve_branch(url, "develop")
     run.assert_not_called()
     assert "secret" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_save_trusted_profile_with_base(projects, settings, store, db_path):
+    saved = json.dumps({"revision": "c"*40, "image": "build://api", "manifest": "inputs=[]",
+                        "recipes": ["FROM test@sha256:" + "a"*64]})
+    projects["api"].update(verification_image="build://api", _verification_profile=saved)
+    await handle_update(event(1, "repos: api\nTest a profile"), settings, store)
+    assert await prepare_one(settings, store)
+    projects["api"]["_verification_profile"] = "later catalog settings"
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("""
+            SELECT verification_image,snapshot FROM project_bases JOIN verification_profiles USING(task_id,alias)
+        """).fetchall() == [("build://api", saved)]

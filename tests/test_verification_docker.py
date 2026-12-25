@@ -157,3 +157,73 @@ async def test_lost_after_launch_intent(settings, store, tmp_path, db_path, open
     finally:
         runtime.cleanup(check)
         client.close()
+
+
+@pytest.mark.skipif(os.getenv("HARN_TEST_IMAGE_CACHE") != "1", reason="requires disposable Docker image cache")
+async def test_profile_across_implementations(settings, store, tmp_path, db_path, open_store):
+    """Build without network downloads, restart before launch and reuse on a repaired SHA."""
+    import json
+    from uuid import uuid4
+
+    from tests.test_verification import retry
+
+    base = "python:3.12-bookworm@sha256:d1f53c761efb83cc3c238a8ee02e85384c7482f2b282fcbc817e5a38e3d55cd7"
+    settings.worker_image = base
+    settings.verification_package_projects = frozenset({"api"})
+    await recorded_task(store, settings, db_path)
+    root = await projects(store, settings, tmp_path)
+    profile = json.dumps(dict(image="build://demo", revision="a"*40, manifest="inputs=[]",
+                              recipes=[f"FROM {base}\nLABEL test={uuid4().hex}\n"]))
+    with sqlite3.connect(db_path) as db:
+        db.execute("INSERT INTO verification_profiles VALUES (3,'api',?)", (profile,))
+        db.execute("""UPDATE project_bases SET verification_image='build://demo',
+            verification_command='test ! -f marker && touch marker && grep repaired report'
+            WHERE alias='api'""")
+    client = docker.from_env()
+    runtime = VerificationRuntime(client, settings)
+    image_id = None
+    try:
+        for attempt, expected in enumerate(("failed", "passed")):
+            drafts = DraftQueue(store.engine, settings)
+            worker = runtime_for(settings, root)
+            run = await launch(drafts, worker)
+            commit(root / "repos/api", "report", b"repaired" if attempt else b"first")
+            await complete(drafts, worker, run, {"changes": "report", "tests": "checked"})
+            queue = VerificationQueue(store.engine)
+            check = await queue.next_run(int(time()), 120)
+            try:
+                for _ in range(100):
+                    await reconcile(queue, runtime, check)
+                    check = await queue.next_run(int(time()), 120)
+                    if check.state != "reserved":
+                        break
+                    await asyncio.sleep(0.1)
+                assert check.state == "launched", (await store.task(-42, 55)).failure
+                container = runtime.resource(client.containers, check)
+                assert not container.attrs["HostConfig"]["CapAdd"]
+                store = await open_store()
+                queue = VerificationQueue(store.engine)
+                await reconcile(queue, runtime, check)
+                container.wait(timeout=20)
+                await reconcile(queue, runtime, check)
+                terminal = await queue.next_run(int(time()), 120)
+                assert terminal.state == expected
+                with sqlite3.connect(db_path) as db:
+                    current, cache, duration = db.execute("""
+                        SELECT image_id,cache,ready-started FROM verification_environments WHERE run_id=?
+                    """, (check.run_id,)).fetchone()
+                if attempt:
+                    assert current == image_id and cache == "HIT" and duration < 5
+                else:
+                    assert cache == "MISS"
+                    image_id = current
+                assert container.attrs["Image"] == image_id
+                await reconcile(queue, runtime, terminal)
+            finally:
+                runtime.cleanup(check)
+            if not attempt:
+                await retry(store, settings)
+    finally:
+        if image_id:
+            client.images.remove(image_id)
+        client.close()

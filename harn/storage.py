@@ -480,7 +480,8 @@ class Store:
             )
             return {alias: ProjectBase(*fields) for alias, *fields in rows}
 
-    async def save_base(self, task_id: int, alias: str, base: ProjectBase) -> ProjectBase:
+    async def save_base(self, task_id: int, alias: str, base: ProjectBase, *,
+                        profile: str | None = None) -> ProjectBase:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql(
                 """INSERT INTO project_bases
@@ -491,6 +492,14 @@ class Store:
                 (task_id, alias, base.url, base.branch, base.sha,
                  base.verification_image, base.verification_command),
             )
+            if profile:
+                await conn.exec_driver_sql("""
+                    INSERT INTO verification_profiles(task_id, alias, snapshot) VALUES (?, ?, ?)
+                    ON CONFLICT(task_id, alias) DO UPDATE SET snapshot=excluded.snapshot
+                """, (task_id, alias, profile))
+            else:
+                await conn.exec_driver_sql("DELETE FROM verification_profiles WHERE task_id=? AND alias=?",
+                                           (task_id, alias))
             result = await conn.exec_driver_sql(
                 """SELECT url, branch, sha, verification_image, verification_command
                    FROM project_bases WHERE task_id = ? AND alias = ?""", (task_id, alias),

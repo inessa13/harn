@@ -92,3 +92,32 @@ A failing command, infrastructure failure or missing valid result SHALL stop the
 #### Scenario: New input on retry
 - **WHEN** the approved inputs or remote revisions no longer match the failed attempt
 - **THEN** harn rejects reuse of the candidate and its results and requires a fresh eligible preview
+
+### Requirement: Reuse dependency images
+harn SHALL build local images from trusted instructions and only regular allowlisted dependency files of the clean candidate. The versioned SHA256 key SHALL include project identity, platform, pinned bases, instructions and installation inputs. Checks SHALL use the resolved image ID in a fresh restricted container without package capabilities.
+
+#### Scenario: Source changes or a consistent harn version bump
+- **WHEN** only code, tests, documentation or harn's matching project and root lock versions change
+- **THEN** the cached image serves the new checkout without downloading or installing third-party packages
+
+#### Scenario: A dependency or profile changes
+- **WHEN** a required input changes and no matching image exists
+- **THEN** one serialized build prepares the locked environment and the attempt records a miss, build duration and size
+
+### Requirement: Recover and explain attempts
+harn SHALL journal preparation, key, image ID, cache outcome, timings and result for each attempt and expose progress in /details. The 30 minute deadline SHALL include image preparation.
+
+#### Scenario: Restart during preparation or tests
+- **WHEN** the orchestrator recovers a pending attempt
+- **THEN** it reconciles any completed image or existing container without repeating tests and removes temporary resources after recording the result
+
+#### Scenario: Invalid dependency inputs
+- **WHEN** candidate files are invalid or disagree with the lock
+- **THEN** the failure identifies a defect while Docker, network and storage failures are infrastructure interruptions
+
+### Requirement: Limit local image storage
+harn SHALL normally retain the last two successfully used versions per alias and protect images for active checks and unfinished tasks. Automatic eviction SHALL only target owned labeled verification images.
+
+#### Scenario: Low disk space
+- **WHEN** less than 3 GiB is free before a build
+- **THEN** harn evicts eligible images least recently used first and reports insufficient space if the threshold remains unmet
