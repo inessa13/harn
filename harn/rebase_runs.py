@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+from . import release_progress
 from .git_urls import Host, Repository
 from .interfaces import full_sha
 
@@ -139,7 +140,7 @@ async def begin(conn, preview, project, data, *, release_conflicts=False):
 async def move(conn, row, phase, **values):
     """Compare the prior phase before authorizing a side effect."""
     fields = "".join(f",{key}=?" for key in values)
-    return (
+    moved = (
         await conn.exec_driver_sql(
             f"""
         UPDATE rebases SET phase=?,updated=unixepoch(){fields} WHERE token=? AND phase=?
@@ -148,6 +149,9 @@ async def move(conn, row, phase, **values):
             (phase, *values.values(), row.token, row.phase),
         )
     ).first()
+    if moved and not moved.merge_snapshot:
+        await release_progress.refresh(conn, row.token)
+    return moved
 
 
 async def notice(conn, row, text, markup=None, key=None):
@@ -198,4 +202,5 @@ async def answer(conn, message, reply_to):
             (message.text, message.user_id, message.update_id, turn.run_id),
         )
         await conn.exec_driver_sql("UPDATE rebases SET phase='ANSWERED' WHERE token=?", (turn.token,))
+        await release_progress.refresh(conn, turn.token)
     return True

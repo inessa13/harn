@@ -217,7 +217,7 @@ async def test_dependency_defect(settings, store, tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["b", "s"])
 async def test_rebase_and_release_use_snapshot(settings, store, tmp_path, monkeypatch, mode):
-    from harn import rebases
+    from harn import rebases, release_progress
     from tests.test_rebases import begin, setup, status
     host = await setup(store, settings, tmp_path, monkeypatch, conflict=False)
     with sqlite3.connect(settings.database_path) as db:
@@ -241,6 +241,13 @@ async def test_rebase_and_release_use_snapshot(settings, store, tmp_path, monkey
     assert (await status(store, token)).phase == "VERIFIED"
     details = (await store.task(-42, 55)).verification
     assert "Rebase / release · api" in details and "Cache: HIT" in details
+    async with store.engine.connect() as conn:
+        progress = await release_progress.load(conn, 11)
+    if mode == "s":
+        text = progress.render(details=True)
+        assert "✅ Verification image · Cached" in text and "Run tests · 00:04" in text
+    else:
+        assert progress is None
 
 
 @pytest.mark.asyncio

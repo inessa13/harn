@@ -91,24 +91,24 @@ class Host:
         return Run("1", "https://example.org/build")
 
 
-async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=True, changed=("api", "ui")):
+async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=True, changed=("api", "ui"), task_id=11):
     await verified(settings, store, tmp_path, changed)
     await Remotes().run(store)
-    row, repo = repository(tmp_path, conflict)
+    row, repo = repository(tmp_path, conflict, task_id)
     settings.allowed_user_ids = frozenset({7, 8})
     command = "test ! -e /task && test ! -e /source && test ! -e /var/run/docker.sock && test ! -e extra.tmp && grep approved report"
     with sqlite3.connect(settings.database_path) as db:
-        db.execute("UPDATE tasks SET id=11 WHERE id=3")
+        db.execute("UPDATE tasks SET id=? WHERE id=3", (task_id,))
         for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
             if any(c[1] == "task_id" for c in db.execute(f"PRAGMA table_info({name})")):
-                db.execute(f"UPDATE {name} SET task_id=11 WHERE task_id=3")
+                db.execute(f"UPDATE {name} SET task_id=? WHERE task_id=3", (task_id,))
         for table in ("verification_projects", "verification_runs", "implementation_heads"):
             db.execute(f"UPDATE {table} SET sha=? WHERE alias=?", (row.head, alias))
         db.execute(
             "UPDATE verification_projects SET verification_command=?,verification_image='python:3.12-slim'",
             (command,),
         )
-        db.execute("UPDATE publications SET source='ai/task-11',target='master'")
+        db.execute("UPDATE publications SET source=?,target='master'", (f"ai/task-{task_id}",))
         db.execute(
             "UPDATE publications SET sha=?,remote_tip=?,pr_number=8,pr_url=substr(pr_url,1,length(pr_url)-1)||'8' WHERE alias=?",
             (row.head, row.head, alias),
@@ -118,7 +118,7 @@ async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=Tr
         db.execute("UPDATE processed_updates SET next_attempt_at=NULL")
         db.execute("UPDATE preparation_events SET next_attempt_at=NULL")
     async with store.engine.connect() as conn:
-        p = next(p for p in await release_runs.published(conn, 11) if p.alias == alias)
+        p = next(p for p in await release_runs.published(conn, task_id) if p.alias == alias)
     host = Host(p, repo.remote, row.master)
     host.p = p
     monkeypatch.setattr(Repository, "remote", property(lambda self: repo.remote))

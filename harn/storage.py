@@ -12,9 +12,9 @@ from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from . import (
-    artifact_runs, automation, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls, release_runs,
-    rollback_runs, session_usage, spec_recordings, spec_repair_runs, start_modes, task_topics, topic_prompts, topic_titles,
-    verification_runs,
+    artifact_runs, automation, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls,
+    release_progress, release_runs, rollback_runs, session_usage, spec_recordings, spec_repair_runs, start_modes,
+    task_topics, topic_prompts, topic_titles, verification_runs,
 )
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .display_state import display
@@ -38,6 +38,7 @@ class PendingReply:
     reply_to: int | None = None
     generation: int | None = None
     literal: bool = False
+    refresh_at: int | None = None
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,7 @@ class Store:
                 await session_usage.migrate(conn)
                 await release_runs.migrate_task_states(conn)
                 await finalization_runs.recover_announcements(conn)
+                await release_progress.migrate(conn)
                 await conn.exec_driver_sql("""
                     CREATE INDEX IF NOT EXISTS pending_replies ON processed_updates(next_attempt_at)
                     WHERE next_attempt_at IS NOT NULL
@@ -926,6 +928,10 @@ class Store:
                     SELECT e.id, t.chat_id, t.thread_id, e.reply, 'release', e.next_attempt_at, e.markup, NULL
                     FROM release_events e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
+                    SELECT e.task_id,t.chat_id,t.thread_id,'','release_progress',e.next_attempt_at,NULL,e.message_id
+                    FROM release_progress e JOIN tasks t ON t.id=e.task_id
+                    WHERE e.next_attempt_at <= ? AND e.retry_at <= ? AND t.state!='DECLINED'
+                    UNION ALL
                     SELECT e.task_id,t.chat_id,t.thread_id,'','release_cleanup',e.next_attempt_at,NULL,e.message_id
                     FROM cleanup_announcements e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
                     UNION ALL
@@ -969,12 +975,20 @@ class Store:
                 ) AS outgoing
                 WHERE NOT EXISTS (SELECT 1 FROM missing_topics m WHERE m.chat_id=outgoing.chat_id
                                   AND m.thread_id=outgoing.thread_id)
-                ORDER BY next_attempt_at, event IN ('artifact','publication'), event = 'conversation', event, id LIMIT 1
+                ORDER BY next_attempt_at, event IN ('artifact','publication'), event = 'conversation',
+                         event IN ('release','release_cleanup'), event, id LIMIT 1
             """,
-                (now, now, now, now, now, now, now, now, now, now, now),
+                (now,) * 13,
             )
             row = result.first()
             reply = PendingReply(*row) if row else None
+            if reply and reply.source == "release_progress":
+                progress = await release_progress.load(conn, reply.id, now)
+                generation = (await conn.exec_driver_sql(
+                    "SELECT generation FROM release_progress WHERE task_id=?", (reply.id,))).scalar_one()
+                markup = json.dumps(dict(inline_keyboard=progress.buttons()))
+                return replace(reply, generation=generation, text=progress.render(), markup=markup,
+                               refresh_at=now + release_progress.TICK if progress.active else None)
             if reply and reply.source == "release_cleanup":
                 generation, text, markup = await finalization_runs.announcement(conn, reply.id)
                 return replace(reply, generation=generation, text=text, markup=markup)
@@ -990,6 +1004,13 @@ class Store:
             sql = "UPDATE artifact_events SET next_attempt_at = ? WHERE id = ?"
         elif reply.source == "release":
             sql = "UPDATE release_events SET next_attempt_at = ? WHERE id = ?"
+        elif reply.source == "release_progress":
+            await conn.exec_driver_sql("""
+                UPDATE release_progress SET retry_at=COALESCE(?,0),
+                    next_attempt_at=CASE WHEN ? IS NULL THEN NULL ELSE 0 END
+                WHERE task_id=? AND message_id IS ?
+            """, (timestamp, timestamp, reply.id, reply.reply_to))
+            return
         elif reply.source == "release_cleanup":
             await conn.exec_driver_sql("""
                 UPDATE cleanup_announcements SET next_attempt_at=?
@@ -1024,8 +1045,14 @@ class Store:
             DELETE FROM spec_repair_buttons WHERE chat_id=? AND thread_id=? AND message_id=?
         """, (reply.chat_id, reply.thread_id, message_id))
 
-    async def replace_cleanup_message(self, reply):
+    async def replace_announcement(self, reply):
         async with self.engine.begin() as conn:
+            if reply.source == "release_progress":
+                await conn.exec_driver_sql("""
+                    UPDATE release_progress SET message_id=NULL,generation=generation+1,next_attempt_at=0,retry_at=0
+                    WHERE task_id=? AND message_id=?
+                """, (reply.id, reply.reply_to))
+                return
             replaced = await conn.exec_driver_sql("""
                 UPDATE cleanup_announcements SET message_id=NULL,delete_token=?,next_attempt_at=0
                 WHERE task_id=? AND message_id=?
@@ -1058,6 +1085,19 @@ class Store:
     async def finish_delivery(self, reply: PendingReply, message_id: int, sent_at: int) -> None:
         async with self.engine.begin() as conn:
             await self._track(conn, reply.chat_id, reply.thread_id, message_id, sent_at)
+            if reply.source == "release_progress":
+                # Adopt an initial send even if another project advanced in flight.
+                # Only the current generation can acknowledge the version plans.
+                delivered = (await conn.exec_driver_sql("""
+                    UPDATE release_progress SET message_id=?,retry_at=0,
+                        next_attempt_at=CASE WHEN generation=? THEN ? ELSE 0 END,
+                        last_render=CASE WHEN generation=? THEN ? ELSE last_render END
+                    WHERE task_id=? AND message_id IS ? RETURNING generation
+                """, (message_id, reply.generation, reply.refresh_at, reply.generation, reply.text,
+                      reply.id, reply.reply_to))).first()
+                if delivered and delivered.generation == reply.generation:
+                    await conn.exec_driver_sql("UPDATE release_tracks SET plan_sent=1 WHERE task_id=?", (reply.id,))
+                return
             if reply.source == "release_cleanup":
                 await conn.exec_driver_sql("UPDATE cleanup_announcements SET message_id=? WHERE task_id=?",
                                            (message_id, reply.id))

@@ -3,7 +3,7 @@
 import json
 from secrets import token_hex
 
-from . import finalization_runs, rebase_runs, verification_runs
+from . import finalization_runs, rebase_runs, release_progress, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
 from .revision_labels import label, short
@@ -257,6 +257,7 @@ async def consume_locked(conn, message, token, confirm, *, release_conflicts=Fal
     await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (row.task_id,))
     if data["action"] in ("rebase", "update"):
         await rebase_runs.begin(conn, row, project, data, release_conflicts=release_conflicts)
+        await release_progress.refresh(conn, token)
         return row
     state = "MERGING" if data["action"] == "merge" else "MERGED"
     phase = "CONFIRMED" if state == "MERGING" else state
@@ -264,6 +265,7 @@ async def consume_locked(conn, message, token, confirm, *, release_conflicts=Fal
         INSERT INTO release_attempts(token,task_id,alias,state,phase,merge_sha,candidate)
         VALUES (?,?,?,?,?,?,?)
     """, (token, row.task_id, row.alias, state, phase, data["merge"], data["candidate"]))
+    await release_progress.refresh(conn, token)
     return row
 
 
@@ -299,15 +301,10 @@ async def waiting_for_tag(store, row, tag):
         reason += f" Version: {plan['version']}."
     else:
         reason += " Deployment has not started."
-    text = f"Task #{row.task_id} · {row.alias}\n{reason}"
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("""
             UPDATE release_attempts SET reason=? WHERE id=? AND state='MERGED' AND merge_sha=? AND reason IS NULL
         """, (reason, row.id, row.merge_sha))
-        await conn.exec_driver_sql("""
-            INSERT OR IGNORE INTO release_events(event_key,task_id,reply)
-            SELECT ?,task_id,? FROM release_attempts WHERE id=? AND state='MERGED' AND merge_sha=?
-        """, (f"tag-wait:{row.token}", text, row.id, row.merge_sha))
 
 
 async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None,
@@ -329,6 +326,8 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
               attempt.state, attempt.phase, attempt.run_id, attempt.merge_sha))).first()
         if not row:
             return None
+        if state != attempt.state or run or row.phase != attempt.phase:
+            await release_progress.refresh(conn, row.token)
         if state in ("RELEASED", "FAILED"):
             await free(conn, row.token)
         if event:
@@ -392,8 +391,9 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             if services:
                 text += "\n\n" + progress(services)
             await conn.exec_driver_sql("""
-                INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
-            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url, artifact_links=links)))
+                INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup,next_attempt_at) VALUES (?,?,?,?,?)
+            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url, artifact_links=links),
+                  0 if state in ("UNKNOWN", "FAILED") else None))
             if state == "RELEASED" and services and all(p.state == "RELEASED" and not p.broken for p in services):
                 await conn.exec_driver_sql("UPDATE tasks SET state='RELEASED' WHERE id=? AND state='IMPLEMENTED'",
                                            (row.task_id,))

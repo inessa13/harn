@@ -287,3 +287,46 @@ async def test_dismiss_keeps_rollback_and_other_pages(settings, store, bot, api)
     bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=802)
     await handle_update(approval_event(5, yes, topic=10), settings, store, bot)
     api.dispatch.assert_awaited_once_with(B)
+
+
+async def test_tag_pages_and_policy_change_stop_rollback(settings, store, bot, api, catalog, monkeypatch):
+    from harn.git_providers import TagRelease
+    from harn.release_versioning import DAVO_TOOLS
+
+    project = {"url": DAVO_TOOLS.url}
+    catalog.return_value = {"davo-tools": project}
+    await handle_update(event(600, "/rel davo-tools"), settings, store, bot)
+    _, old = await reply(bot, store)
+    await handle_update(event(601, "/rollback davo-tools"), settings, store, bot)
+    _, confirmation = await reply(bot, store)
+    project["release_versioning"] = "davo-tools-v1"
+    api.history.reset_mock()
+    items = [TagRelease(f"v1.{i}.0", A, datetime(2026, 12, 26, 19, 22, tzinfo=UTC)) for i in range(8, 2, -1)]
+    history = AsyncMock(side_effect=lambda offset=0, limit=5: (items[offset:offset + limit], len(items)))
+    monkeypatch.setattr(GitHub, "tag_history", history)
+    await handle_update(event(602, "/rel", thread_id=None, is_topic=False), settings, store, bot)
+    assert "davo-tools · Git tags\n🟢 v1.8.0 · aaaaaaa" in (await reply(bot, store))[0]
+    bot.send_message.return_value = event(803).message
+    await handle_update(event(603, "/rel davo-tools"), settings, store, bot)
+    text, buttons = await reply(bot, store)
+    assert "v1.8.0 · aaaaaaa · Latest" in text and text.count("Dec 26, 19:22") == 5
+    assert buttons[0][0].url.endswith("/tree/v1.8.0")
+    assert [row[0].text for row in buttons[-2:]] == ["Next", "Cancel"]
+    assert all(b.text != "Rollback" for row in buttons for b in row)
+    await handle_update(release_event(604, buttons[-2][0].callback_data, buttons, topic=10, message_id=803), settings, store, bot)
+    text, second = await reply(bot, store)
+    assert "Page 2" in text and "Latest" not in text and "v1.3.0" in text
+    assert [row[0].text for row in second[-2:]] == ["Previous", "Cancel"]
+    await handle_update(event(605, "/rollback davo-tools"), settings, store, bot)
+    assert "uses Git tag releases" in (await reply(bot, store))[0]
+    # An earlier staging keyboard and an already issued confirmation must both stop here.
+    await handle_update(release_event(606, old[0][0].callback_data, old, topic=10), settings, store, bot)
+    assert "Rollback is unavailable" in (await reply(bot, store))[0]
+    await handle_update(approval_event(607, confirmation[0][0].callback_data, topic=10), settings, store, bot)
+    assert "Rollback is unavailable" in bot.answer_callback_query.await_args.kwargs["text"]
+    history.side_effect = [([], 0), ProviderError(Host.GITHUB, "version tags", Failure.TRANSPORT)]
+    for number, expected in [(608, "No stable"), (609, "API unavailable")]:
+        await handle_update(event(number, "/rel davo-tools"), settings, store, bot)
+        assert expected in (await reply(bot, store))[0]
+    api.history.assert_not_awaited()
+    api.dispatch.assert_not_awaited()

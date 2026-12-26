@@ -7,7 +7,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | --- | --- | --- |
 | `/help` | Any topic, including General | List the commands and their menu descriptions. |
 | `/repos` | Any topic, including General | List aliases alphabetically with unlabeled values: safe URL first, then target branch when present. Verification images and commands are omitted. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
-| `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest successful staging release. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
+| `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest stable tag or successful staging deployment and current release work. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
@@ -204,11 +204,17 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 
 For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. Standalone Rebase does neither.
 
-For [davo-tools](releases.md#release-davo-tools-by-tag), the exact tag completes Release. Check the old and new version and expected tag before confirming. The success message includes **Pull request** and **View tag**. Both `/status` and `/details` show the version, tag and short merge SHA. If the wait expires, choose **Retry tag verification** in `/details` to recheck the saved SHA. The staging commands `/rel` and `/rollback` continue to use deployments only.
+For [davo-tools](releases.md#release-davo-tools-by-tag), the exact tag completes Release. Check the old and new version and expected tag before confirming. The success message includes **Pull request** and **View tag**. Both `/status` and `/details` show the version, tag and short merge SHA. If the wait expires, choose **Retry tag verification** in `/details` to recheck the saved SHA. Use `/rel davo-tools` to browse all stable GitHub tags including manual tags. Pages show up to five releases, sorted by numeric version, with the latest first. Dates refer to the commit in UTC. Use **Previous**, **Next** and **Cancel** to navigate or close the page. Git tag projects have no staging rollback.
 
 A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. If replay conflicts, only **Resolve conflicts and release** confirms continuing to release once the verified update and provider checks pass.
 
 ### Release a service
+
+After confirmation or automatic admission, one message in the task topic tracks all changed projects. It updates at stage changes and every 15 seconds while work is active. It shows the planned version, elapsed time and stage durations. A cached image skips the build. For multiple projects the count advances only after the required tag or deployment is confirmed. Answer any separate questions in the topic.
+
+Use `/status` for the current stage, automation setting and next action. Use `/details` for completed timings, cache and test results, commits, links and retry controls. In task topics `/rel` shows only this task's operations. General includes operations across the forum.
+
+A separate release result tracks branch cleanup, specification archival and workspace removal. Once cleanup succeeds the result reads **DONE** and offers **Delete topic**. The release duration ends at the last confirmed project.
 
 Use `/status` for the count or `/details` for each service's state, PR, commit, run and actions. Earlier published tasks work even without an original keyboard. Only an allowlisted personal account in the original topic can select a service. Only the requester can use **Confirm release** or **Cancel**, once.
 
@@ -332,7 +338,7 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General and select `/help`. Check that the reply contains only the same commands and descriptions in order. Repeat in a dedicated topic. Type `/repos` to see the settings and `/rel` to see staging release history.
+1. Open the command menu in General and select `/help`. Check that the reply contains only the same commands and descriptions in order. Repeat in a dedicated topic. Type `/repos` to see the settings and `/rel` to see releases by project and current work.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check that the result replaces the confirmation text, then send `/status` to verify the original ID and state.

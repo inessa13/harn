@@ -3,6 +3,8 @@
 import asyncio
 import re
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import httpx
@@ -16,6 +18,13 @@ from .versions import stable_version
 
 TAG_OPERATION = "version tags"
 TAG_PAGES = 10
+
+
+@dataclass(frozen=True)
+class TagRelease:
+    tag: str
+    sha: str
+    date: datetime
 
 
 def merge_token(settings):
@@ -72,51 +81,57 @@ class HostedRepository(ABC):
     def root(self):
         return self.collection.rsplit("/", 1)[0]
 
-    async def version_tags(self, shas):
-        """Return the highest exact version tag for each matched SHA, or raise on incomplete evidence."""
+    async def _stable_tags(self, client, *, page_limit=None):
         host = self.repository.host
         github = host == Host.GITHUB
         path = f"{self.root}/{'tags' if github else 'refs/tags'}"
         params = {"per_page" if github else "pagelen": 100}
+        while True:
+            response = await request(client, host, TAG_OPERATION, path, params=params)
+            data = response.json()
+            entries = data if github else data["values"]
+            if not isinstance(entries, list):
+                raise ValueError
+            for entry in entries:
+                tag = entry["name"]
+                if not isinstance(tag, str):
+                    raise ValueError
+                version = stable_version(tag[1:]) if tag.startswith("v") else None
+                if version is None:
+                    continue
+                target = entry["commit"]["sha"] if github else entry["target"]["hash"]
+                if not full_sha(target):
+                    raise ValueError
+                if github or entry["target"]["type"] == "commit":
+                    yield version, tag, target
+            link = response.links.get("next", {}).get("url") if github else data.get("next")
+            if link is None:
+                return
+            if github and re.fullmatch(r"/repositories/[0-9]+/tags", urlsplit(link).path):
+                link = urlsplit(link)._replace(path=path).geturl()
+            params["page"] = next_page(response, link)
+            if page_limit and params["page"] > page_limit:
+                raise ProviderError(host, TAG_OPERATION, Failure.TRANSPORT)
+
+    async def version_tags(self, shas):
+        """Return the highest exact version tag for each matched SHA, or raise on incomplete evidence."""
+        host = self.repository.host
         found = {}
         async with api_client(host, TAG_OPERATION, self.settings, self.transport) as client:
             try:
-                for _ in range(TAG_PAGES):
-                    response = await request(client, host, TAG_OPERATION, path, params=params)
-                    data = response.json()
-                    entries = data if github else data["values"]
-                    if not isinstance(entries, list):
-                        raise ValueError
-                    for entry in entries:
-                        tag = entry["name"]
-                        if not isinstance(tag, str):
+                async for version, tag, target in self._stable_tags(client, page_limit=TAG_PAGES):
+                    if target not in shas or (target in found and found[target][0] >= version):
+                        continue
+                    if host == Host.GITHUB:
+                        resolved = await self._github_tag_commit(client, tag)
+                        if resolved is None:
+                            continue
+                        if resolved != target:
                             raise ValueError
-                        version = stable_version(tag[1:]) if tag.startswith("v") else None
-                        if version is None:
-                            continue
-                        target = entry["commit"]["sha"] if github else entry["target"]["hash"]
-                        if not full_sha(target):
-                            raise ValueError
-                        if target not in shas or (target in found and found[target][0] >= version):
-                            continue
-                        if github:
-                            resolved = await self._github_tag_commit(client, tag)
-                            if resolved is None:
-                                continue
-                            if resolved != target:
-                                raise ValueError
-                        elif entry["target"]["type"] != "commit":
-                            continue
-                        found[target] = (version, tag)
-                    link = response.links.get("next", {}).get("url") if github else data.get("next")
-                    if link is None:
-                        return {sha: tag for sha, (_, tag) in found.items()}
-                    if github and re.fullmatch(r"/repositories/[0-9]+/tags", urlsplit(link).path):
-                        link = urlsplit(link)._replace(path=path).geturl()
-                    params["page"] = next_page(response, link)
+                    found[target] = (version, tag)
+                return {sha: tag for sha, (_, tag) in found.items()}
             except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 raise ProviderError(host, TAG_OPERATION, Failure.MALFORMED) from None
-        raise ProviderError(host, TAG_OPERATION, Failure.TRANSPORT)
 
     async def _github_tag_commit(self, client, tag):
         host = self.repository.host
@@ -392,6 +407,30 @@ class GitHub(HostedRepository):
     commit_path = "commit"
     pull_path = "pull"
     number_key = "number"
+
+    async def tag_history(self, offset=0, limit=5):
+        """Sort the entire collection, then verify and date only the visible page."""
+        host = self.repository.host
+        async with api_client(host, TAG_OPERATION, self.settings, self.transport) as client:
+            try:
+                tags = {}
+                async for version, tag, target in self._stable_tags(client):
+                    if tags.setdefault(version, (tag, target)) != (tag, target):
+                        raise ValueError
+                versions = sorted(tags, reverse=True)
+                page = []
+                for version in versions[offset:offset + limit]:
+                    tag, sha = tags[version]
+                    if await self._github_tag_commit(client, tag) != sha:
+                        raise ValueError
+                    commit = (await request(client, host, TAG_OPERATION, f"{self.root}/commits/{sha}")).json()
+                    date = datetime.fromisoformat(commit["commit"]["committer"]["date"])
+                    if commit["sha"] != sha or not date.tzinfo:
+                        raise ValueError
+                    page.append(TagRelease(tag, sha, date.astimezone(UTC)))
+                return page, len(versions)
+            except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+                raise ProviderError(host, TAG_OPERATION, Failure.MALFORMED) from None
 
     async def release_version_passed(self, live):
         """Bind the latest workflow attempt and its successful job to both checked tips."""

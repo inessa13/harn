@@ -10,6 +10,7 @@ from time import time
 
 from docker.errors import APIError, ImageNotFound
 
+from . import release_progress
 from .status import working
 from .verification_profiles import (
     DependencyError, ImageError, build_context, candidate_file, image_key, load_profile,
@@ -200,6 +201,8 @@ async def resolve_image(queue, runtime, check, helper):
                 UPDATE verification_environments SET phase='building', image_key=?, cache='MISS',
                     build_started=coalesce(build_started,?) WHERE run_id=?
             """, (key, time(), check.run_id))
+            if check.rebase:
+                await release_progress.refresh(conn, check.rebase)
         await maintain(queue, runtime, before_build=True)
         if not await queue.active(check):
             return None
@@ -216,4 +219,6 @@ async def resolve_image(queue, runtime, check, helper):
             UPDATE verification_environments SET phase='ready', image_key=?, cache=coalesce(cache,'HIT'),
                 ready=?, image_id=?, size=? WHERE run_id=?
         """, (key, time(), image.id, image.attrs["Size"], check.run_id))
+        if check.rebase:
+            await release_progress.refresh(conn, check.rebase)
     return image.id
