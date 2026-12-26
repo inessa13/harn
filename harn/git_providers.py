@@ -141,10 +141,10 @@ class HostedRepository(ABC):
             target = data["object"]
         raise ValueError
 
-    async def _read(self, path):
+    async def _read(self, path, *, params=None):
         host = self.repository.host
         async with api_client(host, "release inspection", self.settings, self.transport) as client:
-            response = await request(client, host, "release inspection", f"{self.root}/{path}")
+            response = await request(client, host, "release inspection", f"{self.root}/{path}", params=params)
             try:
                 data = response.json()
                 if isinstance(data, dict):
@@ -392,6 +392,31 @@ class GitHub(HostedRepository):
     commit_path = "commit"
     pull_path = "pull"
     number_key = "number"
+
+    async def release_version_passed(self, live):
+        """Bind the latest workflow attempt and its successful job to both checked tips."""
+        pr = live.pr
+        if not live.current_base or pr.repository != self.repository:
+            return False
+        runs = await self._read("actions/workflows/release-version.yml/runs",
+                                params={"event": "pull_request", "head_sha": pr.sha, "per_page": 1})
+        try:
+            run, = runs["workflow_runs"]
+            number, attempt = run["id"], run["run_attempt"]
+            if (type(number) is not int or number <= 0 or type(attempt) is not int or attempt <= 0
+                    or run["event"] != "pull_request" or run["path"] != ".github/workflows/release-version.yml"
+                    or run["head_sha"] != pr.sha or run["status"] != "completed" or run["conclusion"] != "success"
+                    or run["display_title"] != f"Release version {pr.sha} on {live.master}"
+                    or not any(p["number"] == pr.number and p["head"]["sha"] == pr.sha
+                               and p["base"]["ref"] == "master" and p["base"]["sha"] == live.master
+                               for p in run["pull_requests"])):
+                return False
+            result = await self._read(f"actions/runs/{number}/attempts/{attempt}/jobs")
+            job, = (job for job in result["jobs"] if job["name"] == "Check release version")
+            return (job["run_id"] == number and job["run_attempt"] == attempt and job["head_sha"] == pr.sha
+                    and job["status"] == "completed" and job["conclusion"] == "success")
+        except (ValueError, TypeError, KeyError):
+            return False
 
     @property
     def collection(self):

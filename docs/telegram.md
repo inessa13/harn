@@ -45,7 +45,7 @@ The task stays in `NEW` until an allowlisted member selects one of two buttons:
 
 After either mode's latest successful result, choose **Draft specification** to prepare the shared change using the saved conversation and the original repository commits. The action appears once accepted turns finish. Old buttons expire when you send a follow-up or change modes. To return to **Explore** and **Ask** instead, send `/ask`. While accepted turns finish the task shows `LEAVING_CONVERSATION` and does not accept new turns. Implementation still requires review and approval.
 
-Automation is off for new and existing tasks. Turn on `/auto` in a registered task's original topic to queue drafting when Explore finishes without outstanding questions, approve an eligible saved revision, and release eligible published services to staging. It never selects the initial mode, starts a draft from an Ask answer, or acts on a past Explore result. Answer questions normally; eligible work resumes when the workflow clears them. Harn identifies automatic decisions in the topic. Turning automation off prevents new automatic admissions, but does not cancel work already admitted. See [staging release](releases.md#recover-a-task-release) for manual-only decisions.
+Automation is off for new and existing tasks. Turn on `/auto` in a registered task's original topic to queue drafting when Explore finishes without outstanding questions, approve an eligible saved revision, and release eligible published services according to their saved policy. It never selects the initial mode, starts a draft from an Ask answer, or acts on a past Explore result. Answer questions normally; eligible work resumes when the workflow clears them. Harn identifies automatic decisions in the topic. Turning automation off prevents new automatic admissions, but does not cancel work already admitted. See [staging release](releases.md#recover-a-task-release) for manual-only decisions.
 
 When drafting, implementation, rebase or spec repair asks for clarification, send a plain answer in the topic or use Telegram Reply on the current question. If several questions are open, use `answer <id>: <text>` with the identifier on the intended prompt. The first eligible answer continues that question. Replies to retired prompts do not answer new ones.
 
@@ -202,7 +202,9 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 | External and current | Not offered | Test, accept, merge and deploy |
 | External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
 
-For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. A policy that requires a tag gates deployment; standalone Rebase does neither.
+For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. Standalone Rebase does neither.
+
+For [davo-tools](releases.md#release-davo-tools-by-tag), the exact tag completes Release. Check the old and new version and expected tag before confirming. The success message includes **Pull request** and **View tag**. Both `/status` and `/details` show the version, tag and short merge SHA. If the wait expires, choose **Retry tag verification** in `/details` to recheck the saved SHA. The staging commands `/rel` and `/rollback` continue to use deployments only.
 
 A current manual rebase stays on the server throughout verification. harn only records the new verified SHA after the saved tests pass and the Git and PR heads still agree. A replacement PR on the same verified current SHA reuses that check. If any confirmed input changes, review a fresh preview. A failed check preserves the previous verified SHA. If replay conflicts, only **Resolve conflicts and release** confirms continuing to release once the verified update and provider checks pass.
 
@@ -212,7 +214,7 @@ Use `/status` for the count or `/details` for each service's state, PR, commit, 
 
 Select **🚀 Release harn** to review the release.
 
-The preview says whether a rebase is needed and whether the isolated replay found conflicts. **Resolve conflicts and release** starts Codex and confirms continuing all the way through merge and deployment if the tested update and release checks pass. Answer any clarification in the topic; successful resolution does not require another release confirmation. Standalone **Resolve conflicts** still only updates the PR. If the replay cannot be classified safely or confirmed inputs change, resolve the reported blocker and request a fresh preview.
+The preview says whether a rebase is needed and whether the isolated replay found conflicts. **Resolve conflicts and release** starts Codex and confirms continuing through merge and the project’s release checks if the tested update and release checks pass. Answer any clarification in the topic; successful resolution does not require another release confirmation. Standalone **Resolve conflicts** still only updates the PR. If the replay cannot be classified safely or confirmed inputs change, resolve the reported blocker and request a fresh preview.
 
 ```text
 Confirm release

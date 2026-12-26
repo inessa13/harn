@@ -29,6 +29,7 @@ from aiogram.types import (
 from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
+from .release_versioning import tag_completion
 from . import (artifact_runs, decline, release_controls, release_runs, releases, session_usage, spec_repair_runs,
                start_modes, status, task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
@@ -208,6 +209,14 @@ async def handle_command(
                 services = await release_runs.published(conn, task.id)
             if services:
                 reply += "\n" + release_runs.progress(services)
+                for project in services:
+                    plan = project.release_versioning
+                    if tag_completion(plan):
+                        tag_label = "Tag" if project.state == "RELEASED" else "Expected tag"
+                        reply += (f"\n{project.alias} · {project.state} · Version: {plan['version']}"
+                                  f" · {tag_label}: {plan['tag']}")
+                        if project.merge_sha:
+                            reply += f" · Commit: {project.merge_sha[:7]}"
                 if command == "status" and task.state == "IMPLEMENTED":
                     for project in services:
                         if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
@@ -216,12 +225,14 @@ async def handle_command(
                         elif project.state != "RELEASED":
                             progress = {"PENDING": "waiting for release", "FAILED": "release failed; see /details for recovery",
                                         "UNKNOWN": "outcome uncertain; reconcile before retry", "MERGED": "merged; awaiting deployment"}
+                            if tag_completion(project.release_versioning):
+                                progress["MERGED"] = "merged, awaiting the release tag"
                             reply += f"\n{project.alias}: {progress.get(project.state, project.state.lower())}."
                 if command == "details":
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
                         reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number} {p.pr_url}\nVerified commit: {revision[p.sha]}"
-                        if p.candidate:
+                        if p.candidate and not tag_completion(p.release_versioning):
                             reply += f"\nDeployment commit: {revision[p.candidate]}"
                         if p.broken:
                             reply += "\nInconsistent verification history. Contact an operator."

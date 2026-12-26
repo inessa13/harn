@@ -193,3 +193,40 @@ async def test_bitbucket_preview_pages(settings, failure):
         assert requests == [(A, None), (A, "opaque+cursor"), (B, None)]
     elif failure in ("cycle", "host", "filter"):
         assert requests == [(A, None)]
+
+
+@pytest.mark.parametrize("case", [
+    "passed", "missing", "failed", "pending", "old_head", "old_base", "other_pr", "old_attempt", "other_job",
+])
+async def test_version_check_for_pinned_pull(settings, case):
+    remote = Remote(True)
+    settings.github_token = SecretStr("api_secret")
+    run = dict(id=123, run_attempt=2, event="pull_request", path=".github/workflows/release-version.yml",
+               display_title=f"Release version {B} on {A}", head_sha=B, status="completed", conclusion="success",
+               pull_requests=[dict(number=7, head=dict(sha=B), base=dict(ref="master", sha=A))])
+    job = dict(run_id=123, run_attempt=2, head_sha=B, status="completed", conclusion="success", name="Check release version")
+    if case == "failed":
+        job["conclusion"] = "failure"
+    if case == "pending":
+        run["status"] = "queued"
+    if case == "old_head":
+        job["head_sha"] = C
+    if case == "old_base":
+        run["display_title"] = f"Release version {B} on {C}"
+    if case == "other_pr":
+        run["pull_requests"][0]["number"] = 8
+    if case == "old_attempt":
+        job["run_attempt"] = 1
+    if case == "other_job":
+        job["name"] = "Tests"
+
+    def respond(request):
+        if request.url.path.endswith("/workflows/release-version.yml/runs"):
+            assert request.url.params["head_sha"] == B
+            return httpx.Response(200, json=dict(workflow_runs=[] if case == "missing" else [run]))
+        if request.url.path.endswith("/runs/123/attempts/2/jobs"):
+            return httpx.Response(200, json=dict(jobs=[job]))
+        return remote(request)
+
+    api = provider_for(remote.repo, settings, transport=httpx.MockTransport(respond))
+    assert await api.release_version_passed(await api.inspect_pull(7)) == (case == "passed")

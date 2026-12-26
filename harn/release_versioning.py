@@ -1,5 +1,6 @@
 """Trusted repository policies and isolated task-release version preparation."""
 
+import ast
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ from .versions import next_versions, stable_version
 class Version:
     version: str
     tag: str | None = None
+    previous: str | None = None
 
 
 class Policy(Protocol):
@@ -43,7 +45,32 @@ def harn_metadata(project, lock):
     return version, project, lock, entries[0]
 
 
-class HarnPolicy:
+class StablePolicy:
+    completion = "staging"
+
+    def release_version(self, previous, version):
+        return Version(version, f"v{version}", previous if self.completion == "tag" else None)
+
+    def plan(self, path, base, evidence):
+        previous = self.metadata(path, base)[0]
+        patch, minor = next_versions(previous)
+        lines = [line.strip(" -*\t") for line in evidence.splitlines() if line.strip()]
+        maintenance = lines and all(re.match(r"(?:fix|chore|docs|test|refactor|ci|build|style)(?:\([\w.-]+\))?:\s+\S", line, re.I)
+                                    for line in lines)
+        mixed = re.search(r"\b(?:breaking|features?|feat)\b", evidence, re.I)
+        version = patch if maintenance and not mixed else minor
+        return self.release_version(previous, version)
+
+    def merged(self, path, base, merge):
+        previous, version = self.metadata(path, base)[0], self.metadata(path, merge)[0]
+        if previous == version and self.completion == "staging":
+            return None
+        if version not in next_versions(previous):
+            raise Blocked("The proven merge does not contain a supported release version advance.")
+        return self.release_version(previous, version)
+
+
+class HarnPolicy(StablePolicy):
     files = ("pyproject.toml", "uv.lock")
 
     def metadata(self, path, revision=None):
@@ -57,23 +84,6 @@ class HarnPolicy:
         project = tomllib.loads(read("pyproject.toml"))
         lock = tomllib.loads(read("uv.lock"))
         return harn_metadata(project, lock)
-
-    def plan(self, path, base, evidence):
-        patch, minor = next_versions(self.metadata(path, base)[0])
-        lines = [line.strip(" -*\t") for line in evidence.splitlines() if line.strip()]
-        maintenance = lines and all(re.match(r"(?:fix|chore|docs|test|refactor|ci|build|style)(?:\([\w.-]+\))?:\s+\S", line, re.I)
-                                    for line in lines)
-        mixed = re.search(r"\b(?:breaking|features?|feat)\b", evidence, re.I)
-        version = patch if maintenance and not mixed else minor
-        return Version(version, f"v{version}")
-
-    def merged(self, path, base, merge):
-        previous, version = self.metadata(path, base)[0], self.metadata(path, merge)[0]
-        if previous == version:
-            return None
-        if version not in next_versions(previous):
-            raise Blocked("The proven merge does not contain a supported harn version advance.")
-        return Version(version, f"v{version}")
 
     def apply(self, path, version):
         if self.metadata(path)[0] == version.version:
@@ -105,9 +115,83 @@ class HarnPolicy:
             raise ValueError
 
 
+def runtime_version(text):
+    tree = ast.parse(text)
+    writes = [node for node in ast.walk(tree) if isinstance(node, ast.Name)
+              and node.id == "__version__" and not isinstance(node.ctx, ast.Load)]
+    for node in tree.body:
+        if (isinstance(node, ast.Assign) and len(writes) == 1 and node.targets == writes
+                and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)):
+            return node.value.value
+    raise ValueError
+
+
+def replace_version(text, field, previous, version):
+    pattern = rf"""(?m)^[ \t]*{field}[ \t]*=[ \t]*(['"])({re.escape(previous)})\1[ \t]*(?:#.*)?\r?$"""
+    match, = re.finditer(pattern, text)
+    return text[:match.start(2)] + version + text[match.end(2):]
+
+
+class DavoToolsPolicy(StablePolicy):
+    completion = "tag"
+    files = ("pyproject.toml", "uv.lock", "davo/version.py")
+
+    def metadata(self, path, revision=None):
+        def read(name):
+            if not revision:
+                return (path / name).read_bytes().decode()
+            if not local(path, "ls-tree", revision, "--", name).startswith(("100644 ", "100755 ")):
+                raise ValueError
+            result = local(path, "show", f"{revision}:{name}", check=False)
+            result.check_returncode()
+            return result.stdout.decode()
+
+        texts = tuple(map(read, self.files))
+        project = tomllib.loads(texts[0])["project"]
+        packages = tomllib.loads(texts[1])["package"]
+        index, = (i for i, pkg in enumerate(packages)
+                  if pkg["name"] == "davo-tools" and pkg["source"] == {"editable": "."})
+        version = project["version"]
+        if (project["name"] != "davo-tools" or stable_version(version) is None
+                or packages[index]["version"] != version or runtime_version(texts[2]) != version):
+            raise ValueError
+        return version, texts, index
+
+    def updated(self, metadata, version):
+        current, texts, index = metadata
+        if (not stable_version(version.previous) or version.version not in next_versions(version.previous) or version.tag != f"v{version.version}"
+                or current not in (version.previous, version.version)):
+            raise Blocked("The davo-tools version conflicts with the planned bump. Review all three declarations.")
+        if current == version.version:
+            return texts
+        project, lock, runtime = texts
+        section = re.search(r"(?ms)^\[project\][^\n]*\n.*?(?=^\[|\Z)", project)
+        if not section:
+            raise ValueError
+        project = (project[:section.start()] + replace_version(section[0], "version", current, version.version)
+                   + project[section.end():])
+        parts = re.split(r"(?m)(?=^\[\[package\]\])", lock)
+        parts[index + 1] = replace_version(parts[index + 1], "version", current, version.version)
+        return project, "".join(parts), replace_version(runtime, "__version__", current, version.version)
+
+    def apply(self, path, version):
+        metadata = self.metadata(path)
+        updated = self.updated(metadata, version)
+        if updated != metadata[1]:
+            for name, text in zip(self.files, updated, strict=True):
+                (path / name).write_bytes(text.encode())
+
+    def validate(self, path, previous, version):
+        expected = self.updated(self.metadata(path, previous), version)
+        actual, texts, _ = self.metadata(path)
+        if actual != version.version or texts != expected or local(path, "diff", "--summary", previous):
+            raise ValueError
+
+
+DAVO_TOOLS = Repository.parse("https://github.com/inessa13/davo-tools")
 HARN = Repository.parse("https://github.com/inessa13/harn")
 DEFAULTS = {HARN: "harn-v1"}
-POLICIES = {HARN: {"harn-v1": HarnPolicy()}}
+POLICIES = {HARN: {"harn-v1": HarnPolicy()}, DAVO_TOOLS: {"davo-tools-v1": DavoToolsPolicy()}}
 
 
 def resolve(repo, entry):
@@ -124,6 +208,28 @@ def handler(repo, policy) -> Policy:
         return POLICIES[repo][policy]
     except KeyError:
         raise Blocked("The release versioning policy changed. Review a fresh release plan.") from None
+
+
+def tag_url(repository, tag):
+    repo = Repository.parse(repository)
+    return f"https://{repo.host}/{repo.path}/tree/{tag}"
+
+
+def tag_completion(plan):
+    return (plan or {}).get("completion", "staging") == "tag"
+
+
+def validate_completion(repo, plan):
+    if not plan:
+        return
+    backend = POLICIES.get(repo, {}).get(plan["policy"])
+    mode = plan.get("completion", "staging")
+    if mode not in ("staging", "tag") or mode != getattr(backend, "completion", "staging"):
+        raise Blocked("Invalid release completion policy. Review the release plan.")
+    if tag_completion(plan) and (not stable_version(plan.get("previous"))
+                                 or plan.get("version") not in next_versions(plan["previous"])
+                                 or plan.get("tag") != f"v{plan['version']}"):
+        raise Blocked("Invalid release version or expected tag. Review the release plan.")
 
 
 def read_plan(repo, policy, master, evidence, *, merge=None, parent=None, settings=None):
@@ -147,16 +253,21 @@ def read_plan(repo, policy, master, evidence, *, merge=None, parent=None, settin
                     or (result.tag is not None and (not isinstance(result.tag, str) or not result.tag
                         or local(path, "check-ref-format", f"refs/tags/{result.tag}", check=False).returncode))):
                 raise ValueError
-            return {"policy": policy, **asdict(result)}
+            plan = {"policy": policy, **asdict(result)}
+            if result.previous is None:
+                del plan["previous"]
+            if getattr(backend, "completion", "staging") == "tag":
+                plan["completion"] = "tag"
+            return plan
     except WorkspaceError as exc:
         raise Blocked(str(exc)) from None
-    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+    except (KeyError, IndexError, SyntaxError, ValueError, TypeError, OSError, subprocess.SubprocessError):
         raise Blocked("Could not plan a valid release version from the registered repository.") from None
 
 
 def prepare(path, repo, plan, candidate):
     backend = handler(repo, plan["policy"])
-    version = Version(plan["version"], plan["tag"])
+    version = Version(plan["version"], plan["tag"], plan.get("previous"))
     try:
         if local(path, "rev-parse", "HEAD") != candidate or local(path, "status", "--porcelain"):
             raise ValueError
@@ -176,7 +287,7 @@ def prepare(path, repo, plan, candidate):
         local(path, "-c", "user.name=harn", "-c", "user.email=harn@localhost", "commit", "-m",
               f"Prepare release {version.version}")
         return local(path, "rev-parse", "HEAD")
-    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+    except (KeyError, IndexError, SyntaxError, ValueError, TypeError, OSError, subprocess.SubprocessError):
         raise Blocked("The release versioning handler could not produce valid, scoped version changes.") from None
 
 

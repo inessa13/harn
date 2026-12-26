@@ -7,6 +7,7 @@ from . import finalization_runs, rebase_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
 from .revision_labels import label, short
+from .release_versioning import tag_completion, tag_url
 
 
 def service(url):
@@ -148,6 +149,8 @@ async def published(conn, task_id):
         project = await rebase_runs.project(conn, row, batch.implementation_id)
         project.release_evidence = batch.evidence if isinstance(batch.evidence, str) else ""
         project.release_versioning = json.loads(row.release_versioning) if row.release_versioning else None
+        if project.rebase and project.rebase.phase not in ("DONE", "FAILED", "CANCELLED"):
+            project.release_versioning = json.loads(project.rebase.snapshot).get("versioning")
         project.busy = await generation(conn, service(row.repository)) is None
         projects.append(project)
     return projects
@@ -198,6 +201,8 @@ def markup(rows, url=None, spec_url=None, artifact_links=(), *, behind=()):
             continue
         if not p.busy and p.state in ("PENDING", "FAILED"):
             label = "Retry deployment" if p.candidate else "Release"
+            if p.candidate and tag_completion(getattr(p, "release_versioning", None)):
+                label = "Retry tag verification"
             actions = [] if p.candidate or p.merge_sha or p.selection not in behind else [
                 dict(text=f"🔄 Rebase {p.alias}", callback_data=f"rel:b:{p.selection}")]
             buttons.append(actions + [dict(text=f"🚀 {label} {p.alias}", callback_data=f"rel:s:{p.selection}")])
@@ -288,8 +293,12 @@ async def active(store, chat_id, token=None):
 
 
 async def waiting_for_tag(store, row, tag):
-    reason = (f"PR merged at {row.merge_sha}. Waiting for release tag {tag} on that merge. "
-              "Deployment has not started.")
+    reason = f"PR merged at {row.merge_sha}. Waiting for release tag {tag} on that merge."
+    plan = json.loads(row.snapshot).get("versioning")
+    if tag_completion(plan):
+        reason += f" Version: {plan['version']}."
+    else:
+        reason += " Deployment has not started."
     text = f"Task #{row.task_id} · {row.alias}\n{reason}"
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("""
@@ -335,12 +344,25 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                      "DEPLOYING": "🚀 Deployment started"}[state]
             if origin.automation_id:
                 title += " automatically" if state == "RELEASED" else " · Automatic release"
-            text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
-                    f"Commit: {revision or short(row.candidate or info['head'])}\nPull request: {info['url']}")
+            plan = info.get("versioning")
+            tagged = tag_completion(plan)
+            links = []
+            if tagged:
+                text = (f"{title} · {row.alias}\n\nVersion: {plan['version']}\n"
+                        f"{'Tag' if state == 'RELEASED' else 'Expected tag'}: {plan['tag']}\n"
+                        f"Commit: {short(row.merge_sha or info['head'])}")
+                links.append(("Pull request", info["url"]))
+                if state == "RELEASED":
+                    links.append(("View tag", tag_url(info["repository"], plan["tag"])))
+            else:
+                text = (f"{title} · Task #{row.task_id}\nService: {row.alias}\nEnvironment: staging\n"
+                        f"Commit: {revision or short(row.candidate or info['head'])}\nPull request: {info['url']}")
             if state in ("UNKNOWN", "FAILED"):
                 stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
                          "MERGED": "Checking release tag and staging" if (info.get("versioning") or {}).get("tag")
                          else "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
+                if tagged and attempt.phase == "MERGED":
+                    stage = "Checking release tag"
                 text += f"\nPR #{info['number']} · Stage: {stage}"
                 update = (await conn.exec_driver_sql("""
                     SELECT p.snapshot FROM rebases r JOIN release_previews p USING(token)
@@ -353,10 +375,13 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                     text += f"\n{effect} {info['head']}."
                 if attempt.phase in ("CONFIRMED", "MERGING"):
                     text += ("\nMerge outcome uncertain." if state == "UNKNOWN" else "\nNo merge completed.")
-                    text += " Deployment did not start."
+                    if not tagged:
+                        text += " Deployment did not start."
                 else:
                     text += f"\nPR merged at {row.merge_sha}."
-                    if state == "UNKNOWN":
+                    if tagged:
+                        text += " Check the expected tag in /details."
+                    elif state == "UNKNOWN":
                         text += " Deployment outcome uncertain."
                     elif not row.run_id:
                         text += " No deployment started."
@@ -368,7 +393,7 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 text += "\n\n" + progress(services)
             await conn.exec_driver_sql("""
                 INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup) VALUES (?,?,?,?)
-            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url)))
+            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url, artifact_links=links)))
             if state == "RELEASED" and services and all(p.state == "RELEASED" and not p.broken for p in services):
                 await conn.exec_driver_sql("UPDATE tasks SET state='RELEASED' WHERE id=? AND state='IMPLEMENTED'",
                                            (row.task_id,))

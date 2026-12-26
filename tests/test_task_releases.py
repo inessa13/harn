@@ -905,3 +905,77 @@ async def test_missing_topic_release_cleanup_requires_confirmation(store, settin
         assert (await conn.exec_driver_sql("SELECT reply FROM cleanup_receipts")).scalar_one() == (
             "Task #8 cleanup: complete.")
         assert not (await conn.exec_driver_sql("SELECT 1 FROM artifact_jobs")).first()
+
+
+@pytest.mark.parametrize("problem", ["timeout", "conflict", "unavailable", "github"])
+async def test_manual_tag_merge_recovery_and_mixed_cleanup(
+    store, settings, services, db_path, monkeypatch, open_store, problem
+):
+    from unittest.mock import AsyncMock
+    from harn import finalization, finalization_runs
+
+    gh, bb = services
+    gh.merged, gh.tip, gh.configured = True, D, False
+    policy = "davo-tools-v1"
+    monkeypatch.setitem(releases.versioning.POLICIES, gh.repo, {policy: releases.versioning.DavoToolsPolicy()})
+    monkeypatch.setattr(releases, "release_policy", lambda api, repo: policy if repo == gh.repo else None)
+
+    def merged_plan(repo, selected, master, evidence, *, merge, parent, settings):
+        assert (repo, selected, master, merge, parent) == (gh.repo, policy, D, C, A)
+        return dict(policy=policy, completion="tag", previous="1.7.1", version="1.7.2", tag="v1.7.2")
+
+    def target(repo, tag, settings):
+        assert (repo, tag) == (gh.repo, "v1.7.2")
+        if problem == "unavailable":
+            raise releases.WorkspaceError("Offline")
+        return D if problem == "conflict" else None
+
+    monkeypatch.setattr(releases.versioning, "read_plan", merged_plan)
+    monkeypatch.setattr(releases.versioning, "tag_target", target)
+    text = await start(store, settings, gh)
+    assert "Already merged" in text and "staging" not in text
+    if problem == "github":
+        from harn.interfaces import Failure
+        with monkeypatch.context() as offline:
+            offline.setattr(releases, "inspect", AsyncMock(side_effect=ProviderError(
+                gh.repo.host, "PR", Failure.TRANSPORT)))
+            await releases.check_releases(settings, store)
+    else:
+        await releases.check_releases(settings, store)
+    if problem == "timeout":
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE release_attempts SET updated_at=datetime('now','-6 minutes')")
+        await releases.check_releases(settings, store)
+    await store.engine.dispose()
+    store = await open_store()
+    monkeypatch.setattr(releases.versioning, "read_plan", lambda *a, **kw: pytest.fail("Replanned"))
+    monkeypatch.setattr(releases.versioning, "tag_target", lambda *args: C)
+    if problem not in ("unavailable", "github"):
+        await handle_update(event(510, "/details", thread_id=TOPIC), settings, store)
+        with sqlite3.connect(db_path) as db:
+            text, markup = db.execute("SELECT reply,markup FROM processed_updates WHERE update_id=510").fetchone()
+        assert "Retry tag verification" in markup and "v1.7.2" in text
+        await releases.callback(settings, store, replace(actor, update_id=511), "s", str(gh.p.selection))
+    await start(store, settings, bb, 512)
+    await releases.check_releases(settings, store)
+    async with store.engine.connect() as conn:
+        projects = await release_runs.published(conn, 8)
+        assert {p.state for p in projects} == {"RELEASED", "DEPLOYING"}
+        assert release_runs.progress(projects).endswith("1/2")
+        assert (await conn.exec_driver_sql("SELECT kind FROM finalization_steps")).scalars().all() == ["branch"]
+    for i, command in enumerate(("/status", "/details"), 520):
+        await handle_update(event(i, command, thread_id=TOPIC), settings, store)
+        with sqlite3.connect(db_path) as db:
+            reply, = db.execute("SELECT reply FROM processed_updates WHERE update_id=?", (i,)).fetchone()
+        assert "1/2" in reply and "Tag: v1.7.2" in reply and C[:7] in reply
+    await releases.check_releases(settings, store)
+    assert not gh.writes and not gh.workflow_reads and not gh.dispatches and bb.dispatches == [C]
+    async with store.engine.connect() as conn:
+        _, text, markup = await finalization_runs.announcement(conn, 8)
+        assert "RELEASED to staging" not in text and "v1.7.2" in text
+        assert "View tag" in markup and "View deployment" in markup
+    for name in ("clean_branch", "sync_specs", "clean_workspace"):
+        monkeypatch.setattr(finalization, name, AsyncMock(return_value="Done"))
+    for _ in range(4):
+        assert await finalization.finalize_one(settings, store)
+    assert (await store.task(-42, TOPIC)).state == "DONE"

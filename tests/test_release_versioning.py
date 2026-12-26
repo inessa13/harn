@@ -109,3 +109,90 @@ def test_exact_remote_tag_peels_annotated_tags(source, monkeypatch):
     monkeypatch.setattr(Repository, "remote", property(lambda self: str(path / "missing")))
     with pytest.raises(WorkspaceError):
         versioning.tag_target(versioning.HARN, "release/v1")
+
+
+def davo_metadata(path, version="1.7.1"):
+    (path / "davo").mkdir(exist_ok=True)
+    (path / "pyproject.toml").write_text(f'[project]\nname = "davo-tools"\nversion = "{version}"\n')
+    (path / "davo/version.py").write_text(f'__version__ = "{version}"\n\n__all__ = ("__version__",)\n')
+    (path / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "dependency"\nversion = "1.7.1"\n'
+        f'[[package]]\nname = "davo-tools"\nversion = "{version}"\nsource = {{ editable = "." }}\n'
+    )
+
+
+@pytest.fixture
+def davo(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-b", "master")
+    davo_metadata(tmp_path)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-m", "Base")
+    monkeypatch.setattr(Repository, "remote", property(lambda self: str(tmp_path)))
+    return tmp_path, git(tmp_path, "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("evidence,expected", [
+    ("fix: Handle a missing value", "1.7.2"), ("chore: Clean up", "1.7.2"),
+    ("feat: Add export", "1.8.0"), ("fix!: Remove API", "1.8.0"),
+    ("fix: Correct a check\nfeat: New format", "1.8.0"), ("", "1.8.0"),
+])
+def test_davo_release(davo, evidence, expected):
+    path, base = davo
+    repo = versioning.DAVO_TOOLS
+    config = {"release_versioning": "davo-tools-v1"}
+    assert versioning.resolve(repo, {}) is None
+    with pytest.raises(Blocked):
+        versioning.resolve(Repository.parse("https://github.com/other/davo-tools"), config)
+    policy = versioning.resolve(repo, config)
+    plan = versioning.read_plan(repo, policy, base, evidence)
+    assert plan == dict(policy=policy, previous="1.7.1", version=expected, tag=f"v{expected}", completion="tag")
+    versioning.validate_completion(repo, plan)
+    with pytest.raises(Blocked):
+        versioning.validate_completion(versioning.HARN, plan)
+    with pytest.raises(Blocked):
+        versioning.validate_completion(repo, dict(plan, tag=None))
+    commit = versioning.prepare(path, repo, plan, base)
+    assert git(path, "rev-parse", "HEAD^") == base
+    assert git(path, "diff", "--name-only", base, commit).splitlines() == sorted(versioning.DavoToolsPolicy.files)
+    assert 'name = "dependency"\nversion = "1.7.1"' in (path / "uv.lock").read_text()
+    assert versioning.prepare(path, repo, plan, commit) == commit
+    assert versioning.read_plan(repo, policy, commit, "", parent=base, merge=commit) == plan
+    with pytest.raises(Blocked, match="Master changed"):
+        versioning.read_plan(repo, policy, base, evidence)
+
+
+@pytest.mark.parametrize("case", ["duplicate", "runtime", "conflict", "dependency", "extra", "nonliteral", "missing"])
+def test_davo_refuses_unsafe_preparation(davo, monkeypatch, case):
+    path, base = davo
+    repo = versioning.DAVO_TOOLS
+    plan = versioning.read_plan(repo, "davo-tools-v1", base, "fix: Fix it")
+    runtime = path / "davo/version.py"
+    lock = path / "uv.lock"
+    if case == "duplicate":
+        lock.write_text(lock.read_text() + '[[package]]\nname="davo-tools"\nversion="1.7.1"\nsource={editable="."}\n')
+    elif case == "runtime":
+        runtime.write_text('__version__ = "1.7.2"\n')
+    elif case == "nonliteral":
+        runtime.write_text('__version__ = open("executed", "w")\n')
+    elif case == "missing":
+        runtime.unlink()
+    elif case == "conflict":
+        davo_metadata(path, "1.8.0")
+    else:
+        backend = versioning.handler(repo, plan["policy"])
+        apply = backend.apply
+
+        def unsafe(path, version):
+            apply(path, version)
+            if case == "dependency":
+                lock.write_text(lock.read_text().replace("1.7.1", "9.0.0"))
+            else:
+                (path / "extra").write_text("unexpected")
+
+        monkeypatch.setattr(backend, "apply", unsafe)
+    git(path, "commit", "--allow-empty", "-am", "Candidate")
+    candidate = git(path, "rev-parse", "HEAD")
+    with pytest.raises(Blocked):
+        versioning.prepare(path, repo, plan, candidate)
+    assert not (path / "executed").exists()
+    assert git(path, "rev-parse", "HEAD") == candidate
