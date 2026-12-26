@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_agent, rebase_git
+from . import rebase_agent, rebase_git, release_progress
 from . import rebase_runs as journal
 from . import release_runs as releases
 from . import task_releases as release
@@ -77,8 +77,9 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
             """,
                 (row.token, row.task_id, row.alias),
             )
-        else:
-            await releases.free(conn, row.token)
+            await release_progress.refresh(conn, row.token)
+            return
+        await releases.free(conn, row.token)
         services = await releases.published(conn, row.task_id)
         info = json.loads(row.snapshot)
         message = f"Rebase · {phase}\nPR #{info['number']} {info['url']}\nPrevious head: {row.head}"
@@ -190,11 +191,12 @@ async def prepare(settings, store, row):
     if plan:
         async with store.engine.connect() as conn:
             notice = (await conn.exec_driver_sql("""
-                SELECT e.message_id,e.next_attempt_at FROM release_previews p
-                LEFT JOIN release_events e ON e.event_key='auto-release:'||p.token
+                SELECT t.plan_sent,e.next_attempt_at FROM release_previews p
+                LEFT JOIN release_tracks t USING(token)
+                LEFT JOIN release_progress e ON e.task_id=p.task_id
                 WHERE p.token=? AND p.automation_id IS NOT NULL
             """, (row.token,))).first()
-        if notice and not notice.message_id:
+        if notice and not notice.plan_sent:
             if notice.next_attempt_at is None:
                 raise Blocked("The automatic version plan could not be delivered to the task topic.")
             return
@@ -242,6 +244,9 @@ async def prepare(settings, store, row):
     if context:
         await asyncio.to_thread(rebase_git.prepare_context, settings.workspace_root, row.token, context, files)
     elif plan:
+        if not data["current"]:
+            async with store.engine.begin() as conn:
+                await release_progress.refresh(conn, row.token, preparing=True)
         path = rebase_git.directory(settings.workspace_root, row.token) / "checkout"
         candidate = await asyncio.to_thread(versioning.prepare, path, Repository.parse(p.repository), plan, candidate)
     async with store.engine.begin() as conn:
@@ -285,7 +290,8 @@ async def send(settings, store, row):
             if unchanged:
                 await journal.move(conn, row, "UPDATED", confirmed=1, remote_tip=source, pr_tip=source)
                 return
-            if not await journal.move(conn, row, "PUSHING"):
+            pushing = await journal.move(conn, row, "PUSHING")
+            if not pushing:
                 return
         try:
             await asyncio.to_thread(
@@ -298,12 +304,7 @@ async def send(settings, store, row):
             )
         except PushRejected as exc:
             async with store.engine.begin() as conn:
-                await conn.exec_driver_sql(
-                    """
-                    UPDATE rebases SET phase='INTERRUPTED',reason=? WHERE token=? AND phase='PUSHING'
-                """,
-                    (str(exc), row.token),
-                )
+                await journal.move(conn, pushing, "INTERRUPTED", reason=str(exc))
         except Exception:
             # The server might have received the update. Only the reader below can advance.
             pass

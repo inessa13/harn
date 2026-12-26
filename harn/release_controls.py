@@ -159,14 +159,14 @@ async def restore(conn, click, preview, markup):
     return None
 
 
-async def finish(conn, click, text, markup=None):
+async def finish(conn, click, text, markup=None, *, notify=True):
     changed = await conn.exec_driver_sql("""
         UPDATE release_clicks SET pending=0 WHERE update_id=? AND pending=1
     """, (click.update_id,))
     if changed.rowcount:
         await conn.exec_driver_sql("""
-            UPDATE processed_updates SET reply=?,markup=?,next_attempt_at=0 WHERE update_id=?
-        """, (text, markup, click.update_id))
+            UPDATE processed_updates SET reply=?,markup=?,next_attempt_at=? WHERE update_id=?
+        """, (text, markup, 0 if notify else None, click.update_id))
 
 
 async def refuse(conn, click, reason, stage=None):

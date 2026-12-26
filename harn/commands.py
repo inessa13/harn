@@ -15,8 +15,8 @@ class Command(NamedTuple):
 COMMANDS = [
     Command(command="help", description="List available commands"),
     Command(command="repos", description="List repository aliases and settings"),
-    Command(command="status", description="Show task state in its topic or orchestrator status in General"),
-    Command(command="details", description="Show this topic's task details"),
+    Command(command="status", description="Show task and release progress or orchestrator status in General"),
+    Command(command="details", description="Show task details, release timings, checks and recovery actions"),
     Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
     Command(command="usage", description="Show task totals and Codex sessions, or service usage in General"),
@@ -26,8 +26,8 @@ COMMANDS = [
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
     Command(command="auto", description="Toggle automatic progression for this task"),
-    Command(command="rel", description="List staging releases or show a project's history"),
-    Command(command="rollback", description="Request a rollback to a successful staging release"),
+    Command(command="rel", description="Show active releases, Git tags and staging history"),
+    Command(command="rollback", description="Roll back a staging project to a successful deployment"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "api: Verify the API response"

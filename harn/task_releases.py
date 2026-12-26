@@ -432,7 +432,7 @@ async def callback(settings, store, message, action, key, *, click=None):
                 else:
                     markup = confirmation(token, action == "b", data)
                 if click:
-                    await controls.finish(conn, click, text, markup)
+                    await controls.finish(conn, click, text, markup, notify=markup is not None)
                 else:
                     await conn.exec_driver_sql("""
                         INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,markup) VALUES(?,?,?,?,?)
@@ -481,7 +481,7 @@ async def callback(settings, store, message, action, key, *, click=None):
                         and restore_version == await journal.generation(conn, journal.service(restore_project.repository))):
                     actions = journal.markup([restore_project], behind={restore_project.selection} if behind else set())
                     markup = await controls.restore(conn, click, preview, actions)
-                await controls.finish(conn, click, text, markup)
+                await controls.finish(conn, click, text, markup, notify=action == "x" or operation == "Rebase")
             return text
     except OperationalError:
         raise
@@ -718,8 +718,27 @@ async def auto_admit(settings, store, task, project, grant):
         if current.attempt_id != project.attempt_id or current.rebase != project.rebase:
             return
         if current.busy or version is None:
-            await auto_event(conn, task_id, f"auto-busy:{task_id}:{alias}",
-                             f"{alias}: a service operation is active or unresolved. Review /details or contact an operator.")
+            owner = (await conn.exec_driver_sql("""
+                SELECT p.task_id,p.alias,r.phase,a.state,b.state AS rollback
+                FROM service_claims c LEFT JOIN release_previews p ON p.token=c.owner
+                LEFT JOIN rebases r ON r.token=c.owner LEFT JOIN release_attempts a ON a.token=c.owner
+                LEFT JOIN rollbacks b ON b.token=c.owner WHERE c.service=? AND c.owner IS NOT NULL
+            """, (journal.service(current.repository),))).first()
+            if not owner:
+                return
+            if owner.state == "UNKNOWN" or owner.phase == "UNKNOWN" or owner.rollback == "unknown":
+                conflict = "The previous outcome is unknown. Ask an operator to reconcile it."
+            elif owner.rollback:
+                conflict = "A rollback is active. Wait for it to finish."
+            elif (owner.task_id, owner.alias) == (task_id, alias) and (
+                    owner.phase and owner.phase not in ("FAILED", "DONE", "CANCELLED")
+                    or owner.state in ("MERGING", "MERGED", "DEPLOYING")):
+                return
+            elif owner.task_id and owner.task_id != task_id:
+                conflict = f"Task #{owner.task_id} is using this project. Wait for it to finish."
+            else:
+                conflict = "A service operation is unresolved. Ask an operator to reconcile it."
+            await auto_event(conn, task_id, f"auto-busy:{task_id}:{alias}", f"{alias}: {conflict}")
             return
         bound = ("task_id", "repository", "source", "sha", "approval", "pr_number", "pr_url", "implementation")
         if (any(getattr(current, field) != getattr(project, field) for field in bound)
@@ -730,11 +749,7 @@ async def auto_admit(settings, store, task, project, grant):
             return
         scope = SimpleNamespace(chat_id=task.chat_id, thread_id=task.thread_id, user_id=grant.user_id)
         token = await journal.save_preview(conn, scope, current, version, data, automation_id=grant.id)
-        if await journal.consume_locked(conn, scope, token, True):
-            mode = "tag" if versioning.tag_completion(data.get("versioning")) else "staging"
-            await auto_event(conn, task_id, f"auto-release:{token}",
-                             f"{alias}: {mode} release admitted automatically. {version_status(data)} "
-                             "Follow progress here or in /details.")
+        await journal.consume_locked(conn, scope, token, True)
 
 
 async def check_automation(settings, store):

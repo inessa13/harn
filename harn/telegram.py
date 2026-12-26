@@ -30,7 +30,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
 from .release_versioning import tag_completion
-from . import (artifact_runs, decline, release_controls, release_runs, releases, session_usage, spec_repair_runs,
+from . import (artifact_runs, decline, release_controls, release_progress, release_runs, releases, session_usage, spec_repair_runs,
                start_modes, status, task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
@@ -42,7 +42,7 @@ from .commands import (
 from .config import Settings
 from .delivery import dispatch
 from .display_state import display
-from .interfaces import Delivery, ProviderError
+from .interfaces import Blocked, Delivery, ProviderError
 from .intake import IncomingMessage, InvalidRequest, TaskRequest, has_repos_header
 from .review import card, read_button, reader, shorten
 from .revisions import RevisionError, binding
@@ -95,7 +95,7 @@ async def handle_command(
         catalog = await asyncio.to_thread(load_catalog, settings)
         try:
             text, markup = await releases.browse(settings, store, incoming, catalog, command, arguments)
-        except ProviderError as exc:
+        except (Blocked, ProviderError) as exc:
             text, markup = str(exc), None
         await store.queue_reply(incoming, text, markup=markup)
         return
@@ -207,27 +207,28 @@ async def handle_command(
         if task and task.state in {"IMPLEMENTED", "RELEASED", "CLEANING_UP", "DONE"}:
             async with store.engine.connect() as conn:
                 services = await release_runs.published(conn, task.id)
+                progress = await release_progress.load(conn, task.id)
             if services:
-                reply += "\n" + release_runs.progress(services)
-                for project in services:
-                    plan = project.release_versioning
-                    if tag_completion(plan):
-                        tag_label = "Tag" if project.state == "RELEASED" else "Expected tag"
-                        reply += (f"\n{project.alias} · {project.state} · Version: {plan['version']}"
-                                  f" · {tag_label}: {plan['tag']}")
-                        if project.merge_sha:
-                            reply += f" · Commit: {project.merge_sha[:7]}"
-                if command == "status" and task.state == "IMPLEMENTED":
-                    for project in services:
-                        if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
-                            extra = " · awaiting an answer" if project.rebase.phase == "WAITING" else ""
-                            reply += f"\n{project.alias}: rebase {project.rebase.phase.lower()}{extra}."
-                        elif project.state != "RELEASED":
-                            progress = {"PENDING": "waiting for release", "FAILED": "release failed; see /details for recovery",
-                                        "UNKNOWN": "outcome uncertain; reconcile before retry", "MERGED": "merged; awaiting deployment"}
-                            if tag_completion(project.release_versioning):
-                                progress["MERGED"] = "merged, awaiting the release tag"
-                            reply += f"\n{project.alias}: {progress.get(project.state, project.state.lower())}."
+                links = []
+                if progress:
+                    if command == "status":
+                        reply = progress.status(task.auto_enabled)
+                        if task.progress:
+                            reply += "\n" + task.progress
+                    else:
+                        reply += "\n\n" + progress.render(details=True)
+                        links = [(b["text"], b["url"]) for row in progress.buttons() for b in row]
+                else:
+                    reply += "\n" + release_runs.progress(services)
+                    if command == "status":
+                        for project in services:
+                            if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
+                                current = ("Answer the rebase question" if project.rebase.phase == "WAITING"
+                                           else "Rebasing changes")
+                            else:
+                                current = {"PENDING": "waiting for release", "RELEASED": "released",
+                                           "FAILED": "release failed. See /details"}.get(project.state, "See /details")
+                            reply += f"\n{project.alias}: {current}."
                 if command == "details":
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
@@ -243,7 +244,10 @@ async def handle_command(
                                 reply += f"\nSelected PR: #{info['number']} {info['url']}"
                             if "external_head" in info:
                                 reply += f"\nBranch updated outside harn: {revision[info['external_head']]}"
-                            reply += f"\nRebase: {r.phase} · master {revision[r.master]}"
+                            if not info.get("current"):
+                                reply += f"\nRebase: {r.phase} · master {revision[r.master]}"
+                            else:
+                                reply += f"\nBase: master {revision[r.master]}"
                             if r.candidate and not r.confirmed:
                                 reply += f"\nCandidate: {revision[r.candidate]}"
                             if r.checked:
@@ -262,7 +266,7 @@ async def handle_command(
                         if p.reason:
                             reply += f"\n{p.reason}"
                     markup = release_runs.markup(services if task.state == "IMPLEMENTED" else [],
-                                                 spec_url=task.spec_url, artifact_links=task.artifact_links or ())
+                                                 spec_url=task.spec_url, artifact_links=[*(task.artifact_links or ()), *links])
             if command == "details":
                 async with store.engine.connect() as conn:
                     _, controls = await spec_repair_runs.describe(conn, task.id, markup)
@@ -317,7 +321,7 @@ async def handle_release_click(client, settings, store, incoming, query):
     if action == "r":
         try:
             response = await releases.reveal(settings, store, incoming, query.data, click)
-        except (ProviderError, CatalogUnavailable, ValueError):
+        except (Blocked, ProviderError, CatalogUnavailable, ValueError):
             response = "Release history is unavailable. Reopen the project history."
         if response:
             await store.queue_reply(incoming, response)
@@ -568,7 +572,7 @@ class TelegramNotifier:
         bot, store = self.bot, self.store
         text = reply.text if reply.literal else display_commits(reply.text)
         try:
-            if reply.source == "release_cleanup" and reply.reply_to is not None:
+            if reply.source in {"release_cleanup", "release_progress"} and reply.reply_to is not None:
                 keyboard = InlineKeyboardMarkup.model_validate_json(reply.markup) if reply.markup else None
                 try:
                     await bot.edit_message_text(chat_id=reply.chat_id, message_id=reply.reply_to, text=text,
@@ -576,7 +580,7 @@ class TelegramNotifier:
                 except TelegramBadRequest as exc:
                     reason = exc.message.lower().removeprefix("bad request: ").strip()
                     if reason == "message to edit not found":
-                        await store.replace_cleanup_message(reply)
+                        await store.replace_announcement(reply)
                         return Delivery(retry_after=0)
                     if not reason.startswith("message is not modified"):
                         raise

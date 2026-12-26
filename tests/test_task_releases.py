@@ -293,7 +293,9 @@ async def test_external_versioned_release_checks_exact_tag_after_restart(
         assert tag in reason and C in reason
     else:
         with sqlite3.connect(db_path) as db:
-            notice, = db.execute("SELECT reply FROM release_events WHERE event_key LIKE 'tag-wait:%'").fetchone()
+            assert not db.execute("SELECT 1 FROM release_events WHERE event_key LIKE 'tag-wait:%'").fetchone()
+            notice, = db.execute("SELECT reason FROM release_attempts").fetchone()
+            assert db.execute("SELECT stage FROM release_tracks").fetchone() == ("tag",)
         assert tag in notice and "Deployment has not started" in notice
     await store.engine.dispose()
     store = await open_store()
@@ -776,20 +778,20 @@ async def test_outbox_restart(store, settings, services, bot, open_store):
     await start(store, settings, gh)
     await releases.check_releases(settings, store)
     await releases.check_releases(settings, store)
-    while (await store.next_reply(0)).source != "release":
+    while (await store.next_reply(0)).source != "release_progress":
         assert await deliver_one(bot, store)
     bot.send_message.side_effect = TelegramNetworkError(method=SendMessage(chat_id=-42, text=""), message="offline")
     await deliver_one(bot, store)
     store = await open_store()
     bot.send_message.side_effect = None
     async with store.engine.begin() as conn:
-        await conn.exec_driver_sql("UPDATE release_events SET next_attempt_at=0")
-    for label in ("Deployment started", "Released"):
-        assert await deliver_one(bot, store)
-        sent = bot.send_message.await_args.kwargs
-        assert sent["message_thread_id"] == TOPIC and sent["chat_id"] == -42
-        assert label in sent["text"] and sent["reply_markup"].inline_keyboard[0][0].text == "View deployment"
-    assert "1/2" in sent["text"] and [b.text for b in sent["reply_markup"].inline_keyboard[1]] == ["🚀 Release ui"]
+        await conn.exec_driver_sql("UPDATE release_progress SET retry_at=0")
+    assert await deliver_one(bot, store)
+    sent = bot.send_message.await_args.kwargs
+    assert sent["message_thread_id"] == TOPIC and sent["chat_id"] == -42
+    assert "Released" in sent["text"] and "1/2" in sent["text"]
+    assert "View deployment" in [button.text for button in sent["reply_markup"].inline_keyboard[0]]
+    assert "Open /details" in sent["text"]
     assert gh.dispatches == [C] and len(gh.writes) == 1
 
 
@@ -967,7 +969,8 @@ async def test_manual_tag_merge_recovery_and_mixed_cleanup(
         await handle_update(event(i, command, thread_id=TOPIC), settings, store)
         with sqlite3.connect(db_path) as db:
             reply, = db.execute("SELECT reply FROM processed_updates WHERE update_id=?", (i,)).fetchone()
-        assert "1/2" in reply and "Tag: v1.7.2" in reply and C[:7] in reply
+        assert "1/2" in reply and "v1.7.2" in reply and C[:7] in reply
+        assert "Deploying to staging" in reply
     await releases.check_releases(settings, store)
     assert not gh.writes and not gh.workflow_reads and not gh.dispatches and bb.dispatches == [C]
     async with store.engine.connect() as conn:

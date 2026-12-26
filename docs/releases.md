@@ -52,7 +52,7 @@ After the davo-tools workflow is on master and this harn version is running, ena
 
 Use a merge commit. After a proven manual or automated merge, harn waits up to five minutes for the exact tag on that SHA. Inspect the original merged PR workflow if the tag is missing. Restore access or rerun the original tagging job, then choose **Retry tag verification** in `/details`. Harn reads the saved merge and tag without another merge or bump. Never move an existing conflicting tag.
 
-A match marks the project RELEASED and schedules branch cleanup. Shared cleanup waits for proof from every changed project. A task with davo-tools released and harn deploying stays at 1/2. The staging history and rollback commands remain independent. To disable this policy, pause new releases, finish pending attempts and remove the catalog setting. Keep tags and journal records.
+A match marks the project RELEASED and schedules branch cleanup. Shared cleanup waits for proof from every changed project. A task with davo-tools released and harn deploying stays at 1/2. The registered completion policy selects GitHub tag history for `/rel davo-tools` and disables rollback, including previously issued controls. Other projects retain staging history and rollback. To disable this policy, pause new releases, finish pending attempts and remove the catalog setting. Keep tags and journal records.
 
 ## Deploy harn
 

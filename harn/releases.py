@@ -8,10 +8,11 @@ from secrets import token_hex
 from aiogram.types import InlineKeyboardButton as Button
 from aiogram.types import InlineKeyboardMarkup
 
-from . import rebases, rollback_runs, task_releases
+from . import rebases, release_progress, release_versioning, rollback_runs, task_releases
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .commands import available_aliases
 from .deployments import Deployments, current
+from .git_providers import GitHub
 from .git_urls import Repository
 from .interfaces import Blocked, Failure, ProviderError
 from .revision_labels import label, labels, short
@@ -38,19 +39,59 @@ def describe(release, active, revision=None):
     return f"{icon} {revision or short(release.sha)} · {when}{suffix}"
 
 
-async def summary(alias, entry, settings):
+def uses_tags(repo, entry):
+    policy = release_versioning.resolve(repo, entry)
+    return bool(policy and getattr(release_versioning.handler(repo, policy), "completion", "staging") == "tag")
+
+
+def no_rollback(alias):
+    return f"{alias} uses Git tag releases.\nRollback is unavailable for this project."
+
+
+async def summary(alias, entry, settings, operations):
+    operation = ""
     try:
         repo = Repository.parse(project_url(entry))
-        api = Deployments(repo, settings)
-        history = await api.history(limit=1)
-        active = current(history)
-        status = (describe(active, active, await label(settings, repo, active.sha)) if active
-                  else ("No successful deployments" if history else UNCONFIGURED))
+        operation = operations.get((alias, repo), "")
+        if uses_tags(repo, entry):
+            entries, _ = await GitHub(repo, settings).tag_history(limit=1)
+            latest = f"🟢 {entries[0].tag} · {short(entries[0].sha)}" if entries else "No stable releases"
+            status = f"Git tags\n{latest}"
+        else:
+            history = await Deployments(repo, settings).history(limit=1)
+            active = current(history)
+            status = (f"Staging\n{describe(active, active, await label(settings, repo, active.sha))}" if active
+                      else ("No successful deployments" if history else UNCONFIGURED))
     except ValueError:
         status = UNCONFIGURED
-    except ProviderError as exc:
+    except (ProviderError, Blocked) as exc:
         status = str(exc)
-    return f"{alias} · {status}"
+    return f"{alias} · {status}" + (f"\n{operation}" if operation else "")
+
+
+def navigation(key, number, more, actions=None):
+    row = list(actions or ())
+    if number > 1:
+        row.append(Button(text="Previous", callback_data=f"rel:p:{key}:{number - 1}"))
+    if more:
+        row.append(Button(text="Next", callback_data=f"rel:p:{key}:{number + 1}"))
+    return ([row] if row else []) + [[Button(text="Cancel", callback_data=f"rel:h:{token_hex(16)}")]]
+
+
+async def tag_page(alias, repo, number, settings):
+    end = number * PAGE_SIZE
+    entries, total = await GitHub(repo, settings).tag_history(end - PAGE_SIZE, PAGE_SIZE)
+    if not entries:
+        return ("No releases on this page." if total else "No stable Git tag releases."), None
+    lines = [f"📦 {alias} · Git tags\nUTC · Page {number}"]
+    buttons = []
+    for index, entry in enumerate(entries):
+        latest = number == 1 and index == 0
+        lines.append(f"{'🟢' if latest else '✅'} {entry.tag} · {short(entry.sha)}"
+                     f"{' · Latest' if latest else ''}\n   {entry.date:%b %d, %H:%M}")
+        buttons.append([Button(text=f"View {entry.tag}", url=release_versioning.tag_url(repo.url, entry.tag))])
+    buttons.extend(navigation(project_key(alias, repo.url), number, total > end))
+    return "\n\n".join(lines), keyboard(buttons)
 
 
 def page_key(history, entries):
@@ -95,13 +136,8 @@ async def page(alias, repo, history, number, settings=None):
         revision = (prefixes[entry.sha] if revision == prefix else
                     revision.removesuffix(f" ({prefix})") + f" ({prefixes[entry.sha]})")
         lines.append(describe(entry, active, revision) + (f"\n   {title}" if title else ""))
-    navigation = [Button(text="Rollback", callback_data=f"rel:r:{key}:{number}:{page_key(history, entries)}")]
-    if number > 1:
-        navigation.append(Button(text="Previous", callback_data=f"rel:p:{key}:{number - 1}"))
-    if len(history) > end:
-        navigation.append(Button(text="Next", callback_data=f"rel:p:{key}:{number + 1}"))
-    buttons.append(navigation)
-    buttons.append([Button(text="Cancel", callback_data=f"rel:h:{token_hex(16)}")])
+    rollback = Button(text="Rollback", callback_data=f"rel:r:{key}:{number}:{page_key(history, entries)}")
+    buttons.extend(navigation(key, number, len(history) > end, [rollback]))
     return "\n\n".join(lines), keyboard(buttons)
 
 
@@ -113,6 +149,8 @@ async def reveal(settings, store, message, data, saved):
     if alias is None:
         return RESTRICTED
     repo = Repository.parse(project_url(allowed[alias]))
+    if uses_tags(repo, allowed[alias]):
+        return no_rollback(alias)
     end = int(number) * PAGE_SIZE
     history = await Deployments(repo, settings).history(limit=end + 1)
     entries = history[end - PAGE_SIZE:end]
@@ -187,9 +225,10 @@ async def browse(settings, store, message, catalog, command, args):
             return RESTRICTED, None
         catalog = available
     if command == "rel" and not args:
-        lines = await asyncio.gather(*(summary(alias, catalog[alias], settings)
+        operations = await release_progress.operations(store, message)
+        lines = await asyncio.gather(*(summary(alias, catalog[alias], settings, operations)
                                        for alias in available_aliases(catalog)))
-        return "\n".join(["Latest staging releases · UTC", *lines, *missing]), None
+        return "\n\n".join(["📦 Latest releases · UTC", *lines, *missing]), None
     arg = args[1] if len(args) == 2 else ""
     if command == "rel":
         if len(args) > 2 or (arg and not re.fullmatch("[1-9][0-9]{0,6}", arg)):
@@ -205,11 +244,18 @@ async def browse(settings, store, message, catalog, command, args):
         repo = Repository.parse(url)
     except ValueError:
         return UNCONFIGURED, None
-    api = Deployments(repo, settings)
+    tagged = uses_tags(repo, catalog[alias])
     if command == "rel":
-        history = await api.history(limit=number * PAGE_SIZE + 1)
-        return await page(alias, repo, history, number, settings) if history else (UNCONFIGURED, None)
-    history = await api.history(prefix=arg.lower())
+        if tagged:
+            text, markup = await tag_page(alias, repo, number, settings)
+        else:
+            history = await Deployments(repo, settings).history(limit=number * PAGE_SIZE + 1)
+            text, markup = await page(alias, repo, history, number, settings) if history else (UNCONFIGURED, None)
+        operation = (await release_progress.operations(store, message)).get((alias, repo))
+        return (f"{text}\n\n{operation}" if operation else text), markup
+    if tagged:
+        return no_rollback(alias), None
+    history = await Deployments(repo, settings).history(prefix=arg.lower())
     if not history:
         return UNCONFIGURED, None
     return await propose(store, message, alias, repo, history, arg.lower(), settings)
@@ -221,8 +267,11 @@ async def decide(settings, store, message, token, confirm):
         return UNAVAILABLE
     if not confirm:
         return "Rollback cancelled." if await rollback_runs.claim(store, token, "cancelled") else UNAVAILABLE
-    catalog = await asyncio.to_thread(load_catalog, settings)
+    catalog = await asyncio.to_thread(load_catalog, settings, fresh=True)
     valid = project_url(catalog.get(row.alias, {})) == row.url
+    if valid and uses_tags(Repository.parse(row.url), catalog[row.alias]):
+        await rollback_runs.claim(store, token, "stale")
+        return no_rollback(row.alias)
     if valid:
         revision = await label(settings, row.url, row.target)
         api = Deployments(Repository.parse(row.url), settings)

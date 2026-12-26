@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import verification_images
+from . import release_progress, verification_images
 from .revision_labels import project_labels, short
 
 
@@ -245,9 +245,12 @@ class VerificationQueue:
                     UPDATE verification_environments SET phase='testing' WHERE run_id=? AND phase='ready'
                 """, (check.run_id,))
             if check.rebase:
-                return bool((await conn.exec_driver_sql("""
+                changed = await conn.exec_driver_sql("""
                     UPDATE rebase_checks SET state='launched' WHERE run_id=? AND token=? AND sha=? AND state='reserved'
-                """, (check.run_id, check.rebase, check.sha))).rowcount)
+                """, (check.run_id, check.rebase, check.sha))
+                if changed.rowcount:
+                    await release_progress.refresh(conn, check.rebase)
+                return bool(changed.rowcount)
             changed = await conn.exec_driver_sql("""
                 UPDATE verification_runs SET state = 'launched' WHERE run_id = ? AND state = 'reserved'
                   AND implementation_id = ? AND alias = ? AND sha = ?
@@ -287,6 +290,7 @@ class VerificationQueue:
                     UPDATE rebases SET phase=?,reason=?,updated=unixepoch()
                     WHERE token=? AND candidate=? AND phase='VERIFYING'
                 """, ("INTERRUPTED" if kind else "VERIFIED", reason, check.rebase, check.sha))
+                await release_progress.refresh(conn, check.rebase)
                 return
             current = await pending(conn)
             if current != check or check.state not in ("reserved", "launched"):

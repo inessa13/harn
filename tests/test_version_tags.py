@@ -70,3 +70,42 @@ async def test_failed_page_is_not_verified_absence(settings, github):
     with pytest.raises(ProviderError) as error:
         await adapter.version_tags({A})
     assert error.value.kind == Failure.TRANSPORT
+
+
+@pytest.mark.parametrize("problem", [None, "moved", "wrong-commit", "offline"])
+async def test_history_peels_only_visible_stable_tags_and_checks_commit_dates(settings, problem):
+    settings.github_token = SecretStr("test")
+    repo = Repository.parse("https://github.com/inessa13/davo-tools")
+    root = "/repos/inessa13/davo-tools"
+    refs = []
+
+    def respond(req):
+        path = req.url.path.removeprefix(root)
+        if path == "/tags":
+            if req.url.params.get("page") == "2":
+                return httpx.Response(200, json=[{"name": "v1.10.0", "commit": {"sha": A}}])
+            link = 'https://api.github.com/repositories/123/tags?per_page=100&page=2'
+            names = ["1.9.3", "v20.0.0-rc1", "test", "v01.2.3", "v1.9.0", "v1.8.0"]
+            return httpx.Response(200, json=[{"name": tag, "commit": {"sha": B}} for tag in names],
+                                  headers={"Link": f'<{link}>; rel="next"'})
+        if path.startswith("/git/ref/tags/"):
+            name = path.rsplit("/", 1)[1]
+            refs.append(name)
+            target = dict(type="tag", sha=C) if name == "v1.10.0" else dict(type="commit", sha=B)
+            return httpx.Response(200, json=dict(ref=f"refs/tags/{name}", object=target))
+        if path == f"/git/tags/{C}":
+            return httpx.Response(200, json=dict(sha=C, object=dict(type="commit", sha=B if problem == "moved" else A)))
+        assert path in (f"/commits/{A}", f"/commits/{B}")
+        if problem == "offline":
+            return httpx.Response(503)
+        return httpx.Response(200, json=dict(sha=C if problem == "wrong-commit" else path.split("/")[-1],
+                                             commit=dict(committer=dict(date="2026-12-26T22:22:00+03:00"))))
+
+    adapter = provider_for(repo, settings, transport=httpx.MockTransport(respond))
+    if problem:
+        with pytest.raises(ProviderError):
+            await adapter.tag_history()
+        return
+    entries, total = await adapter.tag_history(limit=2)
+    assert refs == ["v1.10.0", "v1.9.0"] and total == 3
+    assert [(item.tag, item.sha, item.date.hour) for item in entries] == [("v1.10.0", A, 19), ("v1.9.0", B, 19)]
