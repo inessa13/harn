@@ -22,13 +22,12 @@ def api_client(host: Host, operation: str, settings: Settings | None,
                     headers={"Accept": "application/vnd.github+json", "Authorization": f"Bearer {token}"},
                 )
         elif host == Host.BITBUCKET:
-            email = settings.bitbucket_email.get_secret_value().strip()
             token = settings.bitbucket_api_token.get_secret_value().strip()
-            if email and token and ":" not in email:
+            if token and token.isascii() and token.isprintable() and " " not in token:
                 return httpx.AsyncClient(
                     base_url="https://api.bitbucket.org", transport=transport, trust_env=False,
                     timeout=httpx.Timeout(30, connect=5), follow_redirects=False,
-                    auth=httpx.BasicAuth(email, token),
+                    headers={"Authorization": f"Bearer {token}"},
                 )
     raise ProviderError(host, operation, Failure.CREDENTIALS)
 

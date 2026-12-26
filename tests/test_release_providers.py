@@ -48,7 +48,7 @@ class Remote:
         if self.github:
             assert req.headers["authorization"] == ("Bearer git_secret" if req.method == "PUT" else "Bearer api_secret")
         else:
-            assert req.headers["authorization"].startswith("Basic ")
+            assert req.headers["authorization"] == "Bearer another_secret"
         if req.method != "GET":
             self.writes.append(req)
             assert path.endswith("/7/merge")
@@ -76,7 +76,6 @@ def remote(request, settings, tmp_path):
     settings.github_git_token_path = tmp_path / "credential"
     settings.github_git_token_path.write_text("git_secret\n")
     settings.github_token = SecretStr("api_secret")
-    settings.bitbucket_email = SecretStr("test@example.org")
     settings.bitbucket_api_token = SecretStr("another_secret")
     r.provider = provider_for(r.repo, settings, transport=httpx.MockTransport(r))
     return r
@@ -182,7 +181,6 @@ async def test_bitbucket_preview_pages(settings, failure):
             link = link.copy_set_param("include", C)
         return httpx.Response(200, json=dict(values=[dict(hash=A)], next=str(link)))
 
-    settings.bitbucket_email = SecretStr("test@example.org")
     settings.bitbucket_api_token = SecretStr("api_secret")
     api = provider_for(Remote(False).repo, settings, transport=httpx.MockTransport(respond))
     if failure == "ancestry":

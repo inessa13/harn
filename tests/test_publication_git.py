@@ -13,6 +13,7 @@ from harn.inspect_checkouts import inspect_checkout
 from harn.publication_git import PublicationGit
 from harn.verification_checkout import prepare
 from tests.fixtures import GIT_URLS
+from tests.https_git import bitbucket_endpoint
 from tests.test_publication import Remotes, verified
 from tests.test_recording import TOPIC, commit, git, remote
 
@@ -29,15 +30,15 @@ class LocalInspection(PublicationGit):
 
 
 @pytest.mark.parametrize("problem", [
-    "origin", "transport", "pushurl", "rewrite", "branch", "dirty", "hidden", "untracked", "diverged", "moved", "missing", "extra",
+    "origin", "other_slug", "pushurl", "rewrite", "branch", "dirty", "hidden", "untracked", "diverged", "moved", "missing", "extra",
 ])
 async def test_preflight_unchanged_last_repo(problem, settings, store, tmp_path):
     root = await verified(settings, store, tmp_path, ("api",))
     repo = root / "repos/ui"
     if problem == "origin":
         git(repo, "remote", "set-url", "origin", "https://github.com/team/wrong")
-    elif problem == "transport":
-        git(repo, "remote", "set-url", "origin", "https://bitbucket.org/example/ui")
+    elif problem == "other_slug":
+        git(repo, "remote", "set-url", "origin", "https://bitbucket.org/example/other")
     elif problem == "hidden":
         git(repo, "update-index", "--assume-unchanged", "report")
         (repo / "report").write_text("dirty")
@@ -75,8 +76,8 @@ async def test_preflight_unchanged_last_repo(problem, settings, store, tmp_path)
 def local_remotes(tmp_path, monkeypatch):
     repos = {}
     for i, (alias, url) in enumerate(GIT_URLS.items()):
-        bare = tmp_path / (alias + ".git")
-        bare.mkdir()
+        bare = tmp_path / "example" / (alias + ".git")
+        bare.mkdir(parents=True)
         git(bare, "init", "--bare")
         monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", f"url.{bare.as_uri()}.insteadOf")
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", Repository.parse(url).remote)
@@ -209,12 +210,13 @@ async def test_mixed_repair_and_publication(settings, store, tmp_path, db_path, 
 
     providers = partial(provider_for, settings=settings, transport=httpx.MockTransport(respond))
     publisher = LocalInspection(settings)
-    await publish_one(PublicationQueue(store.engine, providers), publisher, providers)
-    assert (await store.task(-42, TOPIC)).state == "FAILED" and posts == ["api"]
-    store = await open_store()
-    blocked = False
-    await retry(store, settings, 500)
-    await publish_one(PublicationQueue(store.engine, providers), publisher, providers)
+    with bitbucket_endpoint(tmp_path, monkeypatch, "offline"):
+        await publish_one(PublicationQueue(store.engine, providers), publisher, providers)
+        assert (await store.task(-42, TOPIC)).state == "FAILED" and posts == ["api"]
+        store = await open_store()
+        blocked = False
+        await retry(store, settings, 500)
+        await publish_one(PublicationQueue(store.engine, providers), publisher, providers)
     assert posts == ["api", "ui"] and (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     while await deliver_one(bot, store):
         pass

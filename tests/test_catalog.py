@@ -195,8 +195,8 @@ async def test_intake_and_preparation_refresh_independently(remote, settings, st
     publish(remote, "".join(entry + verification for entry in entries))
     checkout = preparation.prepare_checkout
 
-    def prepare_checkout(root, alias, base, branch):
-        checkout(root, alias, base, branch)
+    def prepare_checkout(root, alias, base, branch, settings):
+        checkout(root, alias, base, branch, settings)
         if alias == "api":
             publish(remote, entries[0])
 

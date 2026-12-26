@@ -49,10 +49,10 @@ async def read_specs(repo, head):
     return files
 
 
-async def fetch(url, branch):
+async def fetch(url, branch, settings):
     try:
         with TemporaryDirectory(prefix="harn-draft-meta-") as directory:
-            repo = RecordingRepository(Path(directory), 0, url, {})
+            repo = RecordingRepository(Path(directory), 0, url, {}, settings)
             await repo.initialize()
             branch = branch or await repo.default_branch()
             ref = f"refs/heads/{branch}"
@@ -75,7 +75,7 @@ async def pinned(queue, run_id):
             raise DraftError("The saved canonical snapshot is no longer available.")
         return Base(row.meta_url, row.meta_branch, row.meta_sha,
                     {path: value.encode() for path, value in json.loads(row.meta_files).items()})
-    base = await fetch(str(queue.settings.meta_repo_url), queue.settings.meta_repo_branch.strip())
+    base = await fetch(str(queue.settings.meta_repo_url), queue.settings.meta_repo_branch.strip(), queue.settings)
     # Commit before creating the worker. Keep the bytes until cleanup so recovery
     # does not depend on a branch still advertising the same commit.
     async with queue.engine.begin() as conn:

@@ -20,8 +20,8 @@ from .revisions import RevisionError, approved_files
 
 
 async def branch_tip(repo, ref):
-    result = await repo.git("ls-remote", "--refs", "--", repo.remote, ref,
-                            failure="Could not read the product task ref. Check Git access.")
+    result = await repo.remote_git("ls-remote", ("--refs",), ref,
+                                   failure="Could not read the product task ref. Check Git access.")
     if not result:
         return None
     sha, _, observed = result.decode("ascii").strip().partition("\t")
@@ -44,7 +44,7 @@ async def clean_branch(settings, task_id, project):
     ref = f"refs/heads/{project.source}"
     with TemporaryDirectory(prefix="harn-branch-cleanup-") as directory:
         root = Path(directory)
-        repo = RecordingRepository(root, task_id, project.repository, {})
+        repo = RecordingRepository(root, task_id, project.repository, {}, settings)
         await repo.initialize()
         tip = await branch_tip(repo, ref)
         if tip is None:
@@ -53,13 +53,13 @@ async def clean_branch(settings, task_id, project):
             raise Blocked("The product task ref moved from its verified merged head; it was not removed.")
         try:
             default = await repo.default_branch()
-        except RecordingError:
-            raise RecordingError("Could not resolve the product repository's default branch.") from None
+        except RecordingError as exc:
+            raise RecordingError(f"Could not resolve the product repository's default branch. {exc}") from None
         if default == project.source:
             raise Blocked("The product task ref is the repository's default branch; it was not removed.")
         failure = None
         try:
-            await asyncio.to_thread(push_verified, root, identity, ":" + ref, settings.github_git_token_path,
+            await asyncio.to_thread(push_verified, root, identity, ":" + ref, settings,
                                     lease=(task_id, project.sha), delete=True)
         except WorkspaceError as exc:
             failure = exc
@@ -80,7 +80,7 @@ async def recording_for(engine, task_id, binding):
     return recording
 
 
-async def sync_specs(engine, row, binding):
+async def sync_specs(settings, engine, row, binding):
     recording = await recording_for(engine, row.task_id, binding)
     files = approved_files(recording.archive, recording.sha256)
 
@@ -89,7 +89,7 @@ async def sync_specs(engine, row, binding):
             await finalization_runs.checkpoint(conn, row, parent, candidate)
 
     with TemporaryDirectory(prefix="harn-meta-finalization-") as directory:
-        repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files)
+        repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files, settings)
         await repo.initialize()
         archive = Archive(repo, row.task_id, binding["stamp"], recording.commit_sha)
         try:
@@ -145,7 +145,7 @@ async def repair_one(settings, engine):
             raise Blocked("The approved recording changed; restart cleanup against the saved branch.")
         files = approved_files(recording.archive, recording.sha256)
         with TemporaryDirectory(prefix="harn-meta-repair-") as directory:
-            repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files)
+            repo = RecordingRepository(Path(directory), row.task_id, recording.repo_url, files, settings)
             await repo.initialize()
             archive = Archive(repo, row.task_id, binding["stamp"], recording.commit_sha)
             if row.state == "preparing":
@@ -236,7 +236,7 @@ async def finalize_one(settings, store):
         if row.kind == "branch":
             detail = await clean_branch(settings, row.task_id, SimpleNamespace(**binding))
         elif row.kind == "spec":
-            detail = await sync_specs(engine, row, binding)
+            detail = await sync_specs(settings, engine, row, binding)
         else:
             detail = await clean_workspace(settings, engine, row.task_id)
     except SyncRejected as exc:

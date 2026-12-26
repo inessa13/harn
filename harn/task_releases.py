@@ -114,8 +114,8 @@ async def prove(api, live, master=None):
 async def source_tip(api, source):
     try:
         return (await asyncio.to_thread(api.resolve_branch, source)).sha
-    except WorkspaceError:
-        raise Blocked(f"Cannot confirm {source} through Git. Check remote access.") from None
+    except WorkspaceError as exc:
+        raise Blocked(f"Cannot confirm {source} through Git. {exc}") from None
 
 
 async def rebase_needed(settings, project):
@@ -132,10 +132,10 @@ async def rebase_needed(settings, project):
         return False
 
 
-def classify(repository, task, head, master):
+def classify(repository, task, head, master, settings):
     with TemporaryDirectory(prefix="harn-release-preview-") as directory:
         row = SimpleNamespace(task_id=task, head=head, master=master, token=uuid4().hex)
-        _, context = rebase_git.replay(Path(directory), row, Repository.parse(repository), ())
+        _, context = rebase_git.replay(Path(directory), row, Repository.parse(repository), (), settings=settings)
         return context["digest"] if context else "clean"
 
 
@@ -191,7 +191,7 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             current = await api.ancestor(live.master, pr.sha)
         if policy:
             plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master,
-                                           getattr(project, "release_evidence", ""))
+                                           getattr(project, "release_evidence", ""), settings=settings)
         if not standalone:
             if current and not external and not waiting and (not policy or prepared):
                 if not live.current_base:
@@ -215,7 +215,7 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             plan = saved
         elif policy:
             plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, "",
-                                           merge=live.merge, parent=parent) or {"policy": policy}
+                                           merge=live.merge, parent=parent, settings=settings) or {"policy": policy}
         action = "retry" if project.candidate else "manual"
         candidate = project.candidate or (live.merge if plan and plan.get("tag") else live.master)
         if project.candidate and (project.merge_sha != live.merge
@@ -245,7 +245,7 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
         if preview and not current:
             try:
                 snapshot["replay"] = await asyncio.to_thread(classify, project.repository, project.task_id, pr.sha,
-                                                              live.master)
+                                                              live.master, settings)
             except (Blocked, WorkspaceError, OSError, subprocess.SubprocessError):
                 snapshot["replay"] = "unavailable"
     return snapshot, api, live
@@ -563,7 +563,7 @@ async def resume(settings, store, row):
         raise Blocked(STALE)
     if automatic and not tag and live.master != row.candidate:
         raise Blocked("Master changed after the merge. Review the deployment plan manually.")
-    if tag and not await tag_ready(store, row, repo, tag):
+    if tag and not await tag_ready(store, row, repo, tag, settings):
         return
     revision = await label(settings, data["repository"], row.candidate)
     expected = data
@@ -587,13 +587,15 @@ async def resume(settings, store, row):
         await journal.advance(store, intent, "DEPLOYING", run=run, revision=revision)
 
 
-async def tag_ready(store, row, repo, tag):
+async def tag_ready(store, row, repo, tag, settings):
     if not full_sha(row.merge_sha) or row.candidate != row.merge_sha:
         raise Blocked("The expected release tag is not bound to the proven merge.")
     evidence = "not visible"
     try:
-        target = await asyncio.to_thread(versioning.tag_target, repo, tag)
-    except (WorkspaceError, OSError, subprocess.SubprocessError, ValueError):
+        target = await asyncio.to_thread(versioning.tag_target, repo, tag, settings)
+    except WorkspaceError as exc:
+        evidence = f"unverifiable ({exc})"
+    except (OSError, subprocess.SubprocessError, ValueError):
         evidence = "unverifiable"
     else:
         if target == row.merge_sha:

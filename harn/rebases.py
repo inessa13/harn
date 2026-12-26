@@ -224,7 +224,8 @@ async def prepare(settings, store, row):
         candidate = None
     else:
         candidate, context = await asyncio.to_thread(
-            rebase_git.replay, settings.workspace_root, row, Repository.parse(p.repository), solutions, source_sha=source
+            rebase_git.replay, settings.workspace_root, row, Repository.parse(p.repository), solutions,
+            source_sha=source, settings=settings,
         )
         if (candidate == source) != data["current"]:
             raise Blocked("Git ancestry differs from the confirmed preview.")
@@ -292,7 +293,7 @@ async def send(settings, store, row):
                 bare,
                 Repository.parse(p.repository),
                 f"{row.candidate}:refs/heads/ai/task-{row.task_id}",
-                settings.github_git_token_path,
+                settings,
                 lease=(row.task_id, source),
             )
         except PushRejected as exc:
@@ -416,7 +417,9 @@ async def drive(settings, store, row):
             reason = release.diagnostic(exc)
             if isinstance(exc, RevisionError):
                 reason = "Cannot verify the approved specification. Check the saved revision."
-            elif isinstance(exc, (WorkspaceError, OSError, subprocess.SubprocessError)):
+            elif isinstance(exc, WorkspaceError):
+                reason = str(exc)
+            elif isinstance(exc, (OSError, subprocess.SubprocessError)):
                 reason = "Rebase inputs unavailable. Check Git access and the workspace."
             await stop(store, row, reason + " Review /details for a fresh attempt.")
 

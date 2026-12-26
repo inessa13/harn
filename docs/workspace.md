@@ -34,20 +34,25 @@ harn selects the provider separately for each project and for the meta-repositor
 | `https://github.com/example/api` | GitHub `example/api` | `https://github.com/example/api/commit/<sha>` |
 | `git@ssh.bitbucket.org:example/ui.git` | Bitbucket Cloud `example/ui` | `https://bitbucket.org/example/ui/commits/<sha>` |
 
-A retry compares identities and reuses the saved branch and SHA even if the remote default has changed. Recording uses the meta-repository's link after confirming the remote tree. Preparation and recording use Git without PR API credentials.
+A retry compares identities and reuses the saved branch and SHA even if the remote default has changed. Recording uses the meta-repository's link after confirming the remote tree.
 
 An omitted or blank `target_branch` selects the branch advertised as the remote's default. A registered alias must still identify the original repository. Keep credentials out of repository URLs. For private GitHub reads, use an SSH URL or configure an external credential helper inside the service. The [GitHub HTTPS publication token](staging.md#github-https-publication) is used for verified task branch pushes and the confirmed PR merge PUT. Catalog reads, clones, branch lookups and specification recording continue to use the service's existing Git access.
 
-For Bitbucket Cloud, harn opens HTTPS repository URLs over SSH for both catalog reads and task preparation. For example, it opens `https://bitbucket.org/davo/personal_site` as `git@ssh.bitbucket.org:davo/personal_site.git`. The key at `HARN_SSH_KEY_PATH` needs read access to each repository. The file at `HARN_SSH_KNOWN_HOSTS_PATH` must contain a verified host key for `ssh.bitbucket.org` (port 22). When upgrading, check the entry for that exact hostname against the published fingerprints. [Bitbucket Cloud SSH host keys](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)
+With `HARN_BITBUCKET_API_TOKEN`, harn uses HTTPS for every Bitbucket Git operation. For example, both `git@ssh.bitbucket.org:davo/ws2.git` and `https://bitbucket.org/davo/ws2` use `https://bitbucket.org/davo/ws2.git`. Existing SSH origins can stay in place. harn checks the registered repository identity and rejects rewritten or divergent push URLs before publication. No SQLite or catalog edit is needed.
 
-To check access to the project's target branch from the running service, use its SSH URL.
+With the token blank, Bitbucket Git uses SSH and REST is unavailable. Provide `HARN_SSH_KEY_PATH` and `HARN_SSH_KNOWN_HOSTS_PATH` with a verified key for `ssh.bitbucket.org` on port 22. [Bitbucket Cloud SSH host keys](https://support.atlassian.com/bitbucket-cloud/docs/configure-ssh-and-two-step-verification/)
+
+To check the transport and default branch from the running orchestrator, use harn's credential selection.
 
 ```sh
-docker compose exec -T harn git ls-remote --exit-code \
-  git@ssh.bitbucket.org:davo/personal_site.git refs/heads/develop
+docker compose exec -T harn python - <<'PYTHON'
+from harn.config import Settings
+from harn.workspace import resolve_branch
+print(resolve_branch("https://bitbucket.org/davo/personal_site", "", Settings()))
+PYTHON
 ```
 
-For example, a failure for alias `ui` can report `git ls-remote (SSH) git@ssh.bitbucket.org:example/ui.git HEAD. Check the project path and read access for the service's SSH identity.` Bitbucket can give the same response for a wrong path and for missing read access. Even when the meta-repository is readable, check the named project's path and permissions. The service log, topic notice and `/details` carry the same reason.
+For a failed preparation, the service log, topic notice and `/details` identify the affected alias and reason. Check the token and repository permissions for authentication failures. Check both the path and access for missing or inaccessible repositories. A missing branch after a successful lookup and a network failure require different fixes. Rejected tokens never trigger an SSH retry.
 
 ## Recover a failed preparation
 

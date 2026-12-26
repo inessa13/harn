@@ -1,27 +1,21 @@
 """Exercise Git's HTTPS client and credential protocol without contacting GitHub."""
 
-import base64
-import os
-import shutil
-import ssl
 import subprocess
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlsplit
 
 import pytest
 from pydantic import ValidationError
 
-from harn import git_transport, github_credential
+from harn import git_credential, git_transport
 from harn.config import Settings, settings_error_message
 from harn.git_transport import WorkspaceError, push_verified
 from harn.git_urls import Repository
+from tests.https_git import https_git
 from tests.test_publication import Remotes, verified
 from tests.test_publication_git import LocalInspection
 from tests.test_recording import TOPIC, commit, git
 from tests.test_verification import retry
-
 
 TOKEN = "github_pat_fakeGitSecret"
 API = "github_pat_fakeApiSecret"
@@ -57,64 +51,16 @@ def test_helper_refuses_unrelated_requests(tmp_path, operation, url):
     secret.write_text(TOKEN)
     parsed = urlsplit(url)
     request = f"protocol={parsed.scheme}\nhost={parsed.netloc}\npath={parsed.path.lstrip('/')}\n\n"
-    result = subprocess.run([sys.executable, "-I", github_credential.__file__, secret, "example/api.git", operation],
+    result = subprocess.run([sys.executable, "-I", git_credential.__file__, secret, "github.com", "example/api.git", operation],
                             input=request, text=True, capture_output=True, check=True)
     assert not result.stdout and not result.stderr and secret.read_text() == TOKEN
 
 
 @pytest.fixture
 def github(tmp_path, monkeypatch):
-    if not shutil.which("openssl"):
-        pytest.skip("requires openssl to issue a local test certificate")
     remote = tmp_path / "example/api.git"
     remote.mkdir(parents=True)
     git(remote, "init", "--bare")
-    cert, key = tmp_path / "cert", tmp_path / "key"
-    subprocess.run(["openssl", "req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-                    "-subj", "/CN=github.com", "-addext", "subjectAltName=DNS:github.com",
-                    "-keyout", key, "-out", cert], capture_output=True, check=True)
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(cert, key)
-    expected = "Basic " + base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_CONNECT(self):
-            # Terminate the test tunnel locally so Git sees the exact production hostname.
-            assert self.path == "github.com:443"
-            self.send_response_only(200)
-            self.end_headers()
-            with context.wrap_socket(self.connection, server_side=True) as tls:
-                Handler(tls, self.client_address, self.server)
-
-        def do_GET(self):
-            url = urlsplit(self.path)
-            auth = self.headers.get("Authorization")
-            requests.append((url.path, auth == expected))
-            if auth != expected:
-                self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Basic realm="GitHub"')
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            elif self.server.status != 200:
-                self.send_response(self.server.status)
-                self.send_header("Location", "https://github.com/other/api.git/info/refs")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-            else:
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-                response = subprocess.check_output(["git", "http-backend"], input=body, env={
-                    "PATH": os.defpath, "GIT_PROJECT_ROOT": str(tmp_path), "GIT_HTTP_EXPORT_ALL": "1",
-                    "PATH_INFO": url.path, "QUERY_STRING": url.query, "REQUEST_METHOD": self.command,
-                    "CONTENT_TYPE": self.headers.get("Content-Type", ""), "REMOTE_USER": "tester",
-                })
-                self.send_response_only(200)
-                self.send_header("Content-Length", str(len(response.split(b"\r\n\r\n", 1)[1])))
-                self.flush_headers()
-                self.wfile.write(response)
-
-        do_POST = do_GET
-
     original = git_transport._run_git
 
     def local_push(*args, cwd=None, env=None):
@@ -134,16 +80,9 @@ def github(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_KEY_0", "credential.helper")
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", f"!touch {tmp_path}/leak")
     monkeypatch.setattr(git_transport, "_run_git", local_push)
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        server.status = 200
-        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-        thread.start()
-        try:
-            yield remote, server, requests
-        finally:
-            server.shutdown()
-            thread.join()
-            assert not (tmp_path / "leak").exists()
+    with https_git(tmp_path, "github.com", "x-access-token", TOKEN) as (server, cert, requests):
+        yield remote, server, requests
+    assert not (tmp_path / "leak").exists()
 
 
 @pytest.mark.parametrize("case, message", [
@@ -151,7 +90,7 @@ def github(tmp_path, monkeypatch):
     ("invalid", "authentication failed"), ("forbidden", "write permissions"),
     ("redirect", "push failed"), ("rejected", "push rejected"),
 ])
-def test_github_https_push(tmp_path, github, case, message, caplog, capsys):
+def test_github_https_push(tmp_path, github, case, message, caplog, capsys, settings):
     remote, server, requests = github
     source = tmp_path / "source"
     source.mkdir()
@@ -161,6 +100,7 @@ def test_github_https_push(tmp_path, github, case, message, caplog, capsys):
     bare = tmp_path / "trusted"
     git(source, "clone", "--bare", ".", str(bare))
     secret = tmp_path / "Git token's file"
+    settings.github_git_token_path = secret
     if case != "missing":
         secret.write_text({"invalid": "expired", "malformed": "first\nsecond"}.get(case, TOKEN) + "\n")
     server.status = {"forbidden": 403, "redirect": 302}.get(case, 200)
@@ -170,19 +110,19 @@ def test_github_https_push(tmp_path, github, case, message, caplog, capsys):
         hook.chmod(0o755)
     if message:
         with pytest.raises(WorkspaceError, match=message) as error:
-            push_verified(bare, REPO, f"{sha}:{REF}", secret)
+            push_verified(bare, REPO, f"{sha}:{REF}", settings)
         assert TOKEN not in str(error.value) and API not in str(error.value)
         assert not git(remote, "branch")
     else:
-        push_verified(bare, REPO, f"{sha}:{REF}", secret, dry_run=True)
+        push_verified(bare, REPO, f"{sha}:{REF}", settings, dry_run=True)
         assert not git(remote, "branch")
-        push_verified(bare, REPO, f"{sha}:{REF}", secret)
+        push_verified(bare, REPO, f"{sha}:{REF}", settings)
         assert git(remote, "show-ref").decode().strip() == f"{sha} {REF}"
         git(source, "switch", "--orphan", "rebased")
         commit(source, "report", b"verified rewrite")
         candidate = git(source, "rev-parse", "HEAD").decode().strip()
         git(bare, "fetch", str(source), candidate)
-        push_verified(bare, REPO, f"{candidate}:{REF}", secret, lease=(8, sha))
+        push_verified(bare, REPO, f"{candidate}:{REF}", settings, lease=(8, sha))
         assert git(remote, "show-ref").decode().strip() == f"{candidate} {REF}"
         assert ("/example/api.git/git-receive-pack", True) in requests
     assert requests and all(path.startswith("/example/api.git/") for path, _ in requests)
@@ -195,7 +135,7 @@ def test_github_https_push(tmp_path, github, case, message, caplog, capsys):
     ("git@github.com:example/api.git", True),
     ("https://bitbucket.org/example/api", True),
 ])
-def test_other_transports_keep_service_config(monkeypatch, tmp_path, url, configured):
+def test_other_transports_keep_service_config(monkeypatch, tmp_path, url, configured, settings):
     repo = Repository.parse(url)
     monkeypatch.setenv("HARN_GITHUB_TOKEN", API)
     monkeypatch.setenv("GIT_SSH_COMMAND", "custom-ssh")
@@ -209,7 +149,8 @@ def test_other_transports_keep_service_config(monkeypatch, tmp_path, url, config
         assert API not in repr((args, env))
 
     monkeypatch.setattr(git_transport, "_run_git", capture)
-    push_verified(tmp_path, repo, f"HEAD:{REF}", tmp_path / "missing" if configured else None)
+    settings.github_git_token_path = tmp_path / "missing" if configured else None
+    push_verified(tmp_path, repo, f"HEAD:{REF}", settings)
 
 
 @pytest.mark.asyncio

@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Protocol
 
-from .git_transport import WorkspaceError, git, git_environment
+from .git_transport import WorkspaceError, git_access, remote_git
 from .git_urls import Repository
 from .interfaces import Blocked, full_sha
 from .rebase_git import local
@@ -126,7 +126,7 @@ def handler(repo, policy) -> Policy:
         raise Blocked("The release versioning policy changed. Review a fresh release plan.") from None
 
 
-def read_plan(repo, policy, master, evidence, *, merge=None, parent=None):
+def read_plan(repo, policy, master, evidence, *, merge=None, parent=None, settings=None):
     if not all(full_sha(sha) for sha in (master, merge, parent) if sha is not None):
         raise Blocked("Invalid release version inputs.")
     backend = handler(repo, policy)
@@ -135,8 +135,8 @@ def read_plan(repo, policy, master, evidence, *, merge=None, parent=None):
             path = Path(directory)
             local(path, "init", "--bare", "--template=", "--object-format=" + ("sha1" if len(master) == 40 else "sha256"))
             depth = () if merge else ("--depth=1",)
-            git("fetch", *depth, "--no-tags", "--no-recurse-submodules", "--", repo.remote,
-                "refs/heads/master", cwd=path, failure="Could not read master for version planning.")
+            remote_git(repo, settings, "fetch", (*depth, "--no-tags", "--no-recurse-submodules"),
+                       "refs/heads/master", cwd=path, failure="Could not read master for version planning.")
             if local(path, "rev-parse", "FETCH_HEAD") != master:
                 raise Blocked("Master changed while planning the release version. Review a fresh preview.")
             result = backend.merged(path, parent, merge) if merge else backend.plan(path, master, evidence)
@@ -148,7 +148,9 @@ def read_plan(repo, policy, master, evidence, *, merge=None, parent=None):
                         or local(path, "check-ref-format", f"refs/tags/{result.tag}", check=False).returncode))):
                 raise ValueError
             return {"policy": policy, **asdict(result)}
-    except (KeyError, ValueError, TypeError, OSError, WorkspaceError, subprocess.SubprocessError):
+    except WorkspaceError as exc:
+        raise Blocked(str(exc)) from None
+    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
         raise Blocked("Could not plan a valid release version from the registered repository.") from None
 
 
@@ -178,11 +180,13 @@ def prepare(path, repo, plan, candidate):
         raise Blocked("The release versioning handler could not produce valid, scoped version changes.") from None
 
 
-def tag_target(repo, tag):
+def tag_target(repo, tag, settings=None):
     ref = f"refs/tags/{tag}"
     peeled = f"{ref}^{{}}"
-    result = subprocess.run(["git", "ls-remote", "--exit-code", "--", repo.remote, ref, peeled],
-                            env=git_environment(), timeout=10, text=True, capture_output=True)
+    with git_access(repo, settings) as access, TemporaryDirectory() as directory:
+        result = subprocess.run(["git", *access.options, "ls-remote", "--exit-code", "--", access.url, ref, peeled],
+                                env=access.env, cwd=directory if access.options else None, timeout=10,
+                                text=True, errors="replace", capture_output=True, check=False)
     if result.returncode == 2 and not result.stdout:
         return None
     refs = {}
@@ -195,4 +199,5 @@ def tag_target(repo, tag):
         else:
             if ref in refs:
                 return refs.get(peeled, refs[ref])
-    raise WorkspaceError("Cannot verify the exact release tag through Git.")
+    reason = access.failure("ls-remote", result.stderr.encode(), "Cannot verify the exact release tag through Git.")
+    raise WorkspaceError(reason)

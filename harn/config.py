@@ -99,7 +99,7 @@ _SETTING_HINTS = {
     "github_token": "Set the GitHub API token or leave it empty.",
     "github_git_token_path": "Set the absolute path to the GitHub Git token file or leave it empty.",
     "bitbucket_email": "Set the Atlassian account email or leave it empty.",
-    "bitbucket_api_token": "Set the Bitbucket PR token or leave it empty.",
+    "bitbucket_api_token": "Set the Bitbucket Git and API token or leave it empty.",
     "bot_token": "Set the Telegram bot token from @BotFather in .env.",
     "chat_id": "Set the forum group's negative numeric chat ID in .env.",
     "meta_repo_url": "Set the meta-repository's HTTPS or SSH URL in .env.",

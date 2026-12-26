@@ -129,7 +129,7 @@ async def test_preparation_and_restart(settings, store, db_path, tmp_path, monke
     cloning = threading.Event()
     registered = threading.Event()
 
-    def interrupted(root, alias, base, branch):
+    def interrupted(root, alias, base, branch, settings):
         assert state(db_path)[0] == (1, "PREPARING", 1)
         with sqlite3.connect(db_path) as db:
             assert db.execute("SELECT branch, sha FROM project_bases WHERE alias=?", (alias,)).fetchone() == (
@@ -143,7 +143,7 @@ async def test_preparation_and_restart(settings, store, db_path, tmp_path, monke
             cloning.set()
             assert registered.wait(5)
             raise asyncio.CancelledError
-        clone(root, alias, base, branch)
+        clone(root, alias, base, branch, settings)
 
     with patch.object(preparation, "prepare_checkout", interrupted):
         worker = asyncio.create_task(prepare_one(settings, store))
@@ -202,8 +202,8 @@ async def test_retry_refreshes_existing_checkouts(settings, store, open_store, p
 
     checkout = preparation.prepare_checkout
 
-    def advance_catalog(root, alias, base, branch):
-        checkout(root, alias, base, branch)
+    def advance_catalog(root, alias, base, branch, settings):
+        checkout(root, alias, base, branch, settings)
         if alias == "api":
             projects["ui"]["verification_command"] = "newer command"
             publish_catalog()
@@ -418,8 +418,8 @@ async def test_failure_notification_and_inspection(settings, store, bot, open_st
     await deliver_one(bot, store)
     resolve = preparation.resolve_branch
 
-    def lose_access_after_resolution(url, target):
-        base = resolve(url, target)
+    def lose_access_after_resolution(url, target, settings):
+        base = resolve(url, target, settings)
         if url == projects["ui"]["url"]:
             (tmp_path / "ui").rename(tmp_path / "offline")
         return base
@@ -658,8 +658,8 @@ async def test_final_handoff_rechecks_first_checkout(settings, store, projects):
     await handle_update(event(1, "repos: api, ui\nCheck both"), settings, store)
     clone = preparation.prepare_checkout
 
-    def change_during_second_checkout(root, alias, base, branch):
-        clone(root, alias, base, branch)
+    def change_during_second_checkout(root, alias, base, branch, settings):
+        clone(root, alias, base, branch, settings)
         if alias == "ui":
             (root / "repos/api/initial").write_text("operator edit")
 
@@ -709,3 +709,28 @@ async def test_save_trusted_profile_with_base(projects, settings, store, db_path
         assert db.execute("""
             SELECT verification_image,snapshot FROM project_bases JOIN verification_profiles USING(task_id,alias)
         """).fetchall() == [("build://api", saved)]
+
+
+@pytest.mark.asyncio
+async def test_rejected_bitbucket_token_in_details(settings, store, db_path, projects, bot, caplog):
+    from pydantic import SecretStr
+
+    marker = "fixture-only-credential"
+    settings.bitbucket_api_token = SecretStr(marker)
+    await handle_update(event(1, "repos: ui\nPrepare UI"), settings, store)
+    assert await deliver_one(bot, store)
+    denied = subprocess.CalledProcessError(128, "git", stderr=f"fatal: Authentication failed {marker}".encode())
+    with patch.object(git_transport, "_run_git", side_effect=denied) as run:
+        assert await prepare_one(settings, store)
+        run.assert_called_once()
+    reason = (await store.task(-42, 10)).failure.reason
+    assert "git ls-remote (HTTPS) https://bitbucket.org/example/ui.git" in reason
+    assert "authentication failed" in reason and "HARN_BITBUCKET_API_TOKEN" in reason
+    assert reason in caplog.text
+    assert await deliver_one(bot, store)
+    await handle_update(event(2, "/details"), settings, store)
+    assert await deliver_one(bot, store)
+    assert f"Repository: ui\nReason: {reason}" in bot.send_message.await_args.kwargs["text"]
+    assert marker not in caplog.text + str(bot.send_message.await_args_list)
+    with sqlite3.connect(db_path) as db:
+        assert marker not in "\n".join(db.iterdump())

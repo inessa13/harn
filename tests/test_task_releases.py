@@ -169,7 +169,7 @@ async def services(store, settings, tmp_path, db_path, monkeypatch):
     settings.github_git_token_path = tmp_path / "credential"
     settings.github_git_token_path.write_text("git_secret")
     settings.bitbucket_email = SecretStr("test@example.org")
-    settings.bitbucket_api_token = SecretStr("bb_secret")
+    settings.bitbucket_api_token = SecretStr("another_secret")
     await verified(settings, store, tmp_path)
     with sqlite3.connect(db_path) as db:
         db.execute("UPDATE project_bases SET branch='master'")
@@ -257,14 +257,14 @@ async def test_external_versioned_release_checks_exact_tag_after_restart(
     }
     monkeypatch.setattr(releases, "release_policy", lambda api, repo: "calendar-v1")
 
-    def merged_plan(repo, policy, master, evidence, *, merge, parent):
+    def merged_plan(repo, policy, master, evidence, *, merge, parent, settings):
         assert (repo, policy, master, merge, parent) == (gh.repo, "calendar-v1", D, C, A)
         return version
 
     monkeypatch.setattr(releases.versioning, "read_plan", merged_plan)
     state = first
 
-    def target(repo, expected):
+    def target(repo, expected, settings):
         assert repo == gh.repo and expected == tag
         if state == "unavailable":
             raise releases.WorkspaceError("Not reachable")

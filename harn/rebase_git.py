@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from .git_transport import git
+from .git_transport import remote_git
 from .interfaces import Blocked, full_sha
 
 
@@ -98,7 +98,7 @@ def apply_files(path, expected, files):
         raise Blocked("Unresolved conflict or invalid changes.")
 
 
-def replay(root, row, repo, solutions, *, source_sha=None):
+def replay(root, row, repo, solutions, *, source_sha=None, settings=None):
     """Reconstruct interrupted replay from immutable inputs and accepted resolutions."""
     head = row.head if source_sha is None else source_sha
     if not full_sha(head) or not full_sha(row.master):
@@ -118,14 +118,8 @@ def replay(root, row, repo, solutions, *, source_sha=None):
         "--object-format=" + ("sha1" if len(head) == 40 else "sha256"),
     )
     source = f"refs/heads/ai/task-{row.task_id}"
-    git(
-        "-c",
-        "core.hooksPath=/dev/null",
-        "fetch",
-        "--no-tags",
-        "--no-recurse-submodules",
-        "--",
-        repo.remote,
+    remote_git(
+        repo, settings, "fetch", ("--no-tags", "--no-recurse-submodules"),
         source + ":refs/heads/task",
         "refs/heads/master:refs/heads/master",
         cwd=path,

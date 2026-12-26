@@ -5,8 +5,9 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from .config import Settings
 from .git_providers import provider_for
-from .git_transport import Branch, WorkspaceError, git
+from .git_transport import Branch, WorkspaceError, git, remote_git
 from .git_urls import Repository
 from .storage import ProjectBase
 
@@ -18,8 +19,8 @@ def repository_identity(url: str) -> Repository:
         raise WorkspaceError(str(exc)) from None
 
 
-def resolve_branch(url: str, target: str) -> Branch:
-    return provider_for(repository_identity(url)).resolve_branch(target)
+def resolve_branch(url: str, target: str, settings: Settings | None = None) -> Branch:
+    return provider_for(repository_identity(url), settings).resolve_branch(target)
 
 
 def directory(path: Path) -> Path:
@@ -79,7 +80,7 @@ def verify_checkout(path: Path, base: ProjectBase, branch: str) -> None:
         raise WorkspaceError(f"Checkout at {path} has local changes.")
 
 
-def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> None:
+def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str, settings: Settings | None = None) -> None:
     path = checkout_path(root, alias)
     if path.exists():
         verify_checkout(path, base, branch)
@@ -101,13 +102,14 @@ def prepare_checkout(root: Path, alias: str, base: ProjectBase, branch: str) -> 
             shutil.rmtree(clone)
     if not clone.exists():
         reason = f"Could not clone the repository for saved commit {base.sha[:7]}. Check repository read access."
-        url = repository_identity(base.url).remote
-        git("clone", "--no-checkout", "--origin", "origin", "--", url, str(clone), failure=reason)
+        repo = repository_identity(base.url)
+        remote_git(repo, settings, "clone", ("--no-checkout", "--origin", "origin"), str(clone.absolute()),
+                   failure=reason)
         try:
             git("cat-file", "-e", f"{base.sha}^{{commit}}", cwd=clone, failure="Object absent.")
         except WorkspaceError:
-            git("fetch", "--no-tags", "--", url, base.sha, cwd=clone,
-                failure=f"Could not fetch saved commit {base.sha[:7]}. Restore it on the remote and retry.")
+            remote_git(repo, settings, "fetch", ("--no-tags",), base.sha, cwd=clone,
+                       failure=f"Could not fetch saved commit {base.sha[:7]}. Restore it on the remote and retry.")
         git("checkout", "-B", branch, base.sha, cwd=clone, failure=checkout_error)
     verify_checkout(clone, base, branch)
     if path.exists() or path.is_symlink():

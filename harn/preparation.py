@@ -76,7 +76,7 @@ async def prepare_claimed(settings, store, job):
                     catalog = await asyncio.to_thread(load_catalog, settings)
                 target, image, command = project_settings(catalog, project, url, verify=drafting)
                 if base is None:
-                    branch, sha = await asyncio.to_thread(resolve_branch, url, target)
+                    branch, sha = await asyncio.to_thread(resolve_branch, url, target, settings)
                 else:
                     branch, sha = base.branch, base.sha
                 if not await preparing(store, job):
@@ -86,7 +86,7 @@ async def prepare_claimed(settings, store, job):
                     profile=catalog[project].get("_verification_profile") if drafting else None,
                 )
                 bases[project] = base
-            await asyncio.to_thread(prepare_checkout, root, project, base, local_branch)
+            await asyncio.to_thread(prepare_checkout, root, project, base, local_branch, settings)
 
         project = None
         if not await preparing(store, job):
