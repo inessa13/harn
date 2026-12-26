@@ -17,7 +17,20 @@ If tagging is pending, the bot reports that the PR merged and that deployment ha
 
 ### Roll out the required check
 
-After the first successful **Check application images** run on a pull request, add that status from GitHub Actions to the existing required checks. Keep **Check release version** and strict up-to-date mode. Confirm both names with the rules query below. The image job builds the PR merge with separate BuildKit caches, runs an offline application smoke test and builds the worker without publishing or deploying. A PR that mixes unhashed uv with the hashed requirements must fail the build.
+Require the final **Check application images** status alongside **Check release version**. Leave the individual build jobs optional because either can be skipped. Keep strict up-to-date mode enabled. A new run cancels an older image check for the same PR.
+
+Every PR into `master` runs **Detect changes**. It compares the base SHA with the test merge, counting both sides of a rename. The job summary explains each selection.
+
+| Changed paths | Required image checks |
+| --- | --- |
+| `harn/**`, `requirements.txt`, `Dockerfile`, `.dockerignore` | Build the application and run its offline smoke test |
+| `worker/**` | Build the worker, including the Codex and OpenSpec version checks |
+| `compose.yaml`, `.github/workflows/application-images.yml` | Run both checks |
+| Only other files, including docs, tests, `pyproject.toml` and `uv.lock` | Skip both builds |
+
+The two builds can run in parallel. Only the application image is loaded into Docker so the smoke test can check uv, OpenSpec and the Python entry point without network access. Neither job exports a GitHub Actions cache or publishes an image. Keep the path list in sync with the Docker build inputs. A missing diff, a failed check or a skipped required build blocks the merge.
+
+To verify a rollout, inspect the job summary and the final status on the PR. A change to the workflow itself must exercise both builds. Compare timings on the next application-only PR and confirm that the worker was skipped.
 
 1. Land the rollout PR with a valid version bump under the existing workflow. The PR check uses trusted code from its base; the stricter checker first applies to subsequent PRs.
 2. Before deploying the rollout to staging, enable the required **Check release version** status and strict up-to-date mode in the active `master` ruleset. Verify it with `gh api repos/inessa13/harn/rules/branches/master --jq '.[] | select(.type == "required_status_checks") | .parameters'`: confirm `strict_required_status_checks_policy` is `true` and `required_status_checks` contains `Check release version` from the intended integration. In the repository settings, verify that the ruleset is active, targets `master`, and has no bypass entries. Verify that an unchanged-version PR and an out-of-date PR cannot merge.
