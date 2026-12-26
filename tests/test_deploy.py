@@ -41,6 +41,7 @@ def checkout(tmp_path, monkeypatch):
     docker = tmp_path / "docker"
     docker.write_text("""#!/bin/bash
 set -eu
+test "$HARN_SENTRY_RELEASE" = "$(git rev-parse HEAD)" || exit 1
 echo "$COMPOSE_PROJECT_NAME $*" >> "$LOG"
 if [[ $1 == volume ]]; then echo harn_harn-data; fi
 if [[ $1 == run ]]; then sed "s|/data/|$DB_DIR/|g" | python -; fi
@@ -98,7 +99,8 @@ def test_deploy_backup_and_build_order(checkout, tmp_path, monkeypatch, fail):
 @pytest.mark.skipif(not shutil.which("docker"), reason="requires Docker Compose")
 def test_compose_rotation_and_worker_tag():
     env = {**os.environ, "HARN_CHAT_ID": "-42", "HARN_ALLOWED_USER_IDS": "[7]", "HARN_BOT_TOKEN": "test",
-           "HARN_META_REPO_URL": "test", "OPENAI_API_KEY": "test", "HARN_WORKER_IMAGE": ""}
+           "HARN_META_REPO_URL": "test", "OPENAI_API_KEY": "test", "HARN_WORKER_IMAGE": "",
+           "HARN_STAGING_SENTRY_DSN": "https://public@example.invalid/1", "HARN_SENTRY_RELEASE": "a" * 40}
     for tag, path in (("", ""), ("example:custom", "/opt/harn/secrets/token")):
         env["HARN_GITHUB_GIT_TOKEN_PATH"] = path
         env["HARN_GITHUB_TOKEN"] = "api-secret"
@@ -108,6 +110,9 @@ def test_compose_rotation_and_worker_tag():
         ))["services"]
         for name in ("harn", "model-proxy"):
             assert services[name]["logging"] == {"driver": "json-file", "options": {"max-size": "10m", "max-file": "3"}}
+            for key in ("HARN_STAGING_SENTRY_DSN", "HARN_SENTRY_RELEASE"):
+                assert services[name]["environment"][key] == env[key]
+        assert "SENTRY" not in str(services["worker"])
         target = "/run/secrets/github_git_token"
         app = services["harn"]
         assert app["environment"]["HARN_GITHUB_GIT_TOKEN_PATH"] == (target if path else "")

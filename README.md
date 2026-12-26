@@ -36,6 +36,7 @@ docker compose logs -f harn
 
 | Setting | Value |
 | --- | --- |
+| `HARN_STAGING_SENTRY_DSN` | Optional public DSN for [staging error reporting](docs/staging.md#sentry-error-reporting). Leave blank to disable it. |
 | `HARN_BOT_TOKEN` | Bot token from @BotFather |
 | `HARN_CHAT_ID` | Negative numeric chat ID of the authorized forum group |
 | `HARN_ALLOWED_USER_IDS` | JSON array of personal Telegram user IDs for members who can register tasks and issue commands. Enter at least one positive integer. For a single member, replace the example ID in `[123456789]` with their actual ID. |

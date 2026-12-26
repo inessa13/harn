@@ -1,6 +1,6 @@
 [project]
 name = "harn"
-version = "0.6.1"
+version = "0.7.0"
 description = "Development task intake for Telegram"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -13,6 +13,7 @@ dependencies = [
     "pydantic-settings>=2.5,<3",
     "httpx>=0.28,<1",
     "pyyaml>=6,<7",
+    "sentry-sdk>=3.1,<4",
 ]
 
 [dependency-groups]
