@@ -1,4 +1,4 @@
-"""Authorize one staging release and recover only from durable provider evidence."""
+"""Authorize one project release and recover only from durable provider evidence."""
 
 import asyncio
 import fcntl
@@ -149,6 +149,8 @@ def version_status(data):
         return "Release versioning is not configured for this project."
     if not plan.get("version"):
         return "Historical unversioned release; no tag is required."
+    if versioning.tag_completion(plan):
+        return f"Version: {plan['previous']} → {plan['version']}\nExpected tag: {plan['tag']}"
     tag = f" · Expected tag: {plan['tag']}" if plan["tag"] else ""
     return f"Release version: {plan['version']}{tag}"
 
@@ -223,7 +225,14 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
                                   or not await api.ancestor(candidate, live.master)):
             raise Blocked("The saved deployment commit is no longer eligible.")
     staging, included = None, True
-    if not standalone:
+    versioning.validate_completion(pr.repository, plan)
+    if versioning.tag_completion(plan):
+        if (action == "merge" and live.ready and live.current_base
+                and not await api.release_version_passed(live)):
+            if not waiting:
+                raise Blocked("Check release version has not passed for the current head and master.")
+            live = replace(live, ready=False)
+    elif not standalone:
         if action == "merge" and pr.repository.host == Host.GITHUB:
             await ci.verified_workflow(pr.sha)
         staging = await ci.preflight(candidate or pr.sha)
@@ -261,7 +270,10 @@ async def describe(data, settings, live=None):
     revisions = await labels(settings, data["repository"], (sha for sha in shas if sha))
     title = "Confirm rebase" if standalone else "Confirm release"
     text = f"{title}\n\nTask: #{data['task']}\nService: {data['alias']}\n"
-    if not standalone:
+    tagged = versioning.tag_completion(data.get("versioning"))
+    if tagged:
+        text = f"Release · {data['alias']}\n{version_status(data)}\n\nTask: #{data['task']}\n"
+    elif not standalone:
         text += f"Environment: staging\n{version_status(data)}\n"
     if previous:
         text += f"Previous PR: #{previous['number']} {previous['url']}\n"
@@ -309,7 +321,10 @@ async def describe(data, settings, live=None):
         if previous:
             steps.append(f"Use PR #{data['number']} for this task")
         conflict = not data["current"] and replay != "clean"
-        if not standalone:
+        if tagged:
+            steps.extend(("Prepare version", "Verify changes", "Update pull request", "Wait for CI",
+                          "Merge into master", "Verify release tag"))
+        elif not standalone:
             if plan:
                 steps.extend(("Prepare or reuse the release version", "Run saved tests on the exact candidate",
                               "Update the existing PR branch if the candidate changed"))
@@ -324,6 +339,8 @@ async def describe(data, settings, live=None):
         if conflict:
             text += ("\n\nCodex may ask questions. After a verified update and passing release checks, "
                      "this confirmation continues release without another prompt.")
+    elif tagged:
+        text += f"Already merged. Verify release tag on {short(data['candidate'])}. No merge will occur."
     elif data["action"] == "retry":
         text += f"No rebase needed. Retry deployment of {revisions[data['candidate']]}. No merge will occur."
     else:
@@ -407,7 +424,13 @@ async def callback(settings, store, message, action, key, *, click=None):
                     raise Blocked("Service reservation changed during preview. Review the latest status.")
                 token = await journal.save_preview(conn, message, project, version, data,
                                                    origin_update=click.update_id if click else None)
-                markup = confirmation(token, action == "b", data)
+                if data["action"] == "retry" and versioning.tag_completion(data.get("versioning")):
+                    if not await journal.consume_locked(conn, message, token, True):
+                        raise Blocked(STALE)
+                    text = f"Checking {data['versioning']['tag']} on saved merge {short(data['merge'])}."
+                    markup = None
+                else:
+                    markup = confirmation(token, action == "b", data)
                 if click:
                     await controls.finish(conn, click, text, markup)
                 else:
@@ -499,12 +522,17 @@ def new_deployment(repo, deployment, staging):
 async def resume(settings, store, row):
     data = json.loads(row.snapshot)
     automatic = getattr(row, "automation_id", None)
+    plan = data.get("versioning") or {}
+    repo = Repository.parse(data["repository"])
+    versioning.validate_completion(repo, plan)
+    tagged = versioning.tag_completion(plan)
     if row.phase == "DEPLOYING":
+        if tagged:
+            raise Blocked("A tag release cannot enter deployment.")
         if not row.run_id:
             if row.state != "UNKNOWN":
                 await journal.advance(store, row, "UNKNOWN", reason=UNKNOWN, settings=settings)
             return
-        repo = Repository.parse(data["repository"])
         ci = Deployments(repo, settings)
         state, deployment = await ci.evidence(Run(row.run_id, row.run_url), row.candidate)
         if deployment and not new_deployment(repo, deployment, data["staging"]):
@@ -536,9 +564,7 @@ async def resume(settings, store, row):
                 await journal.advance(store, intent, "MERGING", merge=sha)
         return
     api, ci = await adapters(settings, project)
-    plan = data.get("versioning") or {}
     tag = plan.get("tag")
-    repo = Repository.parse(data["repository"])
     if plan and release_policy(api, repo) != plan["policy"]:
         raise Blocked("The saved release versioning policy changed. Restore it before continuing.")
     live = await inspect(api, project)
@@ -564,6 +590,9 @@ async def resume(settings, store, row):
     if automatic and not tag and live.master != row.candidate:
         raise Blocked("Master changed after the merge. Review the deployment plan manually.")
     if tag and not await tag_ready(store, row, repo, tag, settings):
+        return
+    if tagged:
+        await journal.advance(store, row, "RELEASED", revision=short(row.merge_sha))
         return
     revision = await label(settings, data["repository"], row.candidate)
     expected = data
@@ -604,9 +633,11 @@ async def tag_ready(store, row, repo, tag, settings):
             raise Blocked(f"Expected tag {tag} on merge {row.merge_sha}, but it points to {target}. "
                           "Do not overwrite the tag. Ask a maintainer to reconcile it or use a new versioned release.")
     if row.phase_age >= TAG_WAIT_SECONDS:
+        retry = ("Retry tag verification" if versioning.tag_completion(json.loads(row.snapshot).get("versioning"))
+                 else "retry deployment")
         raise Blocked(f"Expected tag {tag} on merge {row.merge_sha} is {evidence}. "
                       "Check remote access and rerun the tagging workflow for the original merge if needed; "
-                      "then retry deployment from /details. Do not merge again or tag a later commit.")
+                      f"then {retry} from /details. Do not merge again or tag a later commit.")
     await journal.waiting_for_tag(store, row, tag)
     return False
 
@@ -620,6 +651,12 @@ async def check(settings, store, row):
     except OperationalError:
         raise
     except Exception as exc:
+        if (row.phase == "MERGED" and isinstance(exc, ProviderError)
+                and exc.kind in (Failure.TRANSPORT, Failure.THROTTLED) and row.phase_age < TAG_WAIT_SECONDS):
+            plan = json.loads(row.snapshot).get("versioning")
+            if versioning.tag_completion(plan):
+                await journal.waiting_for_tag(store, row, plan["tag"])
+                return
         if row.phase in ("CONFIRMED", "MERGED"):
             await journal.advance(store, row, "FAILED", settings=settings, reason=f"{diagnostic(exc)} {RETRY}")
         else:
@@ -663,7 +700,7 @@ async def auto_admit(settings, store, task, project, grant):
                 raise Blocked("Verification history is inconsistent.")
             data, api, _ = await proposal(settings, project, preview=True)
             auto_plan(data)
-            if (data["action"] == "update" and not data["current"]
+            if (data["staging"] and data["action"] == "update" and not data["current"]
                     and not await api.ancestor(data["staging"]["sha"], data["master"])):
                 raise Blocked("Replay may remove staging changes. Review the staging warning manually.")
         except OperationalError:
@@ -694,8 +731,9 @@ async def auto_admit(settings, store, task, project, grant):
         scope = SimpleNamespace(chat_id=task.chat_id, thread_id=task.thread_id, user_id=grant.user_id)
         token = await journal.save_preview(conn, scope, current, version, data, automation_id=grant.id)
         if await journal.consume_locked(conn, scope, token, True):
+            mode = "tag" if versioning.tag_completion(data.get("versioning")) else "staging"
             await auto_event(conn, task_id, f"auto-release:{token}",
-                             f"{alias}: staging release admitted automatically. {version_status(data)} "
+                             f"{alias}: {mode} release admitted automatically. {version_status(data)} "
                              "Follow progress here or in /details.")
 
 

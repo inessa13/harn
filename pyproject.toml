@@ -1,6 +1,6 @@
 [project]
 name = "harn"
-version = "0.7.1"
+version = "0.8.0"
 description = "Development task intake for Telegram"
 readme = "README.md"
 requires-python = ">=3.12"

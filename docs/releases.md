@@ -1,4 +1,4 @@
-# Staging deployments and rollbacks
+# Project releases and staging rollbacks
 
 ## Merge into master
 
@@ -43,6 +43,16 @@ The built-in `harn-v1` policy is bound to `github.com/inessa13/harn`. Other proj
 Implement a read-only plan from pinned `master` and recorded change evidence, recognition of the effective version on a proven external merge, and isolated apply and validate methods. Declare the exact files the handler may edit, limit tools to bounded execution without publication or deployment credentials, and validate the permitted metadata changes and final version independently of the apply step. An invalid or missing configured handler blocks that project rather than falling back. Register a new identifier for changed policy behavior so approved plans cannot silently acquire new rules.
 
 Return the exact tag name if that repository requires one, or no tag for deployment without a tag gate. The repository must supply its own tag producer; harn only reads the exact ref and peels annotated tags. Test the policy with other configured and unconfigured services, invalid handler output, and present, missing and conflicting tag evidence where applicable. Do not apply another repository's rules by default.
+
+### Release davo-tools by tag
+
+After the davo-tools workflow is on master and this harn version is running, enable `release_versioning = "davo-tools-v1"` only under `[projects.davo-tools]` in the trusted catalog. The repository must be `github.com/inessa13/davo-tools`. Use the existing verification command. Allow the API token to read Actions runs and jobs. The release needs no staging history, deployment permissions or `deploy.yml`. The default completion mode for other projects and older snapshots remains staging.
+
+**Release** and **/auto** announce the planned version and tag before preparing the reviewed PR. The same classification as harn applies. A fix from 1.7.1 becomes 1.7.2. A feature, breaking change, mixed or uncertain evidence becomes 1.8.0. After any replay harn updates the project version, literal runtime assignment and editable lock entry together or reuses an exact bump. Resolve conflicting declarations on the PR before retrying. Harn requires independent verification and the successful **Check release version** job for the current head and master even with advisory GitHub checks.
+
+Use a merge commit. After a proven manual or automated merge, harn waits up to five minutes for the exact tag on that SHA. Inspect the original merged PR workflow if the tag is missing. Restore access or rerun the original tagging job, then choose **Retry tag verification** in `/details`. Harn reads the saved merge and tag without another merge or bump. Never move an existing conflicting tag.
+
+A match marks the project RELEASED and schedules branch cleanup. Shared cleanup waits for proof from every changed project. A task with davo-tools released and harn deploying stays at 1/2. The staging history and rollback commands remain independent. To disable this policy, pause new releases, finish pending attempts and remove the catalog setting. Keep tags and journal records.
 
 ## Deploy harn
 
@@ -91,14 +101,14 @@ If AWS authentication fails, check the role trust policy and environment variabl
 
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 
-- GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write on each managed repository. Keep the Git publication token separate. Its only API use is the confirmed PUT to `/repos/{owner}/{repo}/pulls/{number}/merge` with `merge_method=merge` and the verified head SHA. No redirects or fallback are allowed.
+- GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write for staging repositories. Keep the Git publication token separate. Its only API use is the confirmed PUT to `/repos/{owner}/{repo}/pulls/{number}/merge` with `merge_method=merge` and the verified head SHA. No redirects or fallback are allowed.
 - Bitbucket Cloud uses the same `HARN_BITBUCKET_API_TOKEN` for HTTPS Git and Bearer API requests. Configure release access with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. Keep PR read/write for the merge request with `merge_strategy=merge_commit`. Grant `read:repository:bitbucket` and `write:repository:bitbucket` for Git reads, publication, rebase and cleanup. The bot uses the repository's default branch for the pipeline context.
 
 ## Connect another project
 
 Keep the existing `projects.toml` structure. The repository URL selects the provider. The development setting `target_branch` is independent of the default branch used for deployments. Only harn ships CI configuration in this change.
 
-- For GitHub (including `davo-tools`), configure `.github/workflows/deploy.yml` on the default branch with [workflow_dispatch](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) and a string input named `version`. Create a [Deployment](https://docs.github.com/en/rest/deployments/deployments) for the exact application SHA in `staging`, disable auto-merge and publish progress and terminal statuses with the run link. Use the harn workflow as the contract and adapt the build and deployment commands to the project.
+- For GitHub staging projects, configure `.github/workflows/deploy.yml` on the default branch with [workflow_dispatch](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) and a string input named `version`. Create a [Deployment](https://docs.github.com/en/rest/deployments/deployments) for the exact application SHA in `staging`, disable auto-merge and publish progress and terminal statuses with the run link. Use the harn workflow as the contract and adapt the build and deployment commands to the project.
 - For Bitbucket Cloud (`personal_site`, `reverse-proxy`, `ws2`), define a [custom pipeline](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pipelines/) named `deploy` in `bitbucket-pipelines.yml` with a `deployment: staging` step. Make this definition available to the commits eligible for rollback. The bot sends the full commit hash with the default branch context and reads [Bitbucket Deployments](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-deployments/).
 
 Run the first deployment manually. Empty staging history displays `Deployment is not configured`. Missing credentials and API access failures are reported separately. Earlier manual SSH releases are outside provider history.
@@ -126,11 +136,11 @@ New harn GitHub staging deployments use the merged commit's original subject for
 
 Check branch protection, merge commits and required checks on each provider. Keep deployment explicit. The shared catalog selects `master` for new task PRs independently of the branch holding the catalog. A saved `develop` PR needs manual review and retargeting before release. Harn finds the unique open PR by branch pair, pins its number for the attempt, verifies both repository identities and proves the verified head is the second parent of a merge on `master`. For a manual merge under a tag policy it offers that exact merge; otherwise it offers current `master`, which may include later changes. When harn merges the PR itself, it uses the resulting merge SHA, subject to staging safety and any tag gate.
 
-Verify the default-branch deployment contract with a manual staging run. GitHub needs an active manual `deploy.yml` with a string `version` input and deployment status `log_url` pointing to the Actions run. Bitbucket needs a custom `deploy` pipeline with a staging step in the candidate revision and a pipeline UUID in deployment history. Verify the runner serializes deployments. Empty history, missing configuration, denied reads, incompatible reporting and competing runs block releases. Support for `davo-tools` remains unconfirmed. Verify its protections, workflow and reporting before enabling releases.
+For staging projects, verify the default-branch deployment contract with a manual staging run. GitHub needs an active manual `deploy.yml` with a string `version` input and deployment status `log_url` pointing to the Actions run. Bitbucket needs a custom `deploy` pipeline with a staging step in the candidate revision and a pipeline UUID in deployment history. Verify the runner serializes deployments. Empty history, missing configuration, denied reads, incompatible reporting and competing runs block releases. For davo-tools, follow the [tag release procedure](#release-davo-tools-by-tag).
 
 ### Release a GitHub workflow change
 
-When harn merges a PR, it checks the active Deploy workflow on the dispatch branch and validates `.github/workflows/deploy.yml` at the verified PR head before merging. After a rebase or version update it uses the final verified head. A missing, unreadable or incompatible workflow blocks the merge.
+When harn merges a staging project PR, it checks the active Deploy workflow on the dispatch branch and validates `.github/workflows/deploy.yml` at the verified PR head before merging. After a rebase or version update it uses the final verified head. A missing, unreadable or incompatible workflow blocks the merge.
 
 Before dispatch, harn compares the exact workflow bytes at that head, the proven merge commit and the live dispatch branch. A matching change can deploy on the first attempt, including with `/auto`. Staging history must still match the confirmed preview. If the workflow differs, inspect all three revisions and the staging history before authorizing a retry in `/details`. A retry uses the saved commit and a fresh review of the live workflow.
 
@@ -138,7 +148,7 @@ To check this after rollout, release a task that adds a comment to `deploy.yml`.
 
 ## Recover a task release
 
-Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity or the PR and unexpected CI configuration changes require a fresh review. A successful run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
+Use `/details` in the original topic. Each authorization is for one service and one reviewed snapshot. Changes to staging, catalog identity or the PR and unexpected CI configuration changes require a fresh review. A successful staging run must have a matching successful staging deployment for the selected SHA. Delayed reports continue polling after restart. Conflicting evidence keeps the service reserved.
 
 With task `/auto` on, harn checks each published service independently and reports automatic admissions in the original topic. A clean replay still requires independent verification, a guarded branch update and passing provider checks before merge. Conflicts, uncertain replay, changed release inputs, staging divergence, external heads, manual merges and deployment retries require manual review. Use `/details` for the affected service; never retry an uncertain write. Automation never rolls back or starts a standalone rebase.
 
@@ -162,7 +172,7 @@ Before downgrading, stop confirmations, reconcile all pending writes and retain 
 
 ## Recover a task branch update
 
-Use one open PR from `ai/task-<id>` to `master` in the registered repository. A new PR number or an external push is allowed after a fresh confirmation. Check the diff and review both PR links in Telegram if the PR changed. Initial publication uses ordinary push. Never override repository protections. Release also checks staging and merge permissions.
+Use one open PR from `ai/task-<id>` to `master` in the registered repository. A new PR number or an external push is allowed after a fresh confirmation. Check the diff and review both PR links in Telegram if the PR changed. Initial publication uses ordinary push. Never override repository protections. Release also checks merge permissions and any applicable staging prerequisites.
 
 If automatic resolution failed, finish the rebase locally. For example, after reviewing the remote task head and resolving task 12, push from the local checkout with the exact full SHA you reviewed as the lease.
 
@@ -217,7 +227,7 @@ Before a downgrade, drain pending edits and topic responses. Keep the additive `
 
 ## Finalize a task release
 
-After harn verifies a project's staging deployment, it checks the recorded PR and merge in the original product repository. It deletes only the merged task branch, and only if its tip still matches the verified head. The Git identity needs permission to delete that ref. Provider protections still apply. A changed branch is left intact; have an operator inspect and preserve any new work before resolving the blocker.
+After harn verifies a project's required tag or staging deployment, it checks the recorded PR and merge in the original product repository. It deletes only the merged task branch, and only if its tip still matches the verified head. The Git identity needs permission to delete that ref. Provider protections still apply. A changed branch is left intact; have an operator inspect and preserve any new work before resolving the blocker.
 
 Once every published changed project is released, harn applies the approved shared OpenSpec deltas to the canonical specs on the saved meta-repository branch. It pushes the spec update and the move to `openspec/changes/archive/<UTC-release-date>-task-<id>/` together. The configured default branch cannot redirect the write. Never bypass finalization by deleting the active change.
 

@@ -91,8 +91,8 @@ class Host:
         return Run("1", "https://example.org/build")
 
 
-async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=True):
-    await verified(settings, store, tmp_path)
+async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=True, changed=("api", "ui")):
+    await verified(settings, store, tmp_path, changed)
     await Remotes().run(store)
     row, repo = repository(tmp_path, conflict)
     settings.allowed_user_ids = frozenset({7, 8})
@@ -1016,3 +1016,92 @@ async def test_release_after_failed_automatic_resolution(store, settings, tmp_pa
     assert (await status(store, token)).confirmed
     await task_releases.check_releases(settings, store)
     assert not host.pushes and host.merges == [source] and host.deployments == ["f" * 40]
+
+
+@pytest.mark.parametrize("mode", ["manual", "automatic", "prepared", "changed-check"])
+async def test_tag_release_without_staging(store, settings, tmp_path, monkeypatch, bot, open_store, mode):
+    from harn import finalization
+    from tests.test_release_versioning import davo_metadata
+
+    host = await setup(store, settings, tmp_path, monkeypatch, conflict=False, changed=("api",))
+    backend = release_versioning.DavoToolsPolicy()
+    monkeypatch.setitem(release_versioning.POLICIES, host.repo, {"davo-tools-v1": backend})
+    entry = {"url": host.p.repository, "release_versioning": "davo-tools-v1"}
+    monkeypatch.setattr(task_releases, "load_catalog", lambda *args, **kwargs: {host.p.alias: entry})
+    host.preflight = host.verified_workflow = host.dispatch = AsyncMock(side_effect=AssertionError("staging"))
+    host.release_version_passed = AsyncMock(return_value=False)
+    source = tmp_path / "source"
+    davo_metadata(source)
+    git(source, "add", ".")
+    git(source, "commit", "-m", "Baseline")
+    git(source, "push", host.remote, "master")
+    host.master = host.destination = git(source, "rev-parse", "master")
+    git(source, "switch", host.pr.source)
+    if mode == "prepared":
+        git(source, "rebase", "master")
+        davo_metadata(source, "1.7.2")
+        git(source, "commit", "-am", "Manual bump")
+        git(source, "push", "--force", host.remote, host.pr.source)
+    head = git(source, "rev-parse", "HEAD")
+    with sqlite3.connect(settings.database_path) as db:
+        for table in ("verification_projects", "verification_runs", "implementation_heads"):
+            db.execute(f"UPDATE {table} SET sha=? WHERE alias=?", (head, host.p.alias))
+        db.execute("UPDATE publications SET sha=?,remote_tip=? WHERE alias=?", (head, head, host.p.alias))
+        db.execute("UPDATE draft_runs SET result=? WHERE run_id=?",
+                   (json.dumps({"changes": "fix: Correct reports"}), host.p.implementation))
+    host.ready = False
+    if mode == "automatic":
+        await store.toggle_auto(replace(actor, update_id=8000), settings)
+        await task_releases.check_automation(settings, store)
+        bot.send_message.return_value = event(801, thread_id=TOPIC).message
+        while await deliver_one(bot, store):
+            pass
+        assert any("Version: 1.7.1 → 1.7.2" in call.kwargs["text"] for call in bot.send_message.await_args_list)
+    else:
+        await begin(store, settings, host, "s")
+        with sqlite3.connect(settings.database_path) as db:
+            text, = db.execute("SELECT reply FROM processed_updates WHERE update_id=8000").fetchone()
+        assert "Version: 1.7.1 → 1.7.2\nExpected tag: v1.7.2" in text
+        assert "Wait for CI" in text and "Verify release tag" in text and "staging" not in text
+    await rebases.poll(settings, store)
+    check = await verify(store)
+    assert not host.pushes
+    await rebases.poll(settings, store)
+    await rebases.poll(settings, store)
+    assert (check.sha == head) == (mode == "prepared")
+    assert len(host.pushes) == (0 if mode == "prepared" else 1)
+    assert backend.metadata(host.remote, check.sha)[0] == "1.7.2"
+    host.ready = True
+    await rebases.poll(settings, store)
+    await task_releases.check_releases(settings, store)
+    assert not host.merges and host.release_version_passed.await_count == 1
+    host.release_version_passed.return_value = True
+    await rebases.poll(settings, store)
+    host.release_version_passed.return_value = mode != "changed-check"
+    await task_releases.check_releases(settings, store)
+    assert host.release_version_passed.await_count == 3
+    if mode == "changed-check":
+        assert not host.merges
+        return
+    assert host.merges == [check.sha]
+    await store.engine.dispose()
+    store = await open_store()
+    monkeypatch.setattr(release_versioning, "tag_target", lambda repo, tag, settings: "f" * 40)
+    await task_releases.check_releases(settings, store)
+    async with store.engine.connect() as conn:
+        project = next(p for p in await release_runs.published(conn, 11) if p.alias == host.p.alias)
+        assert project.state == "RELEASED" and project.merge_sha == "f" * 40
+        assert project.release_versioning["completion"] == "tag"
+        text, markup = (await conn.exec_driver_sql(
+            "SELECT reply,markup FROM release_events WHERE event_key LIKE '%:RELEASED:RELEASED'"
+        )).one()
+        assert "Version: 1.7.2\nTag: v1.7.2\nCommit: fffffff" in text and "staging" not in text
+        assert "View tag" in markup and "/tree/v1.7.2" in markup and host.pr.url in markup
+    assert (await store.task(-42, TOPIC)).state == "RELEASED"
+    for name in ("clean_branch", "sync_specs", "clean_workspace"):
+        monkeypatch.setattr(finalization, name, AsyncMock(return_value="Done"))
+    for _ in range(3):
+        assert await finalization.finalize_one(settings, store)
+    assert (await store.task(-42, TOPIC)).state == "DONE"
+    host.preflight.assert_not_awaited()
+    assert host.merges == [check.sha]

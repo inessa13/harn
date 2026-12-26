@@ -5,6 +5,7 @@ from hashlib import sha256
 from time import time
 
 from . import spec_repair_runs, task_topics
+from .release_versioning import tag_completion, tag_url
 
 
 async def migrate(conn):
@@ -67,13 +68,21 @@ async def announcement(conn, task_id):
     record = (await conn.exec_driver_sql("SELECT * FROM cleanup_announcements WHERE task_id=?", (task_id,))).one()
     outcome, report = await describe(conn, task_id)
     links = []
+    tagged = []
     for project in await conn.exec_driver_sql("""
-        SELECT a.alias,a.run_url,json_extract(s.binding,'$.pr_url') AS pr_url
+        SELECT a.alias,a.run_url,a.merge_sha,json_extract(s.binding,'$.pr_url') AS pr_url,
+               json_extract(s.binding,'$.repository') AS repository,
+               json_extract(COALESCE(r.merge_snapshot,p.snapshot),'$.versioning') AS plan
         FROM finalization_steps s JOIN release_attempts a ON a.id=json_extract(s.binding,'$.attempt_id')
+        JOIN release_previews p ON p.token=a.token LEFT JOIN rebases r ON r.token=a.token
         WHERE s.task_id=? AND s.kind='branch' ORDER BY a.alias
     """, (task_id,)):
         buttons = [{"text": f"{project.alias} · {label}", "url": url}
                    for label, url in (("Pull request", project.pr_url), ("View deployment", project.run_url)) if url]
+        plan = json.loads(project.plan) if project.plan else None
+        if tag_completion(plan):
+            tagged.append(f"{project.alias} · Version: {plan['version']} · Tag: {plan['tag']} · Commit: {project.merge_sha[:7]}")
+            buttons.append({"text": f"{project.alias} · View tag", "url": tag_url(project.repository, plan["tag"])})
         if buttons:
             links.append(buttons)
     detail = (await conn.exec_driver_sql("""
@@ -85,9 +94,10 @@ async def announcement(conn, task_id):
             links.append([{"text": "View archived change", "url": archive_url}])
     markup = json.dumps({"inline_keyboard": links}) if links else None
     _, controls = await spec_repair_runs.describe(conn, task_id, markup)
-    text = f"✅ Task #{task_id} · RELEASED to staging.\n{report or 'Release cleanup: pending.'}"
+    heading = f"✅ Task #{task_id} · RELEASED" + ("." if tagged else " to staging.")
+    text = "\n".join([heading, *tagged, report or "Release cleanup: pending."])
     if len(text.encode("utf-16-le")) > 8000:
-        text = (f"✅ Task #{task_id} · RELEASED to staging.\nRelease cleanup: {outcome}.\n"
+        text = (f"{heading}\nRelease cleanup: {outcome}.\n"
                 "See /details for individual steps and recovery actions.")
     text, markup = await task_topics.offer(conn, task_id, text, controls or markup, token=record.delete_token)
     return record.generation, text, markup

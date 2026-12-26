@@ -40,8 +40,11 @@ def test_key_scope_and_version_consistency():
     files = metadata()
     version = tomllib.loads(files["pyproject.toml"].decode())["project"]["version"].encode()
     key = image_key("harn", "arm64", PROFILE, files)
-    changed = {name: data.replace(b'version = "' + version + b'"', b'version = "99.0.1"', 1)
+    # A dependency can have the same version as the project.
+    declaration = b'name = "harn"\nversion = "'
+    changed = {name: data.replace(declaration + version + b'"', declaration + b'99.0.1"', 1)
                for name, data in files.items()}
+    assert changed["uv.lock"] != files["uv.lock"]
     assert image_key("harn", "arm64", dict(PROFILE, revision="b"*40), changed) == key
     with pytest.raises(DependencyError):
         image_key("harn", "arm64", PROFILE, dict(files, **{"uv.lock": changed["uv.lock"]}))
