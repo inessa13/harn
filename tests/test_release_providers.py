@@ -230,3 +230,66 @@ async def test_version_check_for_pinned_pull(settings, case):
 
     api = provider_for(remote.repo, settings, transport=httpx.MockTransport(respond))
     assert await api.release_version_passed(await api.inspect_pull(7)) == (case == "passed")
+
+
+@pytest.mark.parametrize("case", ["passed", "failed", "old-base", "other-pr", "other-repo", "other-head",
+                                  "missing", "step-failed", "running", "no-run", "ambiguous", "wrong-prefix"])
+async def test_bitbucket_short_revisions_and_release_pipeline(settings, case):
+    remote = Remote(False)
+    uid = "{12345678-1234-1234-1234-123456789abc}"
+    success = dict(name="COMPLETED", result=dict(name="SUCCESSFUL"))
+    failed = dict(name="COMPLETED", result=dict(name="FAILED"))
+    target = dict(type="pipeline_pullrequest_target", selector=dict(type="pull-requests"),
+                  source="ai/task-8", destination="master", pullrequest=dict(id=7),
+                  commit=dict(hash=B), destination_commit=dict(hash=A[:12]))
+    run = dict(target=target, state=success, uuid=uid, repository=dict(full_name=remote.repo.path))
+    names = ["Check release version", "Django tests", "Build web and nginx"]
+    steps = [dict(name=name, state=success, pipeline=dict(uuid=uid)) for name in names]
+    if case == "old-base":
+        target["destination_commit"]["hash"] = C[:12]
+    if case == "other-pr":
+        target["pullrequest"]["id"] = 8
+    if case == "other-head":
+        target["commit"]["hash"] = C
+    if case == "other-repo":
+        run["repository"]["full_name"] = "fork/app"
+    if case == "missing":
+        steps.pop()
+    if case == "step-failed":
+        steps[0]["state"] = failed
+
+    def respond(req):
+        path = req.url.path
+        if "/commit/" in path:
+            prefix = path.split("/")[-1]
+            if case == "ambiguous":
+                return httpx.Response(409)
+            sha, = (v for v in (A, B, C) if v.startswith(prefix))
+            return httpx.Response(200, json=dict(hash=C if case == "wrong-prefix" else sha))
+        if path.endswith("/7"):
+            pr = remote.pull()
+            pr["source"]["commit"]["hash"] = B[:12]
+            pr["destination"]["commit"]["hash"] = A[:12]
+            pr["merge_commit"]["hash"] = C[:12]
+            return httpx.Response(200, json=pr)
+        if path.endswith("/pipelines"):
+            assert req.url.params["sort"] == "-created_on"
+            runs = [] if case == "no-run" else [run]
+            if case in ("failed", "running"):
+                runs.insert(0, dict(run, state=failed if case == "failed" else dict(name="IN_PROGRESS")))
+            return httpx.Response(200, json=dict(values=runs))
+        if path.endswith(f"/{uid}/steps"):
+            return httpx.Response(200, json=dict(values=steps))
+        return remote(req)
+
+    settings.bitbucket_api_token = SecretStr("another_secret")
+    api = provider_for(remote.repo, settings, transport=httpx.MockTransport(respond))
+    if case in ("ambiguous", "wrong-prefix"):
+        with pytest.raises(ProviderError):
+            await api.inspect_pull(7)
+        return
+    live = await api.inspect_pull(7)
+    assert live.pr.sha == B and live.destination == A
+    assert await api.release_version_passed(live) == (case == "passed")
+    remote.merged = True
+    assert (await api.inspect_pull(7)).merge == C

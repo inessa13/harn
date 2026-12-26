@@ -233,6 +233,9 @@ async def handle_command(
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
                         reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number} {p.pr_url}\nVerified commit: {revision[p.sha]}"
+                        if p.original_pr:
+                            reply += f"\nOriginal PR: #{p.original_pr['number']} · Merged {p.original_pr['url']}"
+                            reply += f"\nRelease PR: #{p.pr_number} {p.pr_url}"
                         if p.candidate and not tag_completion(p.release_versioning):
                             reply += f"\nDeployment commit: {revision[p.candidate]}"
                         if p.broken:

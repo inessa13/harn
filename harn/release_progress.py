@@ -91,7 +91,7 @@ def stage(row, data):
         return "wait" if data.get("external_head") else "push"
     if row.phase in ("ANSWERED", "RESOLVING", "RESOLVED"):
         return "rebase"
-    if row.phase in ("VERIFIED", "PUSHING"):
+    if row.phase in ("VERIFIED", "PUSHING", "CREATING_PR"):
         return "push"
     if row.phase == "UPDATED":
         return "action" if row.conflicted and not row.release_conflicts else "ci"
@@ -99,7 +99,7 @@ def stage(row, data):
 
 
 EVIDENCE = """
-    SELECT p.token,p.task_id,p.alias,p.snapshot,p.automation_id,r.phase,r.conflicted,r.release_conflicts,
+    SELECT p.token,p.task_id,p.alias,p.snapshot,r.release_pull,p.automation_id,r.phase,r.conflicted,r.release_conflicts,
            c.state AS checked, c.image,
            e.phase AS environment,e.cache,e.build_started,e.ready,e.test_seconds,
            a.state,a.run_url,a.merge_sha,a.candidate,r.candidate AS checked_sha,
@@ -160,6 +160,7 @@ class Project:
     run_url: str | None = None
     automatic: bool = False
     announce_plan: bool = False
+    original_url: str | None = None
 
     @property
     def active(self):
@@ -181,6 +182,8 @@ class Project:
 
     def buttons(self, multi):
         links = [dict(text=f"{self.alias} PR" if multi else "Pull request", url=self.url)]
+        if self.original_url:
+            links = [dict(text="Original PR", url=self.original_url), dict(text="Release PR", url=self.url)]
         if self.stage == "ci":
             repo = Repository.parse(self.repository)
             path = "/checks" if repo.host == Host.GITHUB else ""
@@ -222,6 +225,8 @@ def checklist(row, data, project):
     current_index = steps.index(row.stage) if row.stage in steps else -1
     for index, key in enumerate(steps):
         text = STAGES[key][0] + (f" {project.tag}" if key == "tag" else "")
+        if key == "push" and data.get("supplement"):
+            text = "Create release PR"
         if key == "image" and row.cache == "HIT":
             lines.append("✅ Verification image · Cached")
         elif key == row.stage:
@@ -229,7 +234,7 @@ def checklist(row, data, project):
         elif row.phase == "WAITING" and key == "rebase":
             lines.append(f"⏸ {text} · Answer the question in this topic")
         elif key in times:
-            failed = row.stage == "action" and row.phase != "WAITING" and key == last_stage
+            failed = row.stage == "action" and row.phase not in ("WAITING", "DONE") and key == last_stage
             icon = "❌" if failed else "✅"
             lines.append(f"{icon} {text} · {duration(times[key])}")
         elif row.stage == "done" or index < current_index:
@@ -327,6 +332,11 @@ async def load(conn, task_id, now=None):
         data = json.loads(row.snapshot)
         plan = data.get("versioning") or {}
         p.url = data.get("url", p.url)
+        if row.release_pull:
+            p.original_url = p.url
+            p.url = json.loads(row.release_pull)["url"]
+        elif data.get("original_pr"):
+            p.original_url = data["original_pr"]["url"]
         p.stage = row.stage
         p.version = plan.get("version")
         p.previous = plan.get("previous")
@@ -338,6 +348,8 @@ async def load(conn, task_id, now=None):
         p.elapsed = now - row.since
         if row.phase == "WAITING":
             p.reason = "Answer the rebase question in this topic."
+        elif row.release_pull and row.phase == "DONE" and row.stage == "action":
+            p.reason = "CI passed. Confirm the release PR or use /details."
         elif row.phase == "UPDATED" and row.stage == "action":
             p.reason = "Review the conflict resolution and confirm Release again."
         else:

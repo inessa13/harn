@@ -44,6 +44,18 @@ Implement a read-only plan from pinned `master` and recorded change evidence, re
 
 Return the exact tag name if that repository requires one, or no tag for deployment without a tag gate. The repository must supply its own tag producer; harn only reads the exact ref and peels annotated tags. Test the policy with other configured and unconfigured services, invalid handler output, and present, missing and conflicting tag evidence where applicable. Do not apply another repository's rules by default.
 
+### Release personal_site to staging
+
+Enable `release_versioning = "personal-site-v1"` only on the existing `projects.personal_site` entry for `bitbucket.org/davo/personal_site` after the installation PR has merged, its exact `v1.2.0` tag has been verified and the updated harn is running. Keep the staging deployment and verification profiles in place. The Bitbucket integration needs access to repository commits, pull requests, Pipelines runs and steps, Git branches and the existing deployment controls.
+
+Ordinary PRs can keep all three declarations unchanged. **Release** and **/auto** use this task's recorded change summary to choose patch for maintenance or fixes and minor for features, breaking, mixed or uncertain changes. Harn edits only the version values in `pyproject.toml`, `web/__init__.py` and the virtual site package in `uv.lock`. A prepared bump must match the plan.
+
+- For an open PR, review the version and tag. Harn prepares the existing branch after any replay, independently verifies the candidate and checks the latest PR pipeline against both tips. **Check release version**, **Django tests**, **Build web and nginx** and the run itself must all pass.
+- For an unversioned merge, **Release** starts preparation of a version-only PR on `ai/release-task-<id>` from current master. Review both PR links and confirm merge and deployment after CI. Cancellation leaves the verified PR available from `/details`. Active automation uses the same checks without a second prompt. A changed base or foreign release head blocks the saved plan.
+- For a correctly versioned manual merge, harn verifies the original merge and tag directly. A release requires successful staging of the tagged commit. The tag producer runs on Bitbucket master updates with step-scoped credentials and never deploys.
+
+If creation or a merge is uncertain, inspect the recorded branch and PR before intervening. Harn reconciles remote state without resending ambiguous requests. After a five-minute tag timeout, inspect the master pipeline for that merge and use **Retry deployment** in `/details` to recheck the exact tag. A failed deployment retries the same commit. Never move a conflicting tag. Cleanup checks each branch against its own verified SHA. Standalone deployment, `/rel` and `/rollback` retain their staging behavior.
+
 ### Release davo-tools by tag
 
 After the davo-tools workflow is on master and this harn version is running, enable `release_versioning = "davo-tools-v1"` only under `[projects.davo-tools]` in the trusted catalog. The repository must be `github.com/inessa13/davo-tools`. Use the existing verification command. Allow the API token to read Actions runs and jobs. The release needs no staging history, deployment permissions or `deploy.yml`. The default completion mode for other projects and older snapshots remains staging.

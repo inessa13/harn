@@ -149,7 +149,7 @@ def version_status(data):
         return "Release versioning is not configured for this project."
     if not plan.get("version"):
         return "Historical unversioned release; no tag is required."
-    if versioning.tag_completion(plan):
+    if plan.get("previous"):
         return f"Version: {plan['previous']} → {plan['version']}\nExpected tag: {plan['tag']}"
     tag = f" · Expected tag: {plan['tag']}" if plan["tag"] else ""
     return f"Release version: {plan['version']}{tag}"
@@ -157,14 +157,23 @@ def version_status(data):
 
 async def proposal(settings, project, *, standalone=False, waiting=False, preview=False, prepared=False):
     api, ci = await adapters(settings, project)
+    original = getattr(project, "original_pr", None)
     discover = not project.candidate and not project.merge_sha
-    live = await inspect(api, project, discover=discover)
+    live = await inspect(api, project, discover=discover and not original)
     pr = live.pr
     external = pr.sha != project.sha
     replacement = pr.number != project.pr_number
     plan = None
     saved = getattr(project, "release_versioning", None)
     policy = None if standalone or (project.candidate and not saved) else release_policy(api, pr.repository)
+    evidence = getattr(project, "release_evidence", "")
+    supplement = None
+    if original:
+        if standalone or policy != versioning.SITE_POLICY:
+            raise Blocked("A prepared site release requires its original version policy and verified branch.")
+        prepared = True
+        if pr.state == PullState.OPEN and live.master != original["base"]:
+            raise Blocked("Master changed after preparation of the release PR. Review the saved release branch.")
     if pr.state == PullState.OPEN:
         if not discover:
             raise Blocked("The saved deployment requires a merged PR. Check the previous deployment.")
@@ -193,7 +202,7 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             current = await api.ancestor(live.master, pr.sha)
         if policy:
             plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master,
-                                           getattr(project, "release_evidence", ""), settings=settings)
+                                           evidence, settings=settings)
         if not standalone:
             if current and not external and not waiting and (not policy or prepared):
                 if not live.current_base:
@@ -210,32 +219,46 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             raise Blocked("Only an open PR can be rebased.")
         if pr.state == PullState.CLOSED:
             raise Blocked("PR closed without merge.")
-        parent = await prove(api, live)
-        if saved:
+        parent = await prove(api, live, original["base"] if original else None)
+        plan = None
+        if saved and project.candidate:
             if saved["policy"] != policy:
                 raise Blocked("The saved release versioning policy changed. Restore it before retrying.")
             plan = saved
         elif policy:
-            plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, "",
-                                           merge=live.merge, parent=parent, settings=settings) or {"policy": policy}
+            plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, evidence,
+                                           merge=live.merge, parent=parent, settings=settings)
+            if policy == versioning.SITE_POLICY and not plan:
+                if original:
+                    raise Blocked("The prepared release merge lost its version advance.")
+                plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, evidence,
+                                               settings=settings)
+                supplement = dict(source=f"ai/release-task-{project.task_id}",
+                                  title=f"Release personal_site {plan['version']}")
+            plan = plan or {"policy": policy}
         action = "retry" if project.candidate else "manual"
         candidate = project.candidate or (live.merge if plan and plan.get("tag") else live.master)
+        if supplement:
+            action, candidate = "update", None
         if project.candidate and (project.merge_sha != live.merge
                                   or not await api.ancestor(live.merge, candidate)
                                   or not await api.ancestor(candidate, live.master)):
             raise Blocked("The saved deployment commit is no longer eligible.")
     staging, included = None, True
     versioning.validate_completion(pr.repository, plan)
-    if versioning.tag_completion(plan):
+    if policy == versioning.SITE_POLICY and action in ("merge", "update"):
+        if await asyncio.to_thread(versioning.tag_target, pr.repository, plan["tag"], settings) is not None:
+            raise Blocked(f"Expected tag {plan['tag']} is already in use. Review the version plan.")
+    if versioning.requires_ci(pr.repository, plan):
         if (action == "merge" and live.ready and live.current_base
                 and not await api.release_version_passed(live)):
             if not waiting:
-                raise Blocked("Check release version has not passed for the current head and master.")
+                raise Blocked("Check release version or required CI has not passed for the current head and master.")
             live = replace(live, ready=False)
-    elif not standalone:
+    if not standalone and not versioning.tag_completion(plan):
         if action == "merge" and pr.repository.host == Host.GITHUB:
             await ci.verified_workflow(pr.sha)
-        staging = await ci.preflight(candidate or pr.sha)
+        staging = await ci.preflight(live.master if supplement else candidate or pr.sha)
         included = await api.ancestor(staging["sha"], candidate or live.master)
         if not candidate and not included:
             included = await api.ancestor(staging["sha"], pr.sha)
@@ -245,6 +268,10 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
                     candidate=candidate, staging=staging, warning=not included)
     if plan:
         snapshot["versioning"] = plan
+    if original:
+        snapshot["original_pr"] = original
+    if supplement:
+        snapshot.update(supplement=supplement, approval=project.approval, current=True)
     if pr.state == PullState.OPEN:
         snapshot.update(approval=project.approval, current=current)
         if external:
@@ -269,12 +296,27 @@ async def describe(data, settings, live=None):
     shas = (data["head"], external, data["master"], staging, data["candidate"], live.destination if older else None)
     revisions = await labels(settings, data["repository"], (sha for sha in shas if sha))
     title = "Confirm rebase" if standalone else "Confirm release"
+    if data.get("supplement"):
+        title = "Prepare release PR"
     text = f"{title}\n\nTask: #{data['task']}\nService: {data['alias']}\n"
     tagged = versioning.tag_completion(data.get("versioning"))
     if tagged:
         text = f"Release · {data['alias']}\n{version_status(data)}\n\nTask: #{data['task']}\n"
     elif not standalone:
         text += f"Environment: staging\n{version_status(data)}\n"
+    if data.get("supplement"):
+        return (text + f"Original PR: #{data['number']} · Merged {data['url']}\n"
+                f"Preparing {data['supplement']['title']} from {short(data['master'])}.\n"
+                "Confirm merge and staging deployment after verification and CI pass.")
+    if original := data.get("original_pr"):
+        text += f"Original PR: #{original['number']} · Merged {original['url']}\n"
+        if data["action"] == "merge":
+            text += f"Release PR: #{data['number']} · CI passed {data['url']}\n"
+            text += f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n"
+            text += "Merge, verify the exact tag and deploy this merge to staging."
+            if data["warning"]:
+                text += "\n⚠️ Deployment could remove changes from the current staging revision."
+            return text
     if previous:
         text += f"Previous PR: #{previous['number']} {previous['url']}\n"
     text += f"Pull request: #{data['number']} {data['url']}\nBranch: {data['source']} → master\n"
@@ -424,7 +466,11 @@ async def callback(settings, store, message, action, key, *, click=None):
                     raise Blocked("Service reservation changed during preview. Review the latest status.")
                 token = await journal.save_preview(conn, message, project, version, data,
                                                    origin_update=click.update_id if click else None)
-                if data["action"] == "retry" and versioning.tag_completion(data.get("versioning")):
+                if data.get("supplement"):
+                    if not await journal.consume_locked(conn, message, token, True):
+                        raise Blocked(STALE)
+                    markup = None
+                elif data["action"] == "retry" and versioning.tag_completion(data.get("versioning")):
                     if not await journal.consume_locked(conn, message, token, True):
                         raise Blocked(STALE)
                     text = f"Checking {data['versioning']['tag']} on saved merge {short(data['merge'])}."
@@ -432,7 +478,7 @@ async def callback(settings, store, message, action, key, *, click=None):
                 else:
                     markup = confirmation(token, action == "b", data)
                 if click:
-                    await controls.finish(conn, click, text, markup, notify=markup is not None)
+                    await controls.finish(conn, click, text, markup, notify=bool(markup or data.get("supplement")))
                 else:
                     await conn.exec_driver_sql("""
                         INSERT INTO processed_updates(update_id,chat_id,thread_id,reply,markup) VALUES(?,?,?,?,?)
@@ -519,6 +565,21 @@ def new_deployment(repo, deployment, staging):
     return deployment not in (staging["latest"], staging["current"])
 
 
+async def plan_delivered(store, token):
+    async with store.engine.connect() as conn:
+        notice = (await conn.exec_driver_sql("""
+            SELECT t.plan_sent,e.next_attempt_at FROM release_previews p
+            LEFT JOIN release_tracks t USING(token)
+            LEFT JOIN release_progress e ON e.task_id=p.task_id
+            WHERE p.token=? AND p.automation_id IS NOT NULL
+        """, (token,))).first()
+    if notice and not notice.plan_sent:
+        if notice.next_attempt_at is None:
+            raise Blocked("The automatic version plan could not be delivered to the task topic.")
+        return False
+    return True
+
+
 async def resume(settings, store, row):
     data = json.loads(row.snapshot)
     automatic = getattr(row, "automation_id", None)
@@ -589,6 +650,9 @@ async def resume(settings, store, row):
         raise Blocked(STALE)
     if automatic and not tag and live.master != row.candidate:
         raise Blocked("Master changed after the merge. Review the deployment plan manually.")
+    if (automatic and data["action"] == "manual" and plan.get("policy") == versioning.SITE_POLICY
+            and not await plan_delivered(store, row.token)):
+        return
     if tag and not await tag_ready(store, row, repo, tag, settings):
         return
     if tagged:
@@ -654,7 +718,7 @@ async def check(settings, store, row):
         if (row.phase == "MERGED" and isinstance(exc, ProviderError)
                 and exc.kind in (Failure.TRANSPORT, Failure.THROTTLED) and row.phase_age < TAG_WAIT_SECONDS):
             plan = json.loads(row.snapshot).get("versioning")
-            if versioning.tag_completion(plan):
+            if versioning.tag_completion(plan) or (plan or {}).get("policy") == versioning.SITE_POLICY:
                 await journal.waiting_for_tag(store, row, plan["tag"])
                 return
         if row.phase in ("CONFIRMED", "MERGED"):
@@ -664,7 +728,11 @@ async def check(settings, store, row):
 
 
 def auto_plan(data):
-    if data["action"] not in ("merge", "update") or data.get("external_head") or data.get("previous_pr"):
+    proven_site = (data["action"] == "manual"
+                   and (data.get("versioning") or {}).get("policy") == versioning.SITE_POLICY
+                   and data.get("candidate") == data.get("merge") and full_sha(data.get("merge")))
+    if ((data["action"] not in ("merge", "update") and not proven_site)
+            or data.get("external_head") or data.get("previous_pr")):
         raise Blocked("An external head, replacement PR, manual merge or deployment retry requires manual confirmation.")
     if data["warning"]:
         raise Blocked("This plan may remove staging changes. Review the staging warning manually.")

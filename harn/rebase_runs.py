@@ -22,7 +22,10 @@ async def migrate(conn):
         )
     """)
     await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS rebase_project ON rebases(task_id,alias)")
-    if "release_conflicts" not in {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(rebases)")}:
+    columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(rebases)")}
+    if "release_pull" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE rebases ADD COLUMN release_pull TEXT")
+    if "release_conflicts" not in columns:
         await conn.exec_driver_sql("ALTER TABLE rebases ADD COLUMN release_conflicts INTEGER NOT NULL DEFAULT 0")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS rebase_turns (
@@ -59,6 +62,11 @@ def matches_pull(project, data):
     )
 
 
+def original_pull(data):
+    return dict(number=data["number"], url=data["url"], head=data["head"], source=data["source"],
+                merge=data["merge"], base=data["master"])
+
+
 def verified_update(row, data):
     source = data.get("external_head", row.head)
     if not full_sha(source) or ("external_head" in data and source == row.head):
@@ -93,6 +101,7 @@ async def project(conn, publication, implementation):
         original=publication.sha,
         rebase=history[-1] if history else None,
         broken=False,
+        original_pr=None,
     )
     for r in history:
         if not r.confirmed:
@@ -123,6 +132,20 @@ async def project(conn, publication, implementation):
             break
         p.sha = r.candidate
         p.pr_number, p.pr_url = data["number"], data["url"]
+        if data.get("supplement"):
+            pull = json.loads(r.release_pull or "{}")
+            number = pull.get("number")
+            repo = Repository.parse(p.repository)
+            if (not full_sha(data.get("merge")) or not full_sha(r.master)
+                    or p.original_pr or repo.host != Host.BITBUCKET
+                    or type(number) is not int or number <= 0 or number == p.pr_number
+                    or pull.get("url") != f"https://{repo.host}/{repo.path}/pull-requests/{number}"
+                    or data["supplement"]["source"] != f"ai/release-task-{p.task_id}"):
+                p.broken = True
+                break
+            p.original_pr = original_pull(data)
+            p.pr_number, p.pr_url = number, pull["url"]
+            p.source = data["supplement"]["source"]
     return p
 
 

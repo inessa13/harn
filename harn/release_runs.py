@@ -7,7 +7,7 @@ from . import finalization_runs, rebase_runs, release_progress, verification_run
 from .git_urls import Repository
 from .interfaces import full_sha
 from .revision_labels import label, short
-from .release_versioning import tag_completion, tag_url
+from .release_versioning import SITE_POLICY, tag_completion, tag_url
 
 
 def service(url):
@@ -346,11 +346,16 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             plan = info.get("versioning")
             tagged = tag_completion(plan)
             links = []
-            if tagged:
+            if tagged or (plan or {}).get("policy") == SITE_POLICY:
                 text = (f"{title} · {row.alias}\n\nVersion: {plan['version']}\n"
                         f"{'Tag' if state == 'RELEASED' else 'Expected tag'}: {plan['tag']}\n"
                         f"Commit: {short(row.merge_sha or info['head'])}")
-                links.append(("Pull request", info["url"]))
+                if not tagged:
+                    text += "\nEnvironment: staging"
+                if original := info.get("original_pr"):
+                    links.extend([("Original PR", original["url"]), ("Release PR", info["url"])])
+                else:
+                    links.append(("Pull request", info["url"]))
                 if state == "RELEASED":
                     links.append(("View tag", tag_url(info["repository"], plan["tag"])))
             else:

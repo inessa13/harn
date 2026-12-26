@@ -98,7 +98,7 @@ def apply_files(path, expected, files):
         raise Blocked("Unresolved conflict or invalid changes.")
 
 
-def replay(root, row, repo, solutions, *, source_sha=None, settings=None):
+def replay(root, row, repo, solutions, *, source_sha=None, settings=None, release_only=False):
     """Reconstruct interrupted replay from immutable inputs and accepted resolutions."""
     head = row.head if source_sha is None else source_sha
     if not full_sha(head) or not full_sha(row.master):
@@ -117,6 +117,13 @@ def replay(root, row, repo, solutions, *, source_sha=None, settings=None):
         "--template=",
         "--object-format=" + ("sha1" if len(head) == 40 else "sha256"),
     )
+    if release_only:
+        remote_git(repo, settings, "fetch", ("--no-tags", "--no-recurse-submodules"),
+                   "refs/heads/master", cwd=path, failure="Could not fetch master for release preparation.")
+        if local(path, "rev-parse", "FETCH_HEAD") != row.master:
+            raise Blocked("Master changed before release preparation.")
+        local(path, "checkout", "--detach", row.master)
+        return row.master, None
     source = f"refs/heads/ai/task-{row.task_id}"
     remote_git(
         repo, settings, "fetch", ("--no-tags", "--no-recurse-submodules"),

@@ -35,7 +35,7 @@ def api_client(host: Host, operation: str, settings: Settings | None,
 async def request(client: httpx.AsyncClient, host: Host, operation: str,
                   path: str, *, params=None, payload=None, expected_status: int | tuple | None = None, put=False) -> httpx.Response:
     """Never retry a write. A successful POST can outlive its response."""
-    pattern = r"/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*(?:/\{[0-9a-f-]{36}\})?"
+    pattern = r"/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*(?:/\{[0-9a-f-]{36}\}(?:/steps)?)?"
     if not re.fullmatch(pattern, path) or set(path.split("/")) & {".", ".."}:
         raise ProviderError(host, operation, Failure.MALFORMED)
     write = payload is not None
