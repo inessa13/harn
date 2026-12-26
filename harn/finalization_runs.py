@@ -72,13 +72,17 @@ async def announcement(conn, task_id):
     for project in await conn.exec_driver_sql("""
         SELECT a.alias,a.run_url,a.candidate,a.merge_sha,json_extract(s.binding,'$.pr_url') AS pr_url,
                json_extract(s.binding,'$.repository') AS repository,
+               json_extract(s.binding,'$.original_url') AS original_url,
                json_extract(COALESCE(r.merge_snapshot,p.snapshot),'$.versioning') AS plan
         FROM finalization_steps s JOIN release_attempts a ON a.id=json_extract(s.binding,'$.attempt_id')
         JOIN release_previews p ON p.token=a.token LEFT JOIN rebases r ON r.token=a.token
-        WHERE s.task_id=? AND s.kind='branch' ORDER BY a.alias
+        WHERE s.task_id=? AND s.kind='branch' AND s.step='branch:'||a.alias ORDER BY a.alias
     """, (task_id,)):
         buttons = [{"text": f"{project.alias} · {label}", "url": url}
                    for label, url in (("Pull request", project.pr_url), ("View deployment", project.run_url)) if url]
+        if project.original_url:
+            buttons[0]["text"] = f"{project.alias} · Release PR"
+            buttons.insert(0, {"text": f"{project.alias} · Original PR", "url": project.original_url})
         plan = json.loads(project.plan) if project.plan else None
         version = f" · v{plan['version']}" if plan and plan.get("version") else ""
         commit = project.candidate or project.merge_sha
@@ -140,13 +144,21 @@ async def schedule(conn, task_id, projects):
             JOIN release_previews p USING(token) LEFT JOIN rebases r USING(token) WHERE a.id=?
         """, (project.attempt_id,))).one()
         snapshot = json.loads(evidence.snapshot)
-        await enqueue(conn, task_id, "branch:" + project.alias, "branch", {
+        binding = {
             "alias": project.alias, "repository": project.repository, "source": project.source,
             "target": snapshot.get("target"), "publication_target": project.target,
             "pr_number": project.pr_number, "pr_url": project.pr_url,
             "sha": project.sha, "merge_sha": project.merge_sha, "attempt_id": project.attempt_id,
             "broken": project.broken or snapshot.get("head") != project.sha,
-        })
+        }
+        original = snapshot.get("original_pr")
+        if original:
+            binding["broken"] |= original != project.original_pr
+            await enqueue(conn, task_id, "branch:original:" + project.alias, "branch", dict(
+                binding, source=original["source"], sha=original["head"], merge_sha=original["merge"],
+                pr_number=original["number"], pr_url=original["url"]))
+            binding["original_url"] = original["url"]
+        await enqueue(conn, task_id, "branch:" + project.alias, "branch", binding)
     if released and len(released) == len(projects) and not any(project.broken for project in released):
         stamp = (await conn.exec_driver_sql("""
             SELECT MAX(unixepoch(updated_at)) FROM release_attempts WHERE task_id=? AND state='RELEASED'

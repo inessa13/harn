@@ -196,3 +196,43 @@ def test_davo_refuses_unsafe_preparation(davo, monkeypatch, case):
         versioning.prepare(path, repo, plan, candidate)
     assert not (path / "executed").exists()
     assert git(path, "rev-parse", "HEAD") == candidate
+
+
+def site_metadata(path, version="1.2.0"):
+    (path / "web").mkdir(exist_ok=True)
+    (path / "web/__init__.py").write_bytes(f"raise Exception\r\n__version__ = '{version}'  # site\r\n".encode())
+    (path / "pyproject.toml").write_text(f'[project]\nname = "personal-site"\nversion = "{version}"\n')
+    (path / "uv.lock").write_text(
+        'version = 1\n[[package]]\nname = "other"\nversion = "1.2.0"\nsource = { registry = "index" }\n'
+        f'[[package]]\nname = "personal-site"\nversion = "{version}"\nsource = {{ virtual = "." }}\n'
+    )
+
+
+def test_site_metadata_and_manual_release(tmp_path, monkeypatch):
+    git(tmp_path, "init", "-b", "master")
+    site_metadata(tmp_path)
+    git(tmp_path, "add", ".")
+    git(tmp_path, "commit", "-m", "Site")
+    monkeypatch.setattr(Repository, "remote", property(lambda self: str(tmp_path)))
+    base = git(tmp_path, "rev-parse", "HEAD")
+    repo = versioning.PERSONAL_SITE
+    config = {"release_versioning": "personal-site-v1"}
+    assert versioning.resolve(repo, {}) is None
+    with pytest.raises(Blocked):
+        versioning.resolve(Repository.parse("https://bitbucket.org/davo/ws2"), config)
+    policy = versioning.resolve(repo, config)
+    plan = versioning.read_plan(repo, policy, base, "fix: Reports")
+    assert plan == dict(policy=policy, previous="1.2.0", version="1.2.1", tag="v1.2.1")
+    assert versioning.requires_ci(repo, plan) and not versioning.tag_completion(plan)
+    assert versioning.tag_url(repo.url, plan["tag"]) == repo.url + "/src/v1.2.1"
+    candidate = versioning.prepare(tmp_path, repo, plan, base)
+    assert versioning.prepare(tmp_path, repo, plan, candidate) == candidate
+    assert (tmp_path / "web/__init__.py").read_bytes() == b"raise Exception\r\n__version__ = '1.2.1'  # site\r\n"
+    assert 'name = "other"\nversion = "1.2.0"' in (tmp_path / "uv.lock").read_text()
+    assert versioning.read_plan(repo, policy, candidate, "fix: Reports", merge=candidate, parent=base) == plan
+    with pytest.raises(Blocked, match="1.3.0"):
+        versioning.read_plan(repo, policy, candidate, "feat: Reports", merge=candidate, parent=base)
+    site_metadata(tmp_path, "1.3.0")
+    git(tmp_path, "commit", "-am", "Unexpected advance")
+    with pytest.raises(Blocked, match="1.3.0.*1.2.1"):
+        versioning.prepare(tmp_path, repo, plan, git(tmp_path, "rev-parse", "HEAD"))

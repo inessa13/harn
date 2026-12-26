@@ -31,7 +31,9 @@ async def branch_tip(repo, ref):
 
 
 async def clean_branch(settings, task_id, project):
-    if (project.broken or project.source != f"ai/task-{task_id}" or project.target != "master"
+    release_branch = bool(getattr(project, "original_url", None))
+    expected = f"ai/release-task-{task_id}" if release_branch else f"ai/task-{task_id}"
+    if (project.broken or project.source != expected or project.target != "master"
             or project.source == project.publication_target or not full_sha(project.sha)
             or not full_sha(project.merge_sha)):
         raise Blocked("The saved released PR or source ref is inconsistent.")
@@ -60,7 +62,8 @@ async def clean_branch(settings, task_id, project):
         failure = None
         try:
             await asyncio.to_thread(push_verified, root, identity, ":" + ref, settings,
-                                    lease=(task_id, project.sha), delete=True)
+                                    lease=(task_id, project.sha), delete=True,
+                                    **({"release_branch": True} if release_branch else {}))
         except WorkspaceError as exc:
             failure = exc
         observed = await branch_tip(repo, ref)

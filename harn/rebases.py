@@ -19,7 +19,7 @@ from . import task_releases as release
 from . import release_versioning as versioning
 from .git_transport import PushRejected, WorkspaceError, push_verified
 from .git_urls import Repository
-from .interfaces import Blocked, PullState
+from .interfaces import Blocked, Failure, ProviderError, PullState
 from .revisions import RevisionError, approved_files
 from .status import checkpoint, retrying
 
@@ -125,7 +125,10 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
             version = await releases.generation(conn, releases.service(project.repository))
             if version is not None:
                 token = await releases.save_preview(conn, row, project, version, preview)
-                message += "\n\n" + preview_text
+                if preview.get("original_pr"):
+                    message = preview_text
+                else:
+                    message += "\n\n" + preview_text
                 markup = release.confirmation(token, preview["action"] == "rebase", preview)
         await journal.notice(conn, result, message, markup)
 
@@ -162,8 +165,11 @@ async def checked_project(store, row):
         return p
 
 
-def merge_snapshot(data, candidate):
+def merge_snapshot(data, candidate, release_pull=None):
     """After confirmation the projected publication already includes both changes."""
+    if release_pull:
+        data["original_pr"] = journal.original_pull(data)
+        data.update(json.loads(release_pull), source=data.pop("supplement")["source"], merge=None)
     data.pop("external_head", None)
     data.pop("previous_pr", None)
     data.update(head=candidate, action="merge", current=True)
@@ -180,7 +186,7 @@ async def validate(settings, store, row):
         settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed, **kwargs
     )
     if row.confirmed:
-        merge_snapshot(data, row.candidate)
+        merge_snapshot(data, row.candidate, row.release_pull)
     release.compare(data, fresh)
     return p, api, live
 
@@ -188,20 +194,10 @@ async def validate(settings, store, row):
 async def prepare(settings, store, row):
     data = json.loads(row.snapshot)
     plan = data.get("versioning")
-    if plan:
-        async with store.engine.connect() as conn:
-            notice = (await conn.exec_driver_sql("""
-                SELECT t.plan_sent,e.next_attempt_at FROM release_previews p
-                LEFT JOIN release_tracks t USING(token)
-                LEFT JOIN release_progress e ON e.task_id=p.task_id
-                WHERE p.token=? AND p.automation_id IS NOT NULL
-            """, (row.token,))).first()
-        if notice and not notice.plan_sent:
-            if notice.next_attempt_at is None:
-                raise Blocked("The automatic version plan could not be delivered to the task topic.")
-            return
+    if plan and not await release.plan_delivered(store, row.token):
+        return
     p, _, _ = await validate(settings, store, row)
-    source = data.get("external_head", row.head)
+    source = row.master if data.get("supplement") else data.get("external_head", row.head)
     if not plan and data["current"] and source == row.head:
         if "previous_pr" in data:
             async with store.engine.begin() as conn:
@@ -227,7 +223,7 @@ async def prepare(settings, store, row):
     else:
         candidate, context = await asyncio.to_thread(
             rebase_git.replay, settings.workspace_root, row, Repository.parse(p.repository), solutions,
-            source_sha=source, settings=settings,
+            source_sha=source, settings=settings, release_only=bool(data.get("supplement")),
         )
         if (candidate == source) != data["current"]:
             raise Blocked("Git ancestry differs from the confirmed preview.")
@@ -272,7 +268,10 @@ async def send(settings, store, row):
         bare = Path(temp) / "trusted.git"
         if not unchanged:
             await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare)
-        p, _, _ = await validate(settings, store, row)
+        p, api, _ = await validate(settings, store, row)
+        supplement = data.get("supplement")
+        if supplement and await api.find_pull_request(supplement["source"], "master"):
+            raise Blocked("An unrelated PR already uses the release branch. Review it before retrying.")
         async with store.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             saved = await inputs(conn, row, p)
@@ -293,14 +292,16 @@ async def send(settings, store, row):
             pushing = await journal.move(conn, row, "PUSHING")
             if not pushing:
                 return
+        branch = supplement["source"] if supplement else data["source"]
         try:
             await asyncio.to_thread(
                 push_verified,
                 bare,
                 Repository.parse(p.repository),
-                f"{row.candidate}:refs/heads/ai/task-{row.task_id}",
+                f"{row.candidate}:refs/heads/{branch}",
                 settings,
-                lease=(row.task_id, source),
+                lease=(row.task_id, "" if supplement else source),
+                release_branch=bool(supplement),
             )
         except PushRejected as exc:
             async with store.engine.begin() as conn:
@@ -310,8 +311,51 @@ async def send(settings, store, row):
             pass
 
 
+async def release_pull(settings, store, row, data):
+    """Reconcile every uncertain write by reading the exact verified branch and PR."""
+    branch = data["supplement"]["source"]
+    api = release.provider_for(Repository.parse(data["repository"]), settings)
+    tip = await release.source_tip(api, branch)
+    if tip != row.candidate:
+        await stop(store, row, "Release branch changed. Inspect the remote branch before continuing.")
+        return
+    pull = await api.find_pull_request(branch, "master")
+    if not pull:
+        if row.phase in ("CREATING_PR", "PR_UNKNOWN"):
+            raise Blocked("Release PR creation is unconfirmed. Check Bitbucket before continuing.")
+        # The push is proven. Check the original merge and current master again before the POST.
+        try:
+            _, api, _ = await validate(settings, store, row)
+        except Blocked as exc:
+            await stop(store, row, f"{exc} No release PR created.")
+            return
+        async with store.engine.begin() as conn:
+            creating = await journal.move(conn, row, "CREATING_PR", remote_tip=tip)
+            if not creating:
+                return
+        try:
+            await api.create_pull_request(branch, "master", data["supplement"]["title"], data["approval"])
+        except ProviderError as exc:
+            if exc.kind not in (Failure.UNCERTAIN, Failure.CONFLICT):
+                async with store.engine.begin() as conn:
+                    await journal.move(conn, creating, "INTERRUPTED", reason=release.diagnostic(exc))
+        except Exception:
+            # The POST may have reached the provider. Never repeat it after a lost response.
+            pass
+        return
+    if (pull.repository != api.repository or pull.source != branch or pull.target != "master"
+            or pull.state != PullState.OPEN or pull.sha != tip
+            or pull.description.strip() != f"Approved specification: {data['approval']}"):
+        raise Blocked("The release PR differs from the verified branch or approval.")
+    async with store.engine.begin() as conn:
+        await journal.move(conn, row, "UPDATED", confirmed=1, remote_tip=tip, pr_tip=pull.sha, reason=None,
+                           release_pull=json.dumps(dict(number=pull.number, url=pull.url)))
+
+
 async def reconcile(settings, store, row):
     data = json.loads(row.snapshot)
+    if data.get("supplement"):
+        return await release_pull(settings, store, row, data)
     api = release.provider_for(Repository.parse(data["repository"]), settings)
     live = await api.inspect_pull(data["number"])
     pr = live.pr
@@ -376,7 +420,12 @@ async def updated(settings, store, row):
     reason = ("Release version verified." if data.get("versioning") else
               "Verified commit accepted." if data["current"] and row.candidate == source else
               "Conflict resolution verified." if row.conflicted else "Clean rebase verified.")
-    await stop(store, row, reason + " Continuing release.", "DONE", merge_snapshot(data, row.candidate))
+    snapshot = merge_snapshot(data, row.candidate, row.release_pull)
+    if row.release_pull and not row.automation_id:
+        await stop(store, row, "Release PR verified. Confirm merge and staging.", "DONE",
+                   preview=snapshot, settings=settings)
+    else:
+        await stop(store, row, reason + " Continuing release.", "DONE", snapshot)
 
 
 async def drive(settings, store, row):
@@ -391,7 +440,7 @@ async def drive(settings, store, row):
             await prepare(settings, store, row)
         elif row.phase == "VERIFIED":
             await send(settings, store, row)
-        elif row.phase in ("PUSHING", "UNKNOWN"):
+        elif row.phase in ("PUSHING", "UNKNOWN", "CREATING_PR", "PR_UNKNOWN"):
             await reconcile(settings, store, row)
         elif row.phase == "UPDATED":
             await updated(settings, store, row)
@@ -400,8 +449,14 @@ async def drive(settings, store, row):
     except Exception as exc:
         if row.phase in TERMINAL:
             log.warning("Rebase cleanup pending for task %s", row.task_id)
-        elif row.phase in ("PUSHING", "UNKNOWN"):
-            if row.phase == "PUSHING":
+        elif row.phase in ("PUSHING", "UNKNOWN", "CREATING_PR", "PR_UNKNOWN"):
+            if row.phase == "CREATING_PR":
+                async with store.engine.begin() as conn:
+                    reason = "Release PR outcome unknown. Checking Bitbucket without repeating creation."
+                    result = await journal.move(conn, row, "PR_UNKNOWN", reason=reason)
+                    if result:
+                        await journal.notice(conn, result, reason)
+            elif row.phase == "PUSHING":
                 async with store.engine.begin() as conn:
                     result = await journal.move(conn, row, "UNKNOWN", reason=UNKNOWN)
                     if result:
@@ -430,7 +485,7 @@ async def poll(settings, store):
         rows = (
             await conn.exec_driver_sql(
                 """
-            SELECT r.*,p.user_id,p.chat_id,p.thread_id,p.snapshot FROM rebases r JOIN release_previews p USING(token)
+            SELECT r.*,p.user_id,p.chat_id,p.thread_id,p.snapshot,p.automation_id FROM rebases r JOIN release_previews p USING(token)
             WHERE p.chat_id=? AND r.cleaned=0 AND r.phase NOT IN ('WAITING','RESOLVING','VERIFYING')
                 AND NOT EXISTS (SELECT 1 FROM rebase_turns q WHERE q.token=r.token AND q.cleaned=0)
                 AND NOT EXISTS (SELECT 1 FROM rebase_checks c WHERE c.token=r.token AND c.cleaned=0)

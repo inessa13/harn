@@ -99,7 +99,7 @@ class HostedRepository(ABC):
                 version = stable_version(tag[1:]) if tag.startswith("v") else None
                 if version is None:
                     continue
-                target = entry["commit"]["sha"] if github else entry["target"]["hash"]
+                target = entry["commit"]["sha"] if github else await self.revision(entry["target"]["hash"])
                 if not full_sha(target):
                     raise ValueError
                 if github or entry["target"]["type"] == "commit":
@@ -168,6 +168,17 @@ class HostedRepository(ABC):
                 pass
             raise ProviderError(host, "release inspection", Failure.MALFORMED)
 
+    async def revision(self, value, operation="commit revision"):
+        if full_sha(value):
+            return value
+        if (self.repository.host == Host.BITBUCKET and isinstance(value, str)
+                and re.fullmatch("[0-9a-f]{12,39}", value)):
+            commit = await self._read(f"commit/{value}")
+            sha = commit.get("hash")
+            if full_sha(sha) and len(sha) == 40 and sha.startswith(value):
+                return sha
+        raise ProviderError(self.repository.host, operation, Failure.MALFORMED)
+
     async def inspect_pull(self, number):
         host = self.repository.host
         if type(number) is not int or number <= 0:
@@ -176,24 +187,25 @@ class HostedRepository(ABC):
         item = await self._read(f"{'pulls' if github else 'pullrequests'}/{number}")
         try:
             _, source, _, target = self._branches(item)
-            pr = self._parse(item, number, source, target)
+            pr = await self._parse(item, number, source, target)
             if not pr or type(item[self.number_key]) is not int or item[self.number_key] != number:
                 raise ValueError
             merge = None
             if pr.state == PullState.MERGED:
                 merge = item["merge_commit_sha"] if github else item["merge_commit"]["hash"]
-                if not full_sha(merge):
-                    raise ValueError
+                merge = await self.revision(merge)
             if github:
                 ready = item.get("mergeable") is True and item.get("mergeable_state") == "clean"
                 base = item["base"].get("sha")
             else:
                 ready = not item.get("conflicted") and item.get("mergeable", True) is True
                 base = (item["destination"].get("commit") or {}).get("hash")
+            if not github and base:
+                base = await self.revision(base, "missing or invalid PR destination revision")
             if not full_sha(base):
                 raise ProviderError(host, "missing or invalid PR destination revision", Failure.MALFORMED)
             master = await self._read("branches/master" if github else "refs/branches/master")
-            tip = master["commit"]["sha"] if github else master["target"]["hash"]
+            tip = master["commit"]["sha"] if github else await self.revision(master["target"]["hash"])
             if master["name"] != "master" or not full_sha(tip):
                 raise ValueError
             draft = bool(item.get("draft"))
@@ -207,7 +219,7 @@ class HostedRepository(ABC):
             data = await self._read(f"{'commits' if github else 'commit'}/{sha}")
             key = "sha" if github else "hash"
             try:
-                parents = [p[key] for p in data["parents"]]
+                parents = [await self.revision(p[key]) for p in data["parents"]]
                 if data[key] == sha and all(map(full_sha, parents)):
                     return parents
             except (TypeError, KeyError):
@@ -230,7 +242,7 @@ class HostedRepository(ABC):
             common = result.get("merge_base_commit")
             sha = common.get("sha") if isinstance(common, dict) else None
         else:
-            sha = (await self._read(f"merge-base/{base}..{tip}")).get("hash")
+            sha = await self.revision((await self._read(f"merge-base/{base}..{tip}")).get("hash"), "commit ancestry")
         if not full_sha(sha):
             raise ProviderError(host, "commit ancestry", Failure.MALFORMED)
         current = sha == base
@@ -307,10 +319,8 @@ class HostedRepository(ABC):
             if result.status_code == 202:
                 return None  # Poll the recorded PR, never follow arbitrary response URLs.
             try:
-                sha = result.json()["merge_commit"]["hash"]
-                if full_sha(sha):
-                    return sha
-            except (ValueError, KeyError, TypeError, RecursionError):
+                return await self.revision(result.json()["merge_commit"]["hash"])
+            except (ProviderError, ValueError, KeyError, TypeError, RecursionError):
                 pass
             raise ProviderError(host, "merge", Failure.UNCERTAIN)
 
@@ -363,16 +373,16 @@ class HostedRepository(ABC):
         if type(number) is not int or number <= 0:
             raise ValueError
         try:
-            return self._parse(item, number, source, target)
+            return await self._parse(item, number, source, target)
         except KeyError:
             # A list or create response may contain only a summary.
             detail = await request(client, self.repository.host, "lookup", f"{self.collection}/{number}")
             item = detail.json()
             if type(item[self.number_key]) is not int or item[self.number_key] != number:
                 raise ValueError
-            return self._parse(item, number, source, target)
+            return await self._parse(item, number, source, target)
 
-    def _parse(self, item, number, source, target) -> PullRequest | None:
+    async def _parse(self, item, number, source, target) -> PullRequest | None:
         src_repo, src, dst_repo, dst = self._branches(item)
         if not all(isinstance(v, str) and v.strip() for v in (src_repo, src, dst_repo, dst)):
             raise ValueError
@@ -383,8 +393,9 @@ class HostedRepository(ABC):
         if (src, dst) != (source, target) or src_repo.lower() != repo.path or dst_repo.lower() != repo.path:
             return None
         url, state, sha, description = self._details(item)
+        sha = await self.revision(sha)
         expected = f"https://{repo.host}/{repo.path}/{self.pull_path}/{number}"
-        if not isinstance(url, str) or not url.isascii() or url.lower() != expected or not full_sha(sha):
+        if not isinstance(url, str) or not url.isascii() or url.lower() != expected:
             raise ValueError
         if not isinstance(description, str):
             raise ValueError
@@ -498,6 +509,45 @@ class Bitbucket(HostedRepository):
     number_key = "id"
     states = {"OPEN": PullState.OPEN, "MERGED": PullState.MERGED,
               "DECLINED": PullState.CLOSED, "SUPERSEDED": PullState.CLOSED}
+
+    async def release_version_passed(self, live):
+        """Only the newest PR run may authorize a merge. Ignore branch and deploy runs."""
+        pr = live.pr
+        if not live.current_base or pr.repository != self.repository or pr.target != "master":
+            return False
+
+        def successful(item):
+            state = item["state"]
+            return state["name"] == "COMPLETED" and state["result"]["name"] == "SUCCESSFUL"
+
+        try:
+            page = await self._read("pipelines", params={
+                "sort": "-created_on", "pagelen": 100, "target.commit.hash": pr.sha,
+            })
+            run = next((item for item in page["values"]
+                        if item["target"].get("pullrequest", {}).get("id") == pr.number), None)
+            if not run or not successful(run):
+                return False
+            target = run["target"]
+            uid = run["uuid"]
+            if (not re.fullmatch(r"\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}", uid)
+                    or run["repository"]["full_name"].lower() != self.repository.path
+                    or target["type"] != "pipeline_pullrequest_target"
+                    or target["selector"]["type"] != "pull-requests"
+                    or type(target["pullrequest"]["id"]) is not int
+                    or target["source"] != pr.source or target["destination"] != "master"
+                    or await self.revision(target["commit"]["hash"]) != pr.sha
+                    or await self.revision(target["destination_commit"]["hash"]) != live.master):
+                return False
+            steps = await self._read(f"pipelines/{uid}/steps", params={"pagelen": 100})
+            required = {"Check release version", "Django tests", "Build web and nginx"}
+            for step in steps["values"]:
+                if step["pipeline"]["uuid"] != uid or not successful(step):
+                    return False
+                required.remove(step["name"])
+            return not required and not steps.get("next")
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
 
     @property
     def collection(self):

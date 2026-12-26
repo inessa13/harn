@@ -132,9 +132,14 @@ def replace_version(text, field, previous, version):
     return text[:match.start(2)] + version + text[match.end(2):]
 
 
-class DavoToolsPolicy(StablePolicy):
-    completion = "tag"
-    files = ("pyproject.toml", "uv.lock", "davo/version.py")
+class PythonPackagePolicy(StablePolicy):
+    package: str
+    source: dict
+    files: tuple[str, ...]
+    require_ci = True
+
+    def release_version(self, previous, version):
+        return Version(version, f"v{version}", previous)
 
     def metadata(self, path, revision=None):
         def read(name):
@@ -150,9 +155,9 @@ class DavoToolsPolicy(StablePolicy):
         project = tomllib.loads(texts[0])["project"]
         packages = tomllib.loads(texts[1])["package"]
         index, = (i for i, pkg in enumerate(packages)
-                  if pkg["name"] == "davo-tools" and pkg["source"] == {"editable": "."})
+                  if pkg["name"] == self.package and pkg["source"] == self.source)
         version = project["version"]
-        if (project["name"] != "davo-tools" or stable_version(version) is None
+        if (project["name"] != self.package or stable_version(version) is None
                 or packages[index]["version"] != version or runtime_version(texts[2]) != version):
             raise ValueError
         return version, texts, index
@@ -161,7 +166,7 @@ class DavoToolsPolicy(StablePolicy):
         current, texts, index = metadata
         if (not stable_version(version.previous) or version.version not in next_versions(version.previous) or version.tag != f"v{version.version}"
                 or current not in (version.previous, version.version)):
-            raise Blocked("The davo-tools version conflicts with the planned bump. Review all three declarations.")
+            raise Blocked(f"The {self.package} version {current} conflicts with the planned bump to {version.version}.")
         if current == version.version:
             return texts
         project, lock, runtime = texts
@@ -188,10 +193,29 @@ class DavoToolsPolicy(StablePolicy):
             raise ValueError
 
 
+class DavoToolsPolicy(PythonPackagePolicy):
+    completion = "tag"
+    package = "davo-tools"
+    source = {"editable": "."}
+    files = ("pyproject.toml", "uv.lock", "davo/version.py")
+
+
+class PersonalSitePolicy(PythonPackagePolicy):
+    package = "personal-site"
+    source = {"virtual": "."}
+    files = ("pyproject.toml", "uv.lock", "web/__init__.py")
+
+
+SITE_POLICY = "personal-site-v1"
+PERSONAL_SITE = Repository.parse("https://bitbucket.org/davo/personal_site")
 DAVO_TOOLS = Repository.parse("https://github.com/inessa13/davo-tools")
 HARN = Repository.parse("https://github.com/inessa13/harn")
 DEFAULTS = {HARN: "harn-v1"}
-POLICIES = {HARN: {"harn-v1": HarnPolicy()}, DAVO_TOOLS: {"davo-tools-v1": DavoToolsPolicy()}}
+POLICIES = {
+    HARN: {"harn-v1": HarnPolicy()},
+    DAVO_TOOLS: {"davo-tools-v1": DavoToolsPolicy()},
+    PERSONAL_SITE: {SITE_POLICY: PersonalSitePolicy()},
+}
 
 
 def resolve(repo, entry):
@@ -212,11 +236,16 @@ def handler(repo, policy) -> Policy:
 
 def tag_url(repository, tag):
     repo = Repository.parse(repository)
-    return f"https://{repo.host}/{repo.path}/tree/{tag}"
+    path = "src" if repo.host == "bitbucket.org" else "tree"
+    return f"https://{repo.host}/{repo.path}/{path}/{tag}"
 
 
 def tag_completion(plan):
     return (plan or {}).get("completion", "staging") == "tag"
+
+
+def requires_ci(repo, plan):
+    return bool(plan and getattr(POLICIES.get(repo, {}).get(plan["policy"]), "require_ci", False))
 
 
 def validate_completion(repo, plan):
@@ -226,9 +255,10 @@ def validate_completion(repo, plan):
     mode = plan.get("completion", "staging")
     if mode not in ("staging", "tag") or mode != getattr(backend, "completion", "staging"):
         raise Blocked("Invalid release completion policy. Review the release plan.")
-    if tag_completion(plan) and (not stable_version(plan.get("previous"))
-                                 or plan.get("version") not in next_versions(plan["previous"])
-                                 or plan.get("tag") != f"v{plan['version']}"):
+    if (tag_completion(plan) or plan["policy"] == SITE_POLICY) and (
+            not backend or not stable_version(plan.get("previous"))
+            or plan.get("version") not in next_versions(plan["previous"])
+            or plan.get("tag") != f"v{plan['version']}"):
         raise Blocked("Invalid release version or expected tag. Review the release plan.")
 
 
@@ -246,6 +276,10 @@ def read_plan(repo, policy, master, evidence, *, merge=None, parent=None, settin
             if local(path, "rev-parse", "FETCH_HEAD") != master:
                 raise Blocked("Master changed while planning the release version. Review a fresh preview.")
             result = backend.merged(path, parent, merge) if merge else backend.plan(path, master, evidence)
+            if merge and policy == SITE_POLICY and result:
+                expected = backend.plan(path, parent, evidence)
+                if expected != result:
+                    raise Blocked(f"Merged version {result.version} differs from expected {expected.version}.")
             if result is None and merge:
                 return None
             if (not isinstance(result, Version) or not isinstance(result.version, str) or not result.version.strip()
