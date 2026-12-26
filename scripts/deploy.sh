@@ -40,6 +40,7 @@ apply)
     [[ $(git rev-parse HEAD) == "$version" ]] || fail "Unexpected checkout."
 
     export COMPOSE_PROJECT_NAME=harn COMPOSE_FILE="$PWD/compose.yaml" COMPOSE_ENV_FILES="$PWD/.env"
+    export HARN_SENTRY_RELEASE="$version"
     docker compose config --quiet
     # Use the volume directly so a stopped or unhealthy bot can also be recovered.
     volume=$(docker volume ls --filter 'name=^harn_harn-data$' --format '{{.Name}}')

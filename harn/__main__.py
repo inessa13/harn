@@ -16,6 +16,7 @@ from .rebases import run_rebases
 from .release_controls import recover as recover_controls
 from .recording import run_recordings
 from .rollback_runs import recover_rollbacks, run_rollbacks
+from .sentry import init_sentry
 from .spec_recordings import RecordingQueue
 from .storage import Store
 from .task_releases import run_releases
@@ -66,4 +67,5 @@ if __name__ == "__main__":
         format="[%(asctime)s] %(levelname).1s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
     )
+    init_sentry("harn")
     asyncio.run(main())

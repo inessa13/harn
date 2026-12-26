@@ -4,6 +4,10 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+x-staging-sentry: &staging-sentry
+  HARN_STAGING_SENTRY_DSN: ${HARN_STAGING_SENTRY_DSN:-}
+  HARN_SENTRY_RELEASE: ${HARN_SENTRY_RELEASE:-}
+
 services:
   worker:
     profiles: [build-worker]
@@ -19,6 +23,7 @@ services:
     volumes:
       - model-usage:/var/lib/harn-usage
     environment:
+      <<: *staging-sentry
       OPENAI_API_KEY: ${OPENAI_API_KEY:?Set the project API key}
       MODEL_USAGE_PATH: /var/lib/harn-usage/usage.db
 
@@ -28,6 +33,7 @@ services:
     build: .
     restart: unless-stopped
     environment:
+      <<: *staging-sentry
       HARN_GITHUB_TOKEN: ${HARN_GITHUB_TOKEN:-}
       HARN_GITHUB_GIT_TOKEN_PATH: ${HARN_GITHUB_GIT_TOKEN_PATH:+/run/secrets/github_git_token}
       HARN_BITBUCKET_EMAIL: ${HARN_BITBUCKET_EMAIL:-}

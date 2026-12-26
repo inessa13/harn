@@ -20,6 +20,14 @@ ssh -o IdentitiesOnly=yes -i "$staging_key" "$staging_host"
 | Task workspaces | `/opt/harn/agent-workspaces/<id>` on the host, `/var/lib/harn-workspaces/<id>` inside the orchestrator |
 | Test projects | `davo-tools` on GitHub and `personal_site` on Bitbucket Cloud, both targeting `master` for new tasks |
 
+## Sentry error reporting
+
+Set `HARN_STAGING_SENTRY_DSN` in the server's `.env` to the public DSN from the harn project's **Client Keys (DSN)** page. Keep it blank outside staging. No Sentry API token or handoff code belongs in the deployment. The next [staging deployment](releases.md) passes the DSN to `harn` and `model-proxy` and sets the Sentry release to the deployed Git SHA. Workers receive neither value.
+
+Filter Sentry issues by `environment:staging` and either `service:harn` or `service:model-proxy`. The SDK reports unhandled exceptions and exceptions logged at ERROR or above. Events include exception types and stack locations. They omit exception messages, log text, request data, local variables and source lines. Tracing and log forwarding are off.
+
+Run `uv run --locked --group dev pytest -q tests/test_sentry.py` to inspect the integration with a local test transport. After deployment, verify the service tag and release on the first error in Sentry. To disable reporting, clear the DSN and recreate both services during the next deployment.
+
 ## Inspect the active deployment
 
 An acceptance build can run from a separate release directory while the server checkout stays on an earlier commit. On the server, read the running container's Compose label before rebuilding or restarting. Keep the project name, database volume, environment file and workspace bind mount unchanged. Avoid printing the resolved environment or including it in logs.

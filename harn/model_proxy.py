@@ -8,6 +8,7 @@ from pathlib import Path
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
 from . import usage
+from .sentry import init_sentry
 
 
 def parse_json(data: bytes) -> dict:
@@ -104,6 +105,7 @@ def proxy_app(upstream: str, api_key: str, database: Path = Path("data/usage.db"
 
 
 if __name__ == "__main__":
+    init_sentry("model-proxy")
     web.run_app(proxy_app(os.environ.get("MODEL_RESPONSES_URL", "https://api.openai.com/v1/responses"),
                           os.environ["OPENAI_API_KEY"], Path(os.getenv("MODEL_USAGE_PATH", "data/usage.db"))),
                 port=8080, access_log=None)
