@@ -79,7 +79,7 @@ If AWS authentication fails, check the role trust policy and environment variabl
 For the bot, add these permissions to the existing [provider credentials](staging.md#git-provider-access) in `.env`. Recreate the orchestrator after editing the file.
 
 - GitHub uses the [API token](staging.md#github-https-publication) with Deployments read and Actions read and write on each managed repository. Keep the Git publication token separate. Its only API use is the confirmed PUT to `/repos/{owner}/{repo}/pulls/{number}/merge` with `merge_method=merge` and the verified head SHA. No redirects or fallback are allowed.
-- Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. Keep PR read/write for the merge request with `merge_strategy=merge_commit`. Grant `read:repository:bitbucket` for source, branch and ancestry checks. The bot uses the repository's default branch for the pipeline context.
+- Bitbucket Cloud uses the same `HARN_BITBUCKET_API_TOKEN` for HTTPS Git and Bearer API requests. Configure release access with `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. Keep PR read/write for the merge request with `merge_strategy=merge_commit`. Grant `read:repository:bitbucket` and `write:repository:bitbucket` for Git reads, publication, rebase and cleanup. The bot uses the repository's default branch for the pipeline context.
 
 ## Connect another project
 

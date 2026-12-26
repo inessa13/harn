@@ -12,7 +12,7 @@ from docker.types import Mount
 from requests.exceptions import RequestException
 
 from .config import Settings
-from .git_transport import GIT_TIMEOUT, WorkspaceError, git, push_verified
+from .git_transport import GIT_TIMEOUT, WorkspaceError, push_verified, remote_git
 from .interfaces import full_sha
 from .publication import Batch, Project, PublicationError
 from .status import working
@@ -66,7 +66,7 @@ class PublicationGit:
                     raise ValueError
                 if "error" in result:
                     raise PublicationError(alias, "preflight", result["error"])
-                if result["origin"] != p.repository.remote:
+                if not p.repository.matches_origin(result["origin"]):
                     raise PublicationError(alias, "preflight", "Unexpected repository origin.")
                 if result["sha"] != p.sha:
                     raise PublicationError(alias, "preflight", f"HEAD differs from verified commit {p.sha[:7]}.")
@@ -77,14 +77,16 @@ class PublicationGit:
         ref = "refs/heads/" + batch.source
         try:
             with TemporaryDirectory() as cwd:
-                output = git("-c", "core.hooksPath=/dev/null", "ls-remote", "--refs", "--",
-                             project.repository.remote, ref, cwd=Path(cwd), failure="Cannot read the task branch.")
+                output = remote_git(project.repository, self.settings, "ls-remote", ("--refs",), ref,
+                                    cwd=Path(cwd), failure="Cannot read the task branch.")
             if not output:
                 return None
             sha, _, name = output.partition("\t")
             if name == ref and full_sha(sha):
                 return sha
-        except (OSError, WorkspaceError):
+        except WorkspaceError as exc:
+            raise PublicationError(project.alias, "branch lookup", str(exc)) from None
+        except OSError:
             pass
         raise PublicationError(project.alias, "branch lookup", "Unable to confirm the remote task branch.")
 
@@ -116,8 +118,7 @@ class PublicationGit:
                 if self.tip(batch, project) is not None:
                     return
                 operation = "push"
-                push_verified(bare, project.repository, f"{project.sha}:refs/heads/{batch.source}",
-                              self.settings.github_git_token_path)
+                push_verified(bare, project.repository, f"{project.sha}:refs/heads/{batch.source}", self.settings)
         except WorkspaceError as exc:
             raise PublicationError(alias, operation, str(exc)) from None
         except (OSError, ValueError, subprocess.SubprocessError, DockerException, RequestException):

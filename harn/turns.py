@@ -259,7 +259,7 @@ async def publish_review(settings: Settings, queue: DraftQueue, run_id: str, tas
                 snapshot = await asyncio.to_thread(capture, settings.workspace_root, task_id, base.files)
             except RevisionConflict as exc:
                 conflict = exc
-            fresh = await canonical.fetch(base.url, base.branch)
+            fresh = await canonical.fetch(base.url, base.branch, settings)
             if conflict:
                 if fresh.files == base.files:
                     raise conflict

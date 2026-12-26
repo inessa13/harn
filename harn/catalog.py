@@ -6,7 +6,7 @@ import tomllib
 from pathlib import Path
 
 from .config import Settings
-from .git_transport import git_environment
+from .git_transport import GitAccess, git_access, git_environment
 from .git_urls import Repository, credential_free_url
 from .verification_profiles import snapshot
 
@@ -19,18 +19,20 @@ class CatalogUnavailable(Exception):
     pass
 
 
-def _git(repo: Path, command: str, *args: str) -> bytes:
+def _git(repo: Path, command: str, *args: str, access: GitAccess | None = None) -> bytes:
     try:
         result = subprocess.run(
-            ["git", "--git-dir", str(repo), command, *args],
-            env=git_environment(),
+            ["git", "--git-dir", str(repo), *(access.options if access else ()), command, *args],
+            env=access.env if access else git_environment(),
             check=True, timeout=60, capture_output=True,
         )
     except subprocess.CalledProcessError as exc:
         # Git diagnostics and arguments can include credentials from transport URLs.
-        raise ValueError(f"git {command} failed with exit code {exc.returncode}") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError(f"git {command} timed out") from exc
+        reason = f"git {command} failed with exit code {exc.returncode}"
+        raise ValueError(access.failure(command, exc.stderr, reason) if access else reason) from None
+    except subprocess.TimeoutExpired:
+        reason = f"git {command} timed out"
+        raise ValueError(access.failure(command, b"timed out", reason) if access else reason) from None
     return result.stdout
 
 
@@ -75,7 +77,9 @@ def load_catalog(settings: Settings, *, fresh=False) -> dict[str, dict]:
                     _git(repo, "init", "--bare")
                 if branch:
                     _git(repo, "check-ref-format", ref)
-                _git(repo, "fetch", "--depth=1", "--no-tags", "--", Repository.parse(url).remote, ref)
+                with git_access(Repository.parse(url), settings) as access:
+                    _git(repo, "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules", "--",
+                         access.url, ref, access=access)
                 sha = _git(repo, "rev-parse", "--verify", "FETCH_HEAD^{commit}").decode("ascii").strip()
                 projects = _read_projects(repo, sha)
                 _git(repo, "update-ref", LAST_GOOD, sha)

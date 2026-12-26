@@ -380,7 +380,7 @@ async def test_versioned_update_verifies_before_merge(store, settings, tmp_path,
     if mode == "manual-patch":
         await store.engine.dispose()
         store = await open_store()
-        monkeypatch.setattr(release_versioning, "tag_target", lambda repo, tag: "f" * 40)
+        monkeypatch.setattr(release_versioning, "tag_target", lambda repo, tag, settings: "f" * 40)
         await task_releases.check_releases(settings, store)
         assert host.workflow_checks[-1] == (check.sha, "f" * 40)
         assert host.merges == [check.sha] and host.deployments == ["f" * 40]

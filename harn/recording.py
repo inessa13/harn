@@ -15,7 +15,7 @@ from . import status
 from .config import Settings
 from .decline import work_guard
 from .git_providers import provider_for
-from .git_transport import git_environment
+from .git_transport import GitAccess, git_access, git_environment
 from .git_urls import Repository
 from .revisions import RevisionError, approved_files
 from .spec_recordings import Recording, RecordingQueue
@@ -30,31 +30,38 @@ class RecordingError(Exception):
 
 
 class RecordingRepository:
-    def __init__(self, root: Path, task_id: int, repo_url: str, files: dict[str, bytes]):
+    def __init__(self, root: Path, task_id: int, repo_url: str, files: dict[str, bytes],
+                 settings: Settings | None = None):
         self.root = root
-        self.provider = provider_for(Repository.parse(repo_url))
-        self.remote = self.provider.repository.remote
+        self.provider = provider_for(Repository.parse(repo_url), settings)
+        self.settings = settings
         self.path = f"openspec/changes/task-{task_id}"
         self.files = files
         self.blobs: dict[bytes, bytes] = {}
 
+    async def remote_git(self, command: str, options: tuple[str, ...], ref: str, *,
+                         failure: str, env: dict[str, str] | None = None) -> bytes:
+        with git_access(self.provider.repository, self.settings) as access:
+            return await self.git(command, *options, "--", access.url, ref, access=access, env=env, failure=failure)
+
     async def git(
         self, command: str, *args: str, data: bytes | None = None,
         env: dict[str, str] | None = None, absent: int | None = None,
-        failure: str = "",
+        failure: str = "", access: GitAccess | None = None,
     ) -> bytes | None:
         status.working(GIT_TIMEOUT + 10)
         process = await asyncio.create_subprocess_exec(
             "git", "--no-replace-objects", "--git-dir", str(self.root),
             "-c", f"core.hooksPath={self.root / 'hooks'}",
             "-c", "core.protectHFS=true", "-c", "core.protectNTFS=true",
-            command, *args,
-            env=git_environment(GIT_INDEX_FILE=str(self.root / "index"), **(env or {})),
+            *(access.options if access else ()), command, *args,
+            env={**(access.env if access else git_environment()), "GIT_INDEX_FILE": str(self.root / "index"),
+                 **(env or {})},
             stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         )
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(data), GIT_TIMEOUT)
+            stdout, stderr = await asyncio.wait_for(process.communicate(data), GIT_TIMEOUT)
         except (TimeoutError, asyncio.CancelledError) as exc:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -63,13 +70,15 @@ class RecordingRepository:
             await process.communicate()
             if isinstance(exc, asyncio.CancelledError):
                 raise
-            raise RecordingError(f"Git {command} timed out. {failure}".rstrip()) from None
+            reason = f"Git {command} timed out. {failure}".rstrip()
+            raise RecordingError(access.failure(command, b"timed out", reason) if access else reason) from None
         if process.returncode == 0:
             return stdout
         if process.returncode == absent:
             return None
         # Transport diagnostics may contain credentials.
-        raise RecordingError(failure or f"Git {command} failed (exit code {process.returncode}).")
+        reason = failure or f"Git {command} failed (exit code {process.returncode})."
+        raise RecordingError(access.failure(command, stderr, reason) if access else reason)
 
     async def initialize(self) -> None:
         await self.git("init", "--bare", "--template=", "--object-format=sha1")
@@ -91,8 +100,8 @@ class RecordingRepository:
             self.blobs[f"{self.path}/{path}".encode()] = blob.strip()
 
     async def default_branch(self) -> str:
-        output = await self.git(
-            "ls-remote", "--symref", "--", self.remote, "HEAD",
+        output = await self.remote_git(
+            "ls-remote", ("--symref",), "HEAD",
             failure="Could not resolve the meta-repository HEAD. Check the repository URL and Git read access.",
         )
         for line in output.decode("utf-8", errors="replace").splitlines():
@@ -102,8 +111,8 @@ class RecordingRepository:
         raise RecordingError("The meta-repository did not advertise a default branch.")
 
     async def fetch(self, ref: str) -> str:
-        await self.git(
-            "fetch", "--no-tags", "--no-recurse-submodules", "--", self.remote, ref,
+        await self.remote_git(
+            "fetch", ("--no-tags", "--no-recurse-submodules"), ref,
             failure=f"Could not fetch {ref}. Check that the branch exists and the service has Git read access.",
         )
         return (await self.git("rev-parse", "--verify", "FETCH_HEAD^{commit}")).decode().strip()
@@ -157,8 +166,8 @@ class RecordingRepository:
         return sha
 
     async def push(self, ref: str, parent: str, candidate: str) -> None:
-        await self.git(
-            "push", "--no-follow-tags", "--recurse-submodules=no", "--", self.remote, f"{candidate}:{ref}",
+        await self.remote_git(
+            "push", ("--no-follow-tags", "--recurse-submodules=no"), f"{candidate}:{ref}",
             env={"HARN_RECORDING_PARENT": parent},
             failure=f"Could not push to {ref}. Check the service's Git write access and branch restrictions.",
         )
@@ -222,15 +231,15 @@ async def record_one(settings: Settings, queue: RecordingQueue) -> bool:
         with work_guard(settings.database_path, job.task_id) as acquired:
             if not acquired or not await queue.active(job):
                 return False
-            await record_claimed(queue, job)
+            await record_claimed(settings, queue, job)
         return True
 
 
-async def record_claimed(queue, job):
+async def record_claimed(settings, queue, job):
     try:
         files = await asyncio.to_thread(approved_files, job.archive, job.sha256)
         with TemporaryDirectory(prefix="harn-recording-") as root:
-            repo = RecordingRepository(Path(root), job.task_id, job.repo_url, files)
+            repo = RecordingRepository(Path(root), job.task_id, job.repo_url, files, settings)
             await repo.initialize()
             sha = await reconcile(queue, job, repo)
             link = repo.provider.commit_url(sha)

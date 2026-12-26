@@ -50,7 +50,7 @@ async def test_independent_credentials(monkeypatch, github, bitbucket, caplog, t
         expected.append(("api.github.com", "Bearer gh-private"))
     basic = base64.b64encode(b"private@example.org:bb-private").decode()
     if bitbucket:
-        expected.append(("api.bitbucket.org", "Basic " + basic))
+        expected.append(("api.bitbucket.org", "Bearer bb-private"))
     assert requests == expected
     for secret in [*SECRETS.values(), basic]:
         assert secret not in caplog.text + repr(settings)

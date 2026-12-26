@@ -423,12 +423,81 @@ Message 298 reported `PUBLISHING` with both verified SHAs. All four verification
 
 ## Git provider access
 
-Keep credentials in the orchestrator's private environment. Leave all three API variables blank to test preparation and recording with Git alone. For a mixed deployment, configure each API independently.
+Keep credentials in the orchestrator's private environment. Leave the API tokens blank to test preparation and recording with Git alone. For a mixed deployment, configure each API independently.
 
 - GitHub.com uses `HARN_GITHUB_TOKEN` as a bearer token. Grant Pull requests read for lookup and write for creation on the disposable repository. See [GitHub pull requests](https://docs.github.com/en/rest/pulls/pulls).
-- Bitbucket Cloud uses `HARN_BITBUCKET_EMAIL` and `HARN_BITBUCKET_API_TOKEN` together via HTTP Basic. Use the Atlassian account email and grant `read:pullrequest:bitbucket` and `write:pullrequest:bitbucket`. See [Bitbucket API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/) and [pull requests](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/).
-- Use a separate Git identity with read access to the catalog and projects and direct write access to the disposable recording and source branches. Verify read access with `git ls-remote` and write access with a disposable push. Keep the SSH key and verified host keys separate from API credentials.
-- Run `docker compose config --quiet` before starting. Avoid printing resolved configuration or authenticated HTTP traffic. Verify the worker, verification containers, proxy and Git subprocesses receive no provider API credentials. With only one provider configured, check that the other provider reports missing credentials for PR operations and can still prepare repositories.
+- Bitbucket Cloud uses `HARN_BITBUCKET_API_TOKEN` for HTTPS Git and Bearer REST requests. The legacy email is ignored. Grant `read:repository:bitbucket`, `write:repository:bitbucket`, `read:pullrequest:bitbucket`, `write:pullrequest:bitbucket`, `read:pipeline:bitbucket` and `write:pipeline:bitbucket`. See [Bitbucket API tokens](https://support.atlassian.com/bitbucket-cloud/docs/using-api-tokens/) and [pull requests](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pullrequests/).
+- For GitHub or tokenless Bitbucket, use a separate Git identity with read access to the catalog and projects and direct write access to the disposable recording and source branches. Verify read access with `git ls-remote` and write access with a disposable push. Keep the SSH key and verified host keys separate from API credentials.
+- Run `docker compose config --quiet` before starting. Avoid printing resolved configuration or authenticated HTTP traffic. Verify the worker, verification containers, and proxy receive no provider credentials. For Bitbucket, only the scoped Git helper reads the temporary 0600 file. The token stays out of Git arguments, URLs, environment and configuration. With only one provider configured, check that the other provider reports missing credentials for PR operations and can still prepare repositories.
+
+### Switch Bitbucket to a single token
+
+After the required PR checks and merge, verify that `v0.6.0` resolves to the merge SHA. Back up the server's private `.env` with mode 0600 outside the repository. Keep the Git SSH settings for the first [Deploy workflow](releases.md#deploy-harn) run. Select `v0.6.0`, then [inspect the active deployment](#inspect-the-active-deployment). Do not change SSH access to the server or the Actions deployment key.
+
+Run the following checks inside the active Compose project. The script reads the catalog without fallback, checks the cache and the four Bitbucket repositories, and reads the PR, pipeline and deployment APIs. It creates and removes unique branches on `selfmeta` and `personal_site` at existing commits. Check branch-triggered automation before running it. If a check fails, record the printed ref and SHA and reconcile any remaining branch before retrying. Never delete a ref that has moved.
+
+```sh
+docker compose exec -T harn python - <<'PYTHON'
+import asyncio
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from harn.catalog import LAST_GOOD, load_catalog
+from harn.config import Settings
+from harn.git_transport import git, lookup_branch, remote_git
+from harn.git_urls import Host, Repository
+from harn.provider_http import api_client, request
+
+settings = Settings()
+assert settings.bitbucket_api_token.get_secret_value().strip()
+assert settings.meta_repo_branch == "develop"
+assert Repository.parse(str(settings.meta_repo_url)).path == "davo/selfmeta"
+projects = load_catalog(settings, fresh=True)
+key = hashlib.sha256(f"{settings.meta_repo_url}\0refs/heads/develop".encode()).hexdigest()
+cache = settings.database_path.parent / "catalog" / key / "meta.git"
+cached = git("rev-parse", LAST_GOOD, cwd=cache, failure="Missing cached revision.")
+print("Cached catalog", cached)
+
+async def check_api():
+    async with api_client(Host.BITBUCKET, "staging check", settings) as client:
+        for endpoint in ("pullrequests", "pipelines", "deployments"):
+            await request(client, Host.BITBUCKET, endpoint, "/2.0/repositories/davo/personal_site/" + endpoint)
+            print(endpoint, "OK")
+
+asyncio.run(check_api())
+for slug in ("ws2", "reverse-proxy", "selfmeta", "personal_site"):
+    meta = slug == "selfmeta"
+    repo = Repository.parse(str(settings.meta_repo_url) if meta else projects[slug]["url"])
+    assert repo == Repository.parse(f"https://bitbucket.org/davo/{slug}")
+    branch = lookup_branch(repo, "develop" if meta else projects[slug]["target_branch"], settings)
+    print(slug, branch, flush=True)
+    if meta:
+        assert branch.sha == cached
+    if slug not in ("selfmeta", "personal_site"):
+        continue
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        git("init", "--bare", "--template=", cwd=root, failure="Cannot initialize check.")
+        def run(command, options, *refs):
+            return remote_git(repo, settings, command, options, *refs, cwd=root, failure="Check failed.")
+        run("fetch", ("--no-tags",), "refs/heads/" + branch.name)
+        ref = "refs/heads/harn-check-" + uuid4().hex
+        print(ref, branch.sha, flush=True)
+        try:
+            run("push", (f"--force-with-lease={ref}:",), f"{branch.sha}:{ref}")
+            assert run("ls-remote", ("--refs",), ref) == f"{branch.sha}\t{ref}"
+        finally:
+            if run("ls-remote", ("--refs",), ref) == f"{branch.sha}\t{ref}":
+                run("push", (f"--force-with-lease={ref}:{branch.sha}",), ":" + ref)
+        assert not run("ls-remote", ("--refs",), ref)
+PYTHON
+```
+
+Set `HARN_META_REPO_URL=https://bitbucket.org/davo/selfmeta` and keep `HARN_META_REPO_BRANCH=develop`. Run `docker compose config --quiet` and `docker compose up -d --no-deps --force-recreate harn`. Repeat the checks to confirm the cache for the new URL. Once all required Git remotes support HTTPS, remove `HARN_SSH_KEY_PATH` and `HARN_SSH_KNOWN_HOSTS_PATH` from the server environment. Keep the files for rollback. Recreate harn again, verify both placeholder mounts with `docker compose exec -T harn sh -ec 'test -c /run/secrets/meta_key && test -c /run/secrets/known_hosts'` and repeat the checks. Confirm Telegram still responds.
+
+On failure, restore the previous private environment with SSH paths and the previous repository URL, redeploy `v0.5.0` through the same workflow and verify catalog access and Telegram. If reverting transport on v0.6.0 alone, clear the token explicitly and recreate harn. This disables Bitbucket REST.
 
 ### GitHub HTTPS publication
 
@@ -561,7 +630,7 @@ For rollback stop the orchestrator, preserve the latest database including publi
 
 ### Mixed-provider publication acceptance
 
-Use the isolated deployment described above. Keep all test branches and PRs disposable. Set GitHub `api` to `develop` and omit `target_branch` for Bitbucket `ui`. Keep a daily-only source fixture and an independent UI test that checks a required label after a clean checkout. Record the initial branch names and base SHAs. Start with the Bitbucket PR token unavailable so the second lookup will fail predictably.
+Use the isolated deployment described above. Keep all test branches and PRs disposable. Set GitHub `api` to `develop` and omit `target_branch` for Bitbucket `ui`. Keep a daily-only source fixture and an independent UI test that checks a required label after a clean checkout. Record the initial branch names and base SHAs. Start with Bitbucket SSH Git access and the token blank so the second lookup will fail predictably.
 
 1. Open a new dedicated topic. Submit both lines together.
 

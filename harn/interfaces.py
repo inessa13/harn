@@ -76,7 +76,10 @@ class ProviderError(Exception):
         self.status = status
         self.retry_after = retry_after
         suffix = f" (HTTP {status})" if status else ""
-        super().__init__(f"{host} {operation}: {kind}{suffix}.")
+        if host == Host.BITBUCKET and status == 401:
+            super().__init__(f"Bitbucket API {operation}: authentication failed{suffix}. Check HARN_BITBUCKET_API_TOKEN.")
+        else:
+            super().__init__(f"{host} {operation}: {kind}{suffix}.")
 
 
 def full_sha(value: str) -> bool:

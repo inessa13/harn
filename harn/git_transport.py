@@ -5,13 +5,15 @@ import re
 import shlex
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 from typing import NamedTuple
 
+from .config import Settings
 from .git_urls import Host, Repository
 from .interfaces import full_sha
 from .status import working
-
 
 GIT_TIMEOUT = 300
 
@@ -32,6 +34,77 @@ class Branch(NamedTuple):
 def git_environment(**extra: str) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HARN_")}
     return {**env, "GIT_TERMINAL_PROMPT": "0", **extra}
+
+
+class GitAccess(NamedTuple):
+    url: str
+    options: tuple[str, ...]
+    env: dict[str, str]
+
+    def failure(self, command: str, stderr: bytes, fallback: str) -> str:
+        if not self.url.startswith("https://bitbucket.org/"):
+            return fallback
+        error = stderr.lower()
+        if any(part in error for part in (
+            b"authentication failed", b"returned error: 401", b"could not read username",
+            b"could not read password", b"invalid bitbucket token", b"invalid credentials",
+        )):
+            reason = "Bitbucket authentication failed. Check HARN_BITBUCKET_API_TOKEN and repository permissions."
+        elif any(part in error for part in (
+            b"returned error: 403", b"returned error: 404", b"repository not found", b"repository access denied",
+            b"repository does not exist", b"repository either does not exist", b"you may not have access",
+            b"write access", b"permission denied",
+        )):
+            reason = "Check the Bitbucket repository path and access permissions."
+        elif b"couldn't find remote ref" in error:
+            reason = "The remote branch does not exist."
+        elif any(part in error for part in (
+            b"could not resolve", b"failed to connect", b"connection reset", b"timed out",
+            b"network is unreachable", b"ssl certificate", b"tls connection",
+        )):
+            reason = "Network or TLS failure. Check connectivity to Bitbucket."
+        else:
+            reason = fallback
+        return f"git {command} (HTTPS) {self.url}. {reason}"
+
+
+def _isolated_environment() -> dict[str, str]:
+    # Exclude inherited URL rewrites, helpers, askpass, tracing and Git config overrides.
+    return {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
+
+
+@contextmanager
+def git_access(repo: Repository, settings: Settings | None, *, github_push: bool = False):
+    """Keep the credential alive only for this invocation in an orchestrator-owned directory."""
+    with ExitStack() as stack:
+        token_path = None
+        if settings is not None and repo.host == Host.BITBUCKET:
+            token = settings.bitbucket_api_token.get_secret_value().strip()
+            if token:
+                # Linux can expose an anonymous file to the helper. Even SIGKILL
+                # then leaves no token on the orchestrator filesystem.
+                if sys.platform == "linux":
+                    secret = stack.enter_context(TemporaryFile(dir="/tmp"))
+                    token_path = f"/proc/{os.getpid()}/fd/{secret.fileno()}"
+                else:
+                    secret = stack.enter_context(NamedTemporaryFile(dir="/tmp", prefix="harn-git-"))
+                    token_path = secret.name
+                secret.write(token.encode())
+                secret.flush()
+        elif (github_push and settings is not None and settings.github_git_token_path is not None
+              and repo.host == Host.GITHUB and repo.remote.lower().startswith("https://")):
+            token_path = str(settings.github_git_token_path)
+        if token_path is None:
+            yield GitAccess(repo.remote, (), git_environment(LC_ALL="C"))
+            return
+
+        path = repo.path + ".git"
+        helper = Path(__file__).with_name("git_credential.py")
+        command = shlex.join([sys.executable, "-I", str(helper), token_path, repo.host, path])
+        options = ("-c", "credential.helper=", "-c", "credential.helper=!" + command,
+                   "-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false")
+        yield GitAccess(f"https://{repo.host}/{path}", options, _isolated_environment())
 
 
 def _run_git(*args: str, cwd: Path | None = None, env: dict[str, str] | None = None) -> str:
@@ -69,22 +142,26 @@ def _push_failure(stderr: bytes) -> str:
     return "Git push failed. Check Git write access and connectivity."
 
 
-def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path | None,
-                  *, dry_run: bool = False, lease: tuple[int, str] | None = None, delete: bool = False) -> None:
+def remote_git(repo: Repository, settings: Settings | None, command: str, options: tuple[str, ...],
+               *refs: str, cwd: Path | None = None, failure: str) -> str:
+    with git_access(repo, settings) as access, ExitStack() as stack:
+        if access.options and cwd is None:
+            # Avoid discovering local config in the orchestrator's own checkout.
+            cwd = Path(stack.enter_context(TemporaryDirectory()))
+        try:
+            return _run_git(*access.options, "-c", "core.hooksPath=/dev/null", command, *options,
+                            "--", access.url, *refs, cwd=cwd, env=access.env)
+        except subprocess.CalledProcessError as exc:
+            raise WorkspaceError(access.failure(command, exc.stderr or b"", failure)) from None
+        except subprocess.TimeoutExpired:
+            raise WorkspaceError(access.failure(command, b"timed out", f"{failure} Git timed out.")) from None
+
+
+def push_verified(bare: Path, repo: Repository, refspec: str, settings: Settings | None,
+                  *, dry_run: bool = False,
+                  lease: tuple[int, str] | None = None, delete: bool = False) -> None:
     """Push from the trusted publication repository, never from a worker checkout."""
-    remote = repo.remote
     options = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "push.followTags=false"]
-    env = git_environment(LC_ALL="C")
-    if token_path is not None and repo.host == Host.GITHUB and remote.lower().startswith("https://"):
-        path = repo.path + ".git"
-        remote = "https://github.com/" + path
-        helper = Path(__file__).with_name("github_credential.py")
-        command = shlex.join([sys.executable, "-I", str(helper), str(token_path), path])
-        options.extend(["-c", "credential.helper=", "-c", "credential.helper=!" + command,
-                        "-c", "credential.useHttpPath=true", "-c", "http.followRedirects=false"])
-        # Exclude inherited URL rewrites, helpers, askpass, tracing and Git config overrides.
-        env = {"PATH": os.defpath, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1",
-               "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https"}
     options.extend(["push", "--recurse-submodules=no"])
     if delete and lease is None:
         raise PushRejected("Task branch deletion requires an exact lease.")
@@ -99,24 +176,31 @@ def push_verified(bare: Path, repo: Repository, refspec: str, token_path: Path |
         options.extend(["--porcelain", f"--force-with-lease={ref}:{expected}"])
     if dry_run:
         options.append("--dry-run")
+    with git_access(repo, settings, github_push=True) as access:
+        _push(bare, access, options, refspec, lease)
+
+
+def _push(bare: Path, access: GitAccess, options: list[str], refspec: str, lease: tuple[int, str] | None):
     try:
-        _run_git(*options, "--", remote, refspec, cwd=bare, env=env)
+        _run_git(*access.options, *options, "--", access.url, refspec, cwd=bare, env=access.env)
     except subprocess.CalledProcessError as exc:
         stderr = exc.stderr or b""
+        reason = access.failure("push", stderr, _push_failure(stderr))
         if lease:
             # Only Git's single-ref status or a definite authentication refusal
             # permits a retry. Remote diagnostic text alone cannot prove rejection.
             rejected = any(line.startswith(b"!\t") and re.search(rb"\[(remote )?rejected\]", line)
                            for line in (exc.stdout or b"").splitlines())
             if rejected:
-                raise PushRejected("Git push rejected. Check branch rules and remote history.") from None
+                message = "Git push rejected. Check branch rules and remote history."
+                raise PushRejected(access.failure("push", b"", message)) from None
             if (re.search(rb"(?im)^fatal: (authentication failed|could not read username|could not read password"
                           rb"|unable to access .*: The requested URL returned error: (401|403)$)", stderr)
                     or re.search(rb"(?im)^git@[^ ]+: permission denied \(publickey", stderr)):
-                raise PushRejected(_push_failure(stderr)) from None
-        raise WorkspaceError(_push_failure(stderr)) from None
+                raise PushRejected(reason) from None
+        raise WorkspaceError(reason) from None
     except subprocess.TimeoutExpired:
-        raise WorkspaceError("Git push timed out.") from None
+        raise WorkspaceError(access.failure("push", b"timed out", "Git push timed out.")) from None
 
 
 def _lookup_failure(error: subprocess.CalledProcessError, transport: str, host: str) -> str:
@@ -134,7 +218,7 @@ def _lookup_failure(error: subprocess.CalledProcessError, transport: str, host: 
         return "HTTPS authentication failed. Check the service's Git credentials."
     if b"timed out" in stderr:
         return "The remote lookup timed out."
-    if host == "bitbucket.org" and any(message in stderr for message in (
+    if transport == "SSH" and host == "bitbucket.org" and any(message in stderr for message in (
         b"repository not found", b"repository access denied", b"repository does not exist",
         b"repository either does not exist", b"you may not have access to this repository",
     )):
@@ -142,7 +226,7 @@ def _lookup_failure(error: subprocess.CalledProcessError, transport: str, host: 
     return f"Git exited with code {error.returncode}. The cause of the lookup failure could not be determined."
 
 
-def lookup_branch(repo: Repository, target: str) -> Branch:
+def lookup_branch(repo: Repository, target: str, settings: Settings | None = None) -> Branch:
     requested = "HEAD"
     if target:
         if not target.isprintable():
@@ -150,17 +234,22 @@ def lookup_branch(repo: Repository, target: str) -> Branch:
         ref = f"refs/heads/{target}"
         git("check-ref-format", ref, failure=f"Invalid target branch '{target}'.")
         requested = ref
-    remote = repo.remote
-    transport = "HTTPS" if remote.lower().startswith("https://") else "SSH"
-    lookup = f"git ls-remote ({transport}) {remote} {requested}"
-    try:
-        output = _run_git("ls-remote", "--symref", "--", remote, requested)
-    except subprocess.CalledProcessError as exc:
-        raise WorkspaceError(f"{lookup}. {_lookup_failure(exc, transport, repo.host)}") from None
-    except subprocess.TimeoutExpired:
-        raise WorkspaceError(f"{lookup}. The remote lookup timed out.") from None
-    except OSError:
-        raise WorkspaceError(f"{lookup}. Could not start Git.") from None
+    with git_access(repo, settings) as access, TemporaryDirectory() as directory:
+        transport = "HTTPS" if access.url.lower().startswith("https://") else "SSH"
+        lookup = f"git ls-remote ({transport}) {access.url} {requested}"
+        try:
+            output = _run_git(*access.options, "ls-remote", "--symref", "--", access.url, requested,
+                              cwd=Path(directory) if access.options else None, env=access.env)
+        except subprocess.CalledProcessError as exc:
+            reason = _lookup_failure(exc, transport, repo.host)
+            if access.options:
+                reason = access.failure("ls-remote", exc.stderr or b"", reason)
+                raise WorkspaceError(f"{reason} Requested ref: {requested}.") from None
+            raise WorkspaceError(f"{lookup}. {reason}") from None
+        except subprocess.TimeoutExpired:
+            raise WorkspaceError(f"{lookup}. The remote lookup timed out.") from None
+        except OSError:
+            raise WorkspaceError(f"{lookup}. Could not start Git.") from None
     refs = []
     for line in output.splitlines():
         value, _, name = line.partition("\t")

@@ -60,7 +60,7 @@ class HostedRepository(ABC):
         self.repository = repository
 
     def resolve_branch(self, target: str = "") -> Branch:
-        return lookup_branch(self.repository, target.strip())
+        return lookup_branch(self.repository, target.strip(), self.settings)
 
     def commit_url(self, sha: str) -> str:
         if not full_sha(sha):

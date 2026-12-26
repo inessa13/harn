@@ -159,11 +159,11 @@ class Deployments:
             if isinstance(branch, str) and branch:
                 return branch
         except ProviderError as exc:
-            if self.github or exc.kind != Failure.DENIED:
+            if self.github or exc.kind != Failure.DENIED or exc.status == 401:
                 raise
             # A pipeline-only Bitbucket token may lack repository metadata access.
             try:
-                return (await asyncio.to_thread(lookup_branch, self.repo, "")).name
+                return (await asyncio.to_thread(lookup_branch, self.repo, "", self.settings)).name
             except WorkspaceError:
                 raise exc from None
         raise ProviderError(self.repo.host, "default branch", Failure.MALFORMED)

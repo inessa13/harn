@@ -34,6 +34,12 @@ class Repository:
                 return cls(Host(host), path.lower(), url)
         raise ValueError("Use a credential-free GitHub.com or Bitbucket Cloud repository URL.")
 
+    def matches_origin(self, origin: str) -> bool:
+        """Existing Bitbucket checkouts may predate the choice of Git transport."""
+        if self.host == Host.BITBUCKET:
+            return Repository.parse(origin) == self
+        return origin == self.remote
+
     @property
     def remote(self) -> str:
         return git_remote_url(self.url)

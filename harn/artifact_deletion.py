@@ -154,7 +154,7 @@ async def delete_recording(repo, job, target, save_candidate):
             raise RecordingError("Could not confirm the deletion commit on the saved branch.")
 
 
-async def clean_target(engine, job, target):
+async def clean_target(settings, engine, job, target):
     key = (job.task_id, target.position)
 
     async def save_candidate(parent, candidate):
@@ -164,7 +164,7 @@ async def clean_target(engine, job, target):
             """, (parent, candidate, *key))
 
     with TemporaryDirectory(prefix="harn-delete-") as root:
-        repo = RecordingRepository(Path(root), job.task_id, target.repo_url, {})
+        repo = RecordingRepository(Path(root), job.task_id, target.repo_url, {}, settings)
         await repo.initialize()
         outcome = await delete_recording(repo, job, target, save_candidate)
     async with engine.begin() as conn:
@@ -229,7 +229,7 @@ async def cleanup_one(settings, store):
             return True
         for target in targets:
             try:
-                await clean_target(engine, job, target)
+                await clean_target(settings, engine, job, target)
             except (RecordingError, ValueError, OSError) as exc:
                 reason = str(exc) if isinstance(exc, RecordingError) else "Could not prepare Git cleanup."
                 await artifact_runs.finish(engine, job.task_id, f"Meta-repository {target.repo_url} · {target.branch}: {reason}")
