@@ -13,10 +13,12 @@ async def responses(request):
     body = await request.json()
     inputs = json.dumps(body["input"])
     rebase = "Resolve Git replay conflicts for task #11" in inputs
-    if not rebase and "Read two projects" not in inputs:
+    # Implementation starts a new thread with the model selected during drafting.
+    implementing = "Implement approved revision v2" in inputs
+    if not rebase and not implementing and "Read two projects" not in inputs:
         raise web.HTTPBadRequest()
     models = json.loads(os.environ["DRAFT_MODELS"])
-    if body.get("model") != models["Use the release branch" in inputs]:
+    if body.get("model") != models[implementing or "Use the release branch" in inputs]:
         raise web.HTTPBadRequest(text="Unexpected model for the reservation")
     result = {"questions": ["Which branch?"]}
     if rebase:
@@ -42,7 +44,7 @@ async def responses(request):
             item = {"type": "function_call", "id": "fc_" + call_id, "call_id": call_id,
                     "name": "exec_command", "arguments": json.dumps({"cmd": "python3 -c " + shlex.quote(script)}),
                     "status": "completed"}
-    if "Implement approved revision v2" in inputs:
+    if implementing:
         repairing = "Fix the failed independent check" in inputs
         if repairing and "missing-fix-ui" not in inputs:
             raise web.HTTPBadRequest(text="Missing independent check log")

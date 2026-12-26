@@ -243,7 +243,8 @@ async def test_worker_and_codex_resume(draft_meta, settings, store, open_store, 
             if turn == 2:
                 with sqlite3.connect(db_path) as db:
                     data, digest = db.execute("SELECT archive, sha256 FROM draft_revisions WHERE revision=2").fetchone()
-                assert digest in delivery["text"] and digest == hashlib.sha256(data).hexdigest()
+                assert "revision v2" in delivery["text"] and digest not in delivery["text"]
+                assert digest == hashlib.sha256(data).hexdigest()
                 with ZipFile(BytesIO(data)) as archive:
                     assert "rollback instructions" in page["text"]
                     assert page["text"].split("\n\n", 2)[2] == archive.read("design.md").decode()
