@@ -57,6 +57,8 @@ async def migrate(conn):
         await conn.exec_driver_sql("ALTER TABLE release_events ADD COLUMN message_id INTEGER")
     for r in await conn.exec_driver_sql("SELECT token,url FROM rollbacks WHERE service IS NULL"):
         await conn.exec_driver_sql("UPDATE rollbacks SET service=? WHERE token=?", (service(r.url), r.token))
+    from . import ci_recovery
+    await ci_recovery.migrate(conn)
     await rebase_runs.migrate(conn)
     await finalization_runs.migrate(conn)
     # Legacy aliases can share a repository. free() transfers ownership to the next active token.
@@ -197,7 +199,8 @@ def markup(rows, url=None, spec_url=None, artifact_links=(), *, behind=()):
             continue
         if p.rebase and p.rebase.phase not in ("FAILED", "CANCELLED", "DONE"):
             if p.rebase.phase == "WAITING":
-                buttons.append([dict(text=f"Cancel rebase {p.alias}", callback_data=f"rel:k:{p.rebase.token}")])
+                label = "CI fix" if json.loads(p.rebase.snapshot)["action"] == "ci_fix" else "rebase"
+                buttons.append([dict(text=f"Cancel {label} {p.alias}", callback_data=f"rel:k:{p.rebase.token}")])
             continue
         if not p.busy and p.state in ("PENDING", "FAILED"):
             label = "Retry deployment" if p.candidate else "Release"
@@ -255,7 +258,7 @@ async def consume_locked(conn, message, token, confirm, *, release_conflicts=Fal
             or not await reserve(conn, row.service, token, row.generation)):
         return None
     await conn.exec_driver_sql("DELETE FROM artifact_prompts WHERE task_id=?", (row.task_id,))
-    if data["action"] in ("rebase", "update"):
+    if data["action"] in ("rebase", "update", "ci_fix", "ci_retry"):
         await rebase_runs.begin(conn, row, project, data, release_conflicts=release_conflicts)
         await release_progress.refresh(conn, token)
         return row
@@ -308,7 +311,7 @@ async def waiting_for_tag(store, row, tag):
 
 
 async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None,
-                  settings=None, revision=None):
+                  settings=None, revision=None, failure=None):
     """Compare the saved checkpoint before advancing it or granting the dispatch right."""
     event = run or state in ("RELEASED", "FAILED", "UNKNOWN")
     if event and revision is None and settings is not None:
@@ -395,9 +398,17 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 text += "\n" + reason
             if services:
                 text += "\n\n" + progress(services)
+            keyboard = markup(services, row.run_url, artifact_links=links)
+            if failure:
+                from . import ci_recovery
+                project = next(p for p in services if p.alias == row.alias)
+                buttons = await ci_recovery.offer(conn, project, failure)
+                if buttons:
+                    text = ci_recovery.summary(project, failure)
+                    keyboard = json.dumps(dict(inline_keyboard=buttons))
             await conn.exec_driver_sql("""
                 INSERT OR IGNORE INTO release_events(event_key,task_id,reply,markup,next_attempt_at) VALUES (?,?,?,?,?)
-            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, markup(services, row.run_url, artifact_links=links),
+            """, (f"{row.id}:{state}:{row.phase}", row.task_id, text, keyboard,
                   0 if state in ("UNKNOWN", "FAILED") else None))
             if state == "RELEASED" and services and all(p.state == "RELEASED" and not p.broken for p in services):
                 await conn.exec_driver_sql("UPDATE tasks SET state='RELEASED' WHERE id=? AND state='IMPLEMENTED'",

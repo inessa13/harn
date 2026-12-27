@@ -216,6 +216,8 @@ A current manual rebase stays on the server throughout verification. harn only r
 
 ### Release a service
 
+If Actions fails on harn or davo-tools, open **/details** for [Fix with Codex and Retry CI](ci-recovery.md). Both actions require a member. After green checks, confirm Release again even with **/auto** enabled.
+
 After confirmation or automatic admission, one message in the task topic tracks all changed projects. It updates at stage changes and every 15 seconds while work is active. It shows the planned version, elapsed time and stage durations. A cached image skips the build. For multiple projects the count advances only after the required tag or deployment is confirmed. Answer any separate questions in the topic.
 
 Use `/status` for the current stage, automation setting and next action. Use `/details` for completed timings, cache and test results, commits, links and retry controls. In task topics `/rel` shows only this task's operations. General includes operations across the forum.

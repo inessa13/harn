@@ -71,6 +71,11 @@ def verified_update(row, data):
     source = data.get("external_head", row.head)
     if not full_sha(source) or ("external_head" in data and source == row.head):
         return False
+    if data.get("action") == "ci_fix":
+        return (row.candidate != row.head and row.tested == row.candidate and row.checked == "passed"
+                and row.exit_code == 0 and not row.failure)
+    if data.get("action") == "ci_retry":
+        return False
     if data.get("versioning"):
         return (row.tested == row.candidate and row.checked == "passed" and row.exit_code == 0 and not row.failure
                 and (data["current"] or row.candidate != source))
@@ -201,7 +206,7 @@ async def answer(conn, message, reply_to):
     turn = (
         await conn.exec_driver_sql(
             """
-        SELECT q.run_id,r.token,r.task_id FROM rebase_turns q JOIN rebases r USING(token)
+        SELECT q.run_id,r.token,r.task_id,r.context FROM rebase_turns q JOIN rebases r USING(token)
         JOIN tasks t ON t.id=r.task_id WHERE t.chat_id=? AND t.thread_id=? AND t.state='IMPLEMENTED'
             AND r.phase='WAITING' AND q.message_id=? AND q.answer IS NULL
     """,
@@ -215,7 +220,8 @@ async def answer(conn, message, reply_to):
         INSERT OR IGNORE INTO processed_updates(update_id,task_id,chat_id,thread_id,reply,next_attempt_at)
         VALUES(?,?,?,?,?,0)
     """,
-        (message.update_id, turn.task_id, message.chat_id, message.thread_id, "Continuing rebase."),
+        (message.update_id, turn.task_id, message.chat_id, message.thread_id,
+         "Continuing CI fix." if "ci" in json.loads(turn.context or "{}") else "Continuing rebase."),
     )
     if inserted.rowcount:
         await conn.exec_driver_sql(

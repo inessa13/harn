@@ -66,7 +66,7 @@ def history_render(text, markup):
 
 
 async def bind(conn, chat, thread, mid, markup, text=None):
-    if markup and any((data or "").startswith("rel:") for data in callbacks(markup)):
+    if markup and any((data or "").startswith(("rel:", "ci:")) for data in callbacks(markup)):
         history = text is not None and history_control(markup)
         await conn.exec_driver_sql("""
             INSERT OR IGNORE INTO release_messages(chat_id,thread_id,message_id,markup,history_text,history_render)

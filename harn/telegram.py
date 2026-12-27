@@ -30,7 +30,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
 from .release_versioning import tag_completion
-from . import (artifact_runs, decline, release_controls, release_progress, release_runs, releases, session_usage, spec_repair_runs,
+from . import (artifact_runs, ci_recovery, decline, release_controls, release_progress, release_runs, releases, session_usage, spec_repair_runs,
                start_modes, status, task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
@@ -231,6 +231,12 @@ async def handle_command(
                             reply += f"\n{project.alias}: {current}."
                 if command == "details":
                     revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
+                    ci_buttons = []
+                    if task.state == "IMPLEMENTED":
+                        for text, buttons in await asyncio.gather(*(ci_recovery.details(settings, store, p) for p in services)):
+                            if text:
+                                reply += "\n\n" + text
+                                ci_buttons.extend(buttons)
                     for p, revision in zip(services, revisions):
                         reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number} {p.pr_url}\nVerified commit: {revision[p.sha]}"
                         if p.original_pr:
@@ -254,7 +260,8 @@ async def handle_command(
                             if r.candidate and not r.confirmed:
                                 reply += f"\nCandidate: {revision[r.candidate]}"
                             if r.checked:
-                                reply += f"\nRebase check: {r.checked}"
+                                label = "CI fix" if info["action"] == "ci_fix" else "Rebase"
+                                reply += f"\n{label} check: {r.checked}"
                                 if r.exit_code is not None:
                                     reply += f" · exit {r.exit_code}"
                             if r.phase == "UPDATED" and not r.conflicted:
@@ -262,7 +269,8 @@ async def handle_command(
                             if r.reason:
                                 reply += f"\n{r.reason}"
                             if r.phase == "WAITING":
-                                reply += (f"\nAnswer the rebase question ({r.question_run[:12]}): {r.question}" if r.delivered
+                                label = "CI fix" if info["action"] == "ci_fix" else "rebase"
+                                reply += (f"\nAnswer the {label} question ({r.question_run[:12]}): {r.question}" if r.delivered
                                           else "\nQuestion waiting for delivery.")
                         if p.run_url:
                             reply += f"\n{p.run_url}"
@@ -270,6 +278,9 @@ async def handle_command(
                             reply += f"\n{p.reason}"
                     markup = release_runs.markup(services if task.state == "IMPLEMENTED" else [],
                                                  spec_url=task.spec_url, artifact_links=[*(task.artifact_links or ()), *links])
+                    if ci_buttons:
+                        rows = json.loads(markup)["inline_keyboard"] if markup else []
+                        markup = json.dumps(dict(inline_keyboard=ci_buttons + rows))
             if command == "details":
                 async with store.engine.connect() as conn:
                     _, controls = await spec_repair_runs.describe(conn, task.id, markup)
@@ -417,6 +428,11 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                     response = await store.resolve_cleanup(incoming, int(prompt_id), action, message.message_id)
                 except (ValueError, TypeError):
                     pass
+            elif (dedicated and client and data.startswith("ci:") and message.from_user
+                  and message.from_user.is_bot and message.from_user.id == client.id and not message.forward_origin):
+                incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
+                                           query.from_user.id, "")
+                response = await ci_recovery.callback(settings, store, incoming, data, message.message_id)
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
