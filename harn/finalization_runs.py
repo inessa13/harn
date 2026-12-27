@@ -70,7 +70,7 @@ async def announcement(conn, task_id):
     links = []
     results = []
     for project in await conn.exec_driver_sql("""
-        SELECT a.alias,a.run_url,a.candidate,a.merge_sha,json_extract(s.binding,'$.pr_url') AS pr_url,
+        SELECT a.alias,a.run_url,a.rollout,a.candidate,a.merge_sha,json_extract(s.binding,'$.pr_url') AS pr_url,
                json_extract(s.binding,'$.repository') AS repository,
                json_extract(s.binding,'$.original_url') AS original_url,
                json_extract(COALESCE(r.merge_snapshot,p.snapshot),'$.versioning') AS plan
@@ -80,6 +80,9 @@ async def announcement(conn, task_id):
     """, (task_id,)):
         buttons = [{"text": f"{project.alias} · {label}", "url": url}
                    for label, url in (("Pull request", project.pr_url), ("View deployment", project.run_url)) if url]
+        if project.rollout:
+            buttons = buttons[:1] + [{"text": name, "url": item["run_url"]}
+                                     for name, item in json.loads(project.rollout).items()]
         if project.original_url:
             buttons[0]["text"] = f"{project.alias} · Release PR"
             buttons.insert(0, {"text": f"{project.alias} · Original PR", "url": project.original_url})

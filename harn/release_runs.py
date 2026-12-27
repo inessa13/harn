@@ -3,11 +3,11 @@
 import json
 from secrets import token_hex
 
-from . import finalization_runs, rebase_runs, release_progress, verification_runs
+from . import finalization_runs, rebase_runs, release_progress, release_targets, verification_runs
 from .git_urls import Repository
 from .interfaces import full_sha
 from .revision_labels import label, short
-from .release_versioning import SITE_POLICY, tag_completion, tag_url
+from .release_versioning import BITBUCKET_POLICIES, tag_completion, tag_url
 
 
 def service(url):
@@ -41,6 +41,8 @@ async def migrate(conn):
             reason TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    if "rollout" not in {r.name for r in await conn.exec_driver_sql("PRAGMA table_info(release_attempts)")}:
+        await conn.exec_driver_sql("ALTER TABLE release_attempts ADD COLUMN rollout TEXT")
     columns = {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_previews)")}
     if "origin_update" not in columns:
         await conn.exec_driver_sql("ALTER TABLE release_previews ADD COLUMN origin_update INTEGER")
@@ -125,7 +127,7 @@ async def published(conn, task_id):
     changed = {v.alias: v.sha for v in checks if v.base != v.sha}
     rows = (await conn.exec_driver_sql("""
         SELECT p.*,p.rowid AS selection,COALESCE(a.state,'PENDING') AS state,
-               a.candidate,a.merge_sha,a.run_url,a.reason,a.id AS attempt_id,t.chat_id,t.thread_id,
+               a.candidate,a.merge_sha,a.run_url,a.rollout,a.reason,a.id AS attempt_id,t.chat_id,t.thread_id,
                json_extract(COALESCE(r.merge_snapshot,v.snapshot),'$.versioning') AS release_versioning
         FROM publications p JOIN tasks t ON t.id=p.task_id
         LEFT JOIN release_attempts a ON a.id=(SELECT MAX(id) FROM release_attempts
@@ -204,6 +206,8 @@ def markup(rows, url=None, spec_url=None, artifact_links=(), *, behind=()):
             continue
         if not p.busy and p.state in ("PENDING", "FAILED"):
             label = "Retry deployment" if p.candidate else "Release"
+            if p.candidate and getattr(p, "rollout", None):
+                label = f"Retry {release_targets.pending(json.loads(p.rollout))}"
             if p.candidate and tag_completion(getattr(p, "release_versioning", None)):
                 label = "Retry tag verification"
             actions = [] if p.candidate or p.merge_sha or p.selection not in behind else [
@@ -313,6 +317,11 @@ async def waiting_for_tag(store, row, tag):
 async def advance(store, attempt, state, *, reason=None, merge=None, candidate=None, run=None, deployment=None,
                   settings=None, revision=None, failure=None):
     """Compare the saved checkpoint before advancing it or granting the dispatch right."""
+    rollout, more = release_targets.checkpoint(attempt, state, reason, run, deployment)
+    phase = attempt.phase if state == "UNKNOWN" else state
+    if more:
+        # The next poll rechecks authorization, merge, tag and the next target before dispatch.
+        state, phase = "DEPLOYING", "MERGED"
     event = run or state in ("RELEASED", "FAILED", "UNKNOWN")
     if event and revision is None and settings is not None:
         info = json.loads(attempt.snapshot)
@@ -322,11 +331,13 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
         row = (await conn.exec_driver_sql("""
             UPDATE release_attempts SET state=?,phase=?,reason=?,updated_at=CURRENT_TIMESTAMP,
                 merge_sha=COALESCE(?,merge_sha),candidate=COALESCE(?,candidate),
-                run_id=COALESCE(?,run_id),run_url=COALESCE(?,run_url),deployment_id=COALESCE(?,deployment_id)
-            WHERE id=? AND state=? AND phase=? AND run_id IS ? AND merge_sha IS ? RETURNING *
-        """, (state, attempt.phase if state == "UNKNOWN" else state, reason, merge, candidate,
-              run.id if run else None, run.url if run else None, deployment, attempt.id,
-              attempt.state, attempt.phase, attempt.run_id, attempt.merge_sha))).first()
+                rollout=?,run_id=CASE WHEN ? THEN NULL ELSE COALESCE(?,run_id) END,
+                run_url=CASE WHEN ? THEN NULL ELSE COALESCE(?,run_url) END,
+                deployment_id=CASE WHEN ? THEN NULL ELSE COALESCE(?,deployment_id) END
+            WHERE id=? AND state=? AND phase=? AND run_id IS ? AND merge_sha IS ? AND rollout IS ? RETURNING *
+        """, (state, phase, reason, merge, candidate, rollout, more, run.id if run else None,
+              more, run.url if run else None, more, deployment, attempt.id,
+              attempt.state, attempt.phase, attempt.run_id, attempt.merge_sha, attempt.rollout))).first()
         if not row:
             return None
         if state != attempt.state or run or row.phase != attempt.phase:
@@ -349,11 +360,13 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
             plan = info.get("versioning")
             tagged = tag_completion(plan)
             links = []
-            if tagged or (plan or {}).get("policy") == SITE_POLICY:
+            if tagged or (plan or {}).get("policy") in BITBUCKET_POLICIES:
                 text = (f"{title} · {row.alias}\n\nVersion: {plan['version']}\n"
                         f"{'Tag' if state == 'RELEASED' else 'Expected tag'}: {plan['tag']}\n"
                         f"Commit: {short(row.merge_sha or info['head'])}")
-                if not tagged:
+                if rollout:
+                    text += "\n" + release_targets.progress(json.loads(rollout))
+                elif not tagged:
                     text += "\nEnvironment: staging"
                 if original := info.get("original_pr"):
                     links.extend([("Original PR", original["url"]), ("Release PR", info["url"])])
@@ -368,6 +381,8 @@ async def advance(store, attempt, state, *, reason=None, merge=None, candidate=N
                 stage = {"CONFIRMED": "Checking merge eligibility", "MERGING": "Merging the PR",
                          "MERGED": "Checking release tag and staging" if (info.get("versioning") or {}).get("tag")
                          else "Checking staging", "DEPLOYING": "Deploying to staging"}[attempt.phase]
+                if rollout and attempt.phase in ("DEPLOYING", "MERGED"):
+                    stage = "Checking release and deploying " + release_targets.pending(json.loads(rollout))
                 if tagged and attempt.phase == "MERGED":
                     stage = "Checking release tag"
                 text += f"\nPR #{info['number']} · Stage: {stage}"

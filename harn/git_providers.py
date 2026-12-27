@@ -541,7 +541,11 @@ class Bitbucket(HostedRepository):
                     or await self.revision(target["destination_commit"]["hash"]) != live.master):
                 return False
             steps = await self._read(f"pipelines/{uid}/steps", params={"pagelen": 100})
-            required = {"Check release version", "Django tests", "Build web and nginx"}
+            required = {"Check release version"}
+            if self.repository.path == "davo/ws2":
+                required.add("PostgreSQL and Redis integration tests")
+            else:
+                required.update(("Django tests", "Build web and nginx"))
             for step in steps["values"]:
                 if step["pipeline"]["uuid"] != uid or not successful(step):
                     return False

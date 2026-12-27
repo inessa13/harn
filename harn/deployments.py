@@ -1,4 +1,4 @@
-"""Read staging history and dispatch a single CI run for a verified commit."""
+"""Read one environment history and dispatch a single CI run for a verified commit."""
 
 import asyncio
 import re
@@ -53,11 +53,26 @@ def number(value: int) -> str:
 
 class Deployments:
     def __init__(self, repo: Repository, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
+        self.environment = "staging"
+        self.pipeline = "deploy"
         self.repo = repo
         self.settings = settings
         self.transport = transport
         self.github = repo.host == Host.GITHUB
         self.root = ("/repos/" if self.github else "/2.0/repositories/") + repo.path
+
+    def for_environment(self, name):
+        from .release_versioning import WS2, WS2_ENVIRONMENTS
+        if name == self.environment:
+            return self
+        if name == "staging":
+            return Deployments(self.repo, self.settings, self.transport)
+        if self.repo != WS2 or name not in WS2_ENVIRONMENTS:
+            raise Blocked("Invalid deployment environment.")
+        scoped = Deployments(self.repo, self.settings, self.transport)
+        scoped.environment = name
+        scoped.pipeline = f"deploy-{name}"
+        return scoped
 
     @asynccontextmanager
     async def client(self, operation):
@@ -135,7 +150,7 @@ class Deployments:
                 if environments is None:
                     environments = {e["uuid"]: e["name"] async for e in self.pages(client, "environments")}
                 name = environments.get(environment["uuid"])
-            if name != "staging":
+            if name != self.environment:
                 continue
             state = item["state"]
             if state["name"] == "UNDEPLOYED":
@@ -205,10 +220,10 @@ class Deployments:
         history = await self.history(limit=1)
         active = current(history)
         if not active:
-            raise Blocked("No successful staging deployment. Configure reporting and deploy manually first.")
+            raise Blocked(f"No successful {self.environment} deployment. Configure reporting and deploy manually first.")
         latest = history[0]
         if latest.state not in ("success", "failure", "error"):
-            raise Blocked("Another staging deployment is pending.")
+            raise Blocked(f"Another {self.environment} deployment is pending.")
         async with self.client("deployment configuration") as client:
             async def read(resource, **params):
                 return await request(client, self.repo.host, "deployment configuration",
@@ -233,22 +248,24 @@ class Deployments:
                 else:
                     source = (await read(f"src/{revision}/bitbucket-pipelines.yml")).content
                     digest = sha256(source).hexdigest()
-                    steps = yaml.safe_load(source)["pipelines"]["custom"]["deploy"]
-                    if not any(s.get("step", {}).get("deployment") == "staging" for s in steps):
-                        raise Blocked("Configure a staging step in the custom deploy pipeline.")
+                    steps = yaml.safe_load(source)["pipelines"]["custom"][self.pipeline]
+                    targets = [s.get("step", {}).get("deployment") for s in steps]
+                    if self.environment not in targets or (self.environment != "staging" and (
+                            branch != "master" or targets != [self.environment])):
+                        raise Blocked(f"Check the {self.environment} step in the custom {self.pipeline} pipeline.")
                     if not active.pipeline:
-                        raise Blocked("Staging reporting needs a pipeline identifier.")
+                        raise Blocked(f"{self.environment.capitalize()} reporting needs a pipeline identifier.")
                     UUID(active.pipeline)
                     runs = (await read("pipelines", sort="-created_on", pagelen=100)).json()["values"]
                     if any(r["state"]["name"] != "COMPLETED"
-                           and r["target"].get("selector", {}).get("pattern") == "deploy" for r in runs):
+                           and r["target"].get("selector", {}).get("pattern") == self.pipeline for r in runs):
                         raise Blocked("Another deploy pipeline is pending.")
             except ProviderError as exc:
                 if exc.status == 404:
                     raise Blocked("Deploy configuration is missing or inaccessible.") from None
                 raise
             except (yaml.YAMLError, KeyError, AttributeError, TypeError, ValueError, RecursionError):
-                raise Blocked("Incompatible deployment configuration. Check the staging contract.") from None
+                raise Blocked(f"Incompatible deployment configuration. Check the {self.environment} contract.") from None
             return {
                 "branch": branch, "config": digest, "current": active.id, "sha": active.sha,
                 "latest": latest.id, "state": latest.state, "latest_sha": latest.sha,
@@ -297,10 +314,12 @@ class Deployments:
                                          payload={"ref": branch, "inputs": {"version": sha}}, expected_status=200)
                 run = number(response.json()["workflow_run_id"])
                 return Run(run, f"https://github.com/{self.repo.path}/actions/runs/{run}")
+            if self.environment != "staging" and branch != "master":
+                raise Blocked("Deployment requires master.")
             target = {
                 "type": "pipeline_ref_target", "ref_type": "branch", "ref_name": branch,
                 "commit": {"type": "commit", "hash": sha},
-                "selector": {"type": "custom", "pattern": "deploy"},
+                "selector": {"type": "custom", "pattern": self.pipeline},
             }
             response = await request(client, self.repo.host, "dispatch", f"{self.root}/pipelines",
                                      payload={"target": target})
@@ -324,7 +343,11 @@ class Deployments:
                     target = data["target"]
                     valid = (str(UUID(data["uuid"])) == run_id and target["commit"]["hash"] == sha
                              and data["repository"]["full_name"].lower() == self.repo.path
-                             and target["selector"]["pattern"] == "deploy"
+                             and target["selector"]["pattern"] == self.pipeline
+                             and (self.environment == "staging" or (
+                                 target["selector"]["type"] == "custom"
+                                 and target["type"] == "pipeline_ref_target"
+                                 and target["ref_name"] == "master" and target["ref_type"] == "branch"))
                              and expected.url.endswith("/" + number(data["build_number"])))
                 if not valid:
                     raise ProviderError(self.repo.host, "run identity", Failure.MALFORMED)

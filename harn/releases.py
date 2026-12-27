@@ -31,7 +31,9 @@ def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows).model_dump_json(exclude_none=True) if rows else None
 
 
-def project_key(alias, url):
+def project_key(alias, url, environment="staging"):
+    if environment != "staging":
+        url += "#" + environment
     return sha256(f"{alias}\0{url}".encode()).hexdigest()[:16]
 
 
@@ -63,10 +65,22 @@ async def summary(alias, entry, settings, operations):
             latest = f"🟢 {entries[0].tag} · {short(entries[0].sha)}" if entries else "No stable releases"
             status = f"Git tags\n{latest}"
         else:
-            history = await Deployments(repo, settings).history(limit=1)
-            active = current(history)
-            status = (f"Staging\n{describe(active, active, await label(settings, repo, active.sha))}" if active
-                      else ("No successful deployments" if history else UNCONFIGURED))
+            statuses = []
+            for name in release_versioning.environments(repo, entry):
+                active = None
+                try:
+                    history = await Deployments(repo, settings).for_environment(name).history(limit=1)
+                    active = current(history)
+                    line = (describe(active, active, await label(settings, repo, active.sha)) if active else
+                            ("No successful deployments" if history else UNCONFIGURED))
+                except (ProviderError, Blocked) as exc:
+                    line = str(exc)
+                if name != "staging":
+                    line = f"{name} · {line}"
+                elif active:
+                    line = "Staging\n" + line
+                statuses.append(line)
+            status = "\n".join(statuses)
     except ValueError:
         status = UNCONFIGURED
     except (ProviderError, Blocked) as exc:
@@ -121,16 +135,16 @@ def rollback_targets(key, active, entries):
     return [buttons[offset:offset + 3] for offset in range(0, len(buttons), 3)]
 
 
-async def page(alias, repo, history, number, settings=None, *, watching=False):
+async def page(alias, repo, history, number, settings=None, *, watching=False, environment="staging"):
     active = current(history)
-    key = project_key(alias, repo.url)
+    key = project_key(alias, repo.url, environment)
     end = number * PAGE_SIZE
     entries = history[end - PAGE_SIZE:end]
     if not entries:
         return "No releases on this page.", None
     revisions = await labels(settings, repo, (entry.sha for entry in entries), watch=watching)
     prefixes = page_labels(entries)
-    lines = [f"{alias} · staging · UTC · Page {number}"]
+    lines = [f"{alias} · {environment} · UTC · Page {number}"]
     buttons = []
     for entry in entries:
         title = entry.title.splitlines()[0][:110] if entry.title else ""
@@ -171,8 +185,10 @@ async def history_page(settings, store, message, alias, repo, entry, number, *, 
     if uses_tags(repo, entry):
         text, markup = await tag_page(alias, repo, number, settings)
     else:
-        history = await Deployments(repo, settings).history(limit=number * PAGE_SIZE + 1)
-        text, markup = (await page(alias, repo, history, number, settings, watching=watching)
+        name = entry.get("_environment", "staging")
+        api = Deployments(repo, settings).for_environment(name)
+        history = await api.history(limit=number * PAGE_SIZE + 1)
+        text, markup = (await page(alias, repo, history, number, settings, watching=watching, environment=name)
                         if history else (UNCONFIGURED, None))
     if not markup:
         text = f"{alias} · UTC · Page {number}\n\n{text}"
@@ -182,16 +198,14 @@ async def history_page(settings, store, message, alias, repo, entry, number, *, 
 
 async def reveal(settings, store, message, data, saved):
     _, _, key, number, expected, *_ = data.split(":")
-    catalog = await asyncio.to_thread(load_catalog, settings)
-    allowed, _ = await scope(store, message, catalog)
-    alias = next((name for name in available_aliases(allowed) if project_key(name, project_url(allowed[name])) == key), None)
-    if alias is None:
+    project = await history_project(settings, store, message, key)
+    if not project:
         return RESTRICTED
-    repo = Repository.parse(project_url(allowed[alias]))
-    if uses_tags(repo, allowed[alias]):
+    alias, repo, entry = project
+    if uses_tags(repo, entry):
         return no_rollback(alias)
     end = int(number) * PAGE_SIZE
-    history = await Deployments(repo, settings).history(limit=end + 1)
+    history = await Deployments(repo, settings).for_environment(entry["_environment"]).history(limit=end + 1)
     entries = history[end - PAGE_SIZE:end]
     if page_key(history, entries) != expected:
         return "Release history changed. Reopen the project history."
@@ -217,7 +231,7 @@ async def reveal(settings, store, message, data, saved):
     return None
 
 
-async def propose(store, message, alias, repo, history, prefix, settings=None, *, source=None):
+async def propose(store, message, alias, repo, history, prefix, settings=None, *, source=None, environment="staging"):
     active = current(history)
     if not active:
         return "No successful deployments.", None
@@ -228,11 +242,11 @@ async def propose(store, message, alias, repo, history, prefix, settings=None, *
     if not targets:
         return "No matching successful release with a different SHA.", None
     target = next(item.sha for item in history if item.sha in targets)
-    token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target, source=source)
+    token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target, source=source, environment=environment)
     if not token:
         return "A release or rollback is active or unresolved for this service.", None
     revisions = await labels(settings, repo, (active.sha, target))
-    text = (f"⚠️ Confirm rollback\n\nProject: {alias}\nEnvironment: staging\n\n"
+    text = (f"⚠️ Confirm rollback\n\nProject: {alias}\nEnvironment: {environment}\n\n"
             f"Current: {revisions[active.sha]}\nTarget:  {revisions[target]}\n\n"
             "The application will be redeployed.\nDatabase contents will be preserved.")
     return text, keyboard([[Button(text="Confirm rollback", callback_data=f"rel:y:{token}"),
@@ -266,8 +280,14 @@ async def history_project(settings, store, message, key):
     allowed, _ = await scope(store, message, catalog)
     for alias in available_aliases(allowed):
         url = project_url(allowed[alias])
-        if project_key(alias, url) == key:
-            return alias, Repository.parse(url), allowed[alias]
+        try:
+            repo = Repository.parse(url)
+            names = release_versioning.environments(repo, allowed[alias])
+        except (Blocked, ValueError):
+            continue
+        for name in names:
+            if project_key(alias, url, name) == key:
+                return alias, repo, dict(allowed[alias], _environment=name)
     return None
 
 
@@ -372,7 +392,7 @@ async def history_click(bot, settings, store, message, source, data):
                 store.history_watch_workers[coordinates] = task
                 store.history_watch_tasks.add(task)
                 task.add_done_callback(store.history_watch_tasks.discard)
-        elif action == "t" and len(args) == 1:
+        elif (action == "t" and len(args) == 1) or (action == "q" and not args):
             control = release_controls.history_control(source.markup)
             if control:
                 key = control.split(":")[2]
@@ -382,8 +402,11 @@ async def history_click(bot, settings, store, message, source, data):
             alias, repo, entry = project
             if uses_tags(repo, entry):
                 return no_rollback(alias)
-            history = await Deployments(repo, settings).history(prefix=args[0].lower())
-            text, markup = (await propose(store, message, alias, repo, history, args[0].lower(), settings, source=source)
+            name = entry["_environment"]
+            prefix = args[0].lower() if args else ""
+            history = await Deployments(repo, settings).for_environment(name).history(prefix=prefix)
+            text, markup = (await propose(store, message, alias, repo, history, prefix, settings,
+                                          source=source, environment=name)
                             if history else (UNCONFIGURED, None))
             await store.queue_reply(message, text, markup=markup)
             return None
@@ -468,6 +491,25 @@ async def browse(settings, store, message, catalog, command, args):
         lines = await asyncio.gather(*(summary(alias, catalog[alias], settings, operations)
                                        for alias in available_aliases(catalog)))
         return "\n\n".join(["📦 Latest releases · UTC", *lines, *missing]), None
+    name = "staging"
+    if args and (url := project_url(catalog.get(args[0], {}))):
+        alias = args[0]
+        repo = Repository.parse(url)
+        names = release_versioning.environments(repo, catalog[alias])
+        if names != ("staging",):
+            if len(args) == 1:
+                text = (await summary(alias, catalog[alias], settings, await release_progress.operations(store, message))
+                        if command == "rel" else f"Rollback · {alias}")
+                rows = []
+                for env in names:
+                    key = project_key(alias, repo.url, env)
+                    data = f"rel:p:{key}:1" if command == "rel" else f"rel:q:{key}"
+                    rows.append([Button(text=env, callback_data=data)])
+                return text + "\n\nSelect environment", keyboard(rows + navigation("", 1, False))
+            name = args[1]
+            if name not in names:
+                return "Select an active environment: " + ", ".join(names), None
+            args = [alias, *args[2:]]
     arg = args[1] if len(args) == 2 else ""
     if command == "rel":
         if len(args) > 2 or (arg and not re.fullmatch("[1-9][0-9]{0,6}", arg)):
@@ -484,14 +526,14 @@ async def browse(settings, store, message, catalog, command, args):
     except ValueError:
         return UNCONFIGURED, None
     if command == "rel":
-        text, markup = await history_page(settings, store, message, alias, repo, catalog[alias], number)
-        return text, history_keyboard(markup, project_key(alias, repo.url), number)
+        text, markup = await history_page(settings, store, message, alias, repo, dict(catalog[alias], _environment=name), number)
+        return text, history_keyboard(markup, project_key(alias, repo.url, name), number)
     if uses_tags(repo, catalog[alias]):
         return no_rollback(alias), None
-    history = await Deployments(repo, settings).history(prefix=arg.lower())
+    history = await Deployments(repo, settings).for_environment(name).history(prefix=arg.lower())
     if not history:
         return UNCONFIGURED, None
-    return await propose(store, message, alias, repo, history, arg.lower(), settings)
+    return await propose(store, message, alias, repo, history, arg.lower(), settings, environment=name)
 
 
 async def decide(settings, store, message, token, confirm):
@@ -507,7 +549,11 @@ async def decide(settings, store, message, token, confirm):
         return no_rollback(row.alias)
     if valid:
         revision = await label(settings, row.url, row.target)
-        api = Deployments(Repository.parse(row.url), settings)
+        repo = Repository.parse(row.url)
+        if row.environment not in release_versioning.environments(repo, catalog[row.alias]):
+            await rollback_runs.claim(store, token, "stale")
+            return "Deployment environments changed. Request a new rollback."
+        api = Deployments(repo, settings).for_environment(row.environment)
         history = await api.history(prefix=row.target)
         active = current(history)
         valid = (active and active.id == row.current_id and active.sha == row.current_sha
@@ -516,10 +562,16 @@ async def decide(settings, store, message, token, confirm):
     if not valid:
         await rollback_runs.claim(store, token, "stale")
         return "Release history changed. Request a new rollback."
+    if row.environment != "staging":
+        baseline = await api.preflight(row.target)
+        if baseline["latest"] != row.latest_id or baseline["current"] != row.current_id:
+            await rollback_runs.claim(store, token, "stale")
+            return "Release history changed. Request a new rollback."
     if not await rollback_runs.claim(store, token, "dispatching"):
         return UNAVAILABLE
     try:
-        run = await api.dispatch(row.target)
+        options = {"branch": "master"} if row.environment != "staging" else {}
+        run = await api.dispatch(row.target, **options)
     except ProviderError as exc:
         unknown = exc.kind == Failure.UNCERTAIN
         text = rollback_runs.UNKNOWN if unknown else f"Rollback rejected. {exc}"

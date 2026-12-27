@@ -79,7 +79,7 @@ def group(data):
     if len(parts) >= 3 and parts[0] == "rel":
         if parts[1] in ("b", "s") and len(parts) in (3, 4):
             return "project:" + ":".join(parts[2:])
-        if parts[1] in ("c", "z", "v", "x") and len(parts) == 3:
+        if parts[1] in ("c", "z", "v", "x", "e0", "e1", "go") and len(parts) == 3:
             return "preview:" + parts[2]
 
 
@@ -100,7 +100,7 @@ async def claim(store, msg, source, data):
         if saved and (saved.thread_id != thread or saved.close_update is not None or data not in callbacks(saved.markup)
                       or (action != "h" and saved.history_unavailable)):
             return None
-        if action in ("h", "p", "r", "t", "w"):
+        if action in ("h", "p", "r", "t", "w", "q"):
             if not saved:
                 # Pages sent before the upgrade had navigation but no dismissal token.
                 if action in ("h", "r", "w") or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
@@ -124,7 +124,7 @@ async def claim(store, msg, source, data):
         if not control or thread <= 1:
             return None
         token = None
-        if action in ("c", "z", "v", "x"):
+        if action in ("c", "z", "v", "x", "e0", "e1", "go"):
             token = key
             preview = (await conn.exec_driver_sql("""
                 SELECT * FROM release_previews WHERE token=? AND chat_id=? AND thread_id=? AND user_id=? AND NOT consumed

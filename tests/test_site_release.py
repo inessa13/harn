@@ -62,7 +62,7 @@ class Site:
 
     async def create_pull_request(self, source, target, title, approval):
         assert source == "ai/release-task-11" and target == "master"
-        assert title == "Release personal_site 1.2.1" and approval == self.p.approval
+        assert title == getattr(self, "title", "Release personal_site 1.2.1") and approval == self.p.approval
         self.posts += 1
         self.pull = PullRequest(self.repository, source, target, 9, self.pr.url[:-1] + "9", PullState.OPEN,
                                 self.resolve_branch(source).sha, f"Approved specification: {approval}")

@@ -206,7 +206,17 @@ class PersonalSitePolicy(PythonPackagePolicy):
     files = ("pyproject.toml", "uv.lock", "web/__init__.py")
 
 
+class Ws2Policy(PythonPackagePolicy):
+    package = "ws"
+    source = {"virtual": "."}
+    files = ("pyproject.toml", "uv.lock", "ws/__init__.py")
+
+
 SITE_POLICY = "personal-site-v1"
+WS2_POLICY = "ws2-v1"
+BITBUCKET_POLICIES = (SITE_POLICY, WS2_POLICY)
+WS2 = Repository.parse("https://bitbucket.org/davo/ws2")
+WS2_ENVIRONMENTS = ("public-site", "ru1")
 PERSONAL_SITE = Repository.parse("https://bitbucket.org/davo/personal_site")
 DAVO_TOOLS = Repository.parse("https://github.com/inessa13/davo-tools")
 HARN = Repository.parse("https://github.com/inessa13/harn")
@@ -214,6 +224,7 @@ DEFAULTS = {HARN: "harn-v1"}
 POLICIES = {
     HARN: {"harn-v1": HarnPolicy()},
     DAVO_TOOLS: {"davo-tools-v1": DavoToolsPolicy()},
+    WS2: {WS2_POLICY: Ws2Policy()},
     PERSONAL_SITE: {SITE_POLICY: PersonalSitePolicy()},
 }
 
@@ -224,7 +235,15 @@ def resolve(repo, entry):
             and (not isinstance(policy, str) or policy not in POLICIES.get(repo, {})
                  or (repo == HARN and policy != DEFAULTS[HARN]))):
         raise Blocked("Invalid release versioning policy for the registered repository.")
+    if "release_environments" in entry and (
+            policy != WS2_POLICY or entry["release_environments"] != list(WS2_ENVIRONMENTS)):
+        raise Blocked("Invalid release environments for the registered repository.")
     return policy
+
+
+def environments(repo, entry):
+    resolve(repo, entry)
+    return tuple(entry.get("release_environments", ("staging",)))
 
 
 def handler(repo, policy) -> Policy:
@@ -255,7 +274,7 @@ def validate_completion(repo, plan):
     mode = plan.get("completion", "staging")
     if mode not in ("staging", "tag") or mode != getattr(backend, "completion", "staging"):
         raise Blocked("Invalid release completion policy. Review the release plan.")
-    if (tag_completion(plan) or plan["policy"] == SITE_POLICY) and (
+    if (tag_completion(plan) or plan["policy"] in BITBUCKET_POLICIES) and (
             not backend or not stable_version(plan.get("previous"))
             or plan.get("version") not in next_versions(plan["previous"])
             or plan.get("tag") != f"v{plan['version']}"):
@@ -276,7 +295,7 @@ def read_plan(repo, policy, master, evidence, *, merge=None, parent=None, settin
             if local(path, "rev-parse", "FETCH_HEAD") != master:
                 raise Blocked("Master changed while planning the release version. Review a fresh preview.")
             result = backend.merged(path, parent, merge) if merge else backend.plan(path, master, evidence)
-            if merge and policy == SITE_POLICY and result:
+            if merge and policy in BITBUCKET_POLICIES and result:
                 expected = backend.plan(path, parent, evidence)
                 if expected != result:
                     raise Blocked(f"Merged version {result.version} differs from expected {expected.version}.")

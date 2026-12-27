@@ -203,7 +203,7 @@ async def validate(settings, store, row):
         return p, api, live
     kwargs = {"prepared": True} if row.confirmed and data.get("versioning") else {}
     fresh, api, live = await release.proposal(
-        settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed, **kwargs
+        settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed, **kwargs, **release.selection_options(data)
     )
     if row.confirmed:
         merge_snapshot(data, row.candidate, row.release_pull)
@@ -440,7 +440,7 @@ async def updated(settings, store, row):
             and live.pr.state == PullState.OPEN
             and row.user_id in settings.allowed_user_ids
         ):
-            preview, _, _ = await release.proposal(settings, p)
+            preview, _, _ = await release.proposal(settings, p, **release.selection_options(data))
             if preview["action"] not in ("merge", "update") or preview["master"] != row.master:
                 preview = None
         await stop(store, row, text, "DONE", preview=preview, settings=settings)
@@ -458,7 +458,7 @@ async def updated(settings, store, row):
               "Conflict resolution verified." if row.conflicted else "Clean rebase verified.")
     snapshot = merge_snapshot(data, row.candidate, row.release_pull)
     if row.release_pull and not row.automation_id:
-        await stop(store, row, "Release PR verified. Confirm merge and staging.", "DONE",
+        await stop(store, row, "Release PR verified. Confirm merge and deployment.", "DONE",
                    preview=snapshot, settings=settings)
     else:
         await stop(store, row, reason + " Continuing release.", "DONE", snapshot)

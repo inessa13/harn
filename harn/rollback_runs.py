@@ -27,6 +27,8 @@ async def migrate(conn):
             warning TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    if "environment" not in {r.name for r in await conn.exec_driver_sql("PRAGMA table_info(rollbacks)")}:
+        await conn.exec_driver_sql("ALTER TABLE rollbacks ADD COLUMN environment TEXT NOT NULL DEFAULT 'staging'")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS rollback_events (
             id INTEGER PRIMARY KEY, token TEXT NOT NULL REFERENCES rollbacks(token),
@@ -35,7 +37,7 @@ async def migrate(conn):
     """)
 
 
-async def propose(store, message, alias, repo, active, latest, target, *, source=None):
+async def propose(store, message, alias, repo, active, latest, target, *, source=None, environment="staging"):
     token = token_hex(16)
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -48,9 +50,9 @@ async def propose(store, message, alias, repo, active, latest, target, *, source
             return None
         await conn.exec_driver_sql("""
             INSERT INTO rollbacks(token,chat_id,thread_id,user_id,alias,url,current_id,current_sha,
-                                  latest_id,latest_state,target,service,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending')
+                                  latest_id,latest_state,target,service,environment,state) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'pending')
         """, (token, message.chat_id, message.thread_id, message.user_id, alias, repo.url,
-              active.id, active.sha, latest.id, latest.state, target, release_runs.service(repo.url)))
+              active.id, active.sha, latest.id, latest.state, target, release_runs.service(repo.url), environment))
     return token
 
 
@@ -76,7 +78,7 @@ async def claim(store, token, state):
 async def notice(conn, row, text, markup=None, revision=None):
     await conn.exec_driver_sql("""
         INSERT INTO rollback_events(token,reply,markup) VALUES (?,?,?)
-    """, (row.token, f"{text}\n\nProject: {row.alias}\nEnvironment: staging\nTarget: {revision or short(row.target)}", markup))
+    """, (row.token, f"{text}\n\nProject: {row.alias}\nEnvironment: {row.environment}\nTarget: {revision or short(row.target)}", markup))
 
 
 async def dispatched(store, row, state, text, run: Run | None = None, markup=None, *, revision=None):
@@ -114,7 +116,17 @@ async def check_rollbacks(settings, store):
     for row in rows:
         api = Deployments(Repository.parse(row.url), settings)
         try:
-            state = await api.result(row.run_id)
+            if row.environment == "staging":
+                state = await api.result(row.run_id)
+            else:
+                api = api.for_environment(row.environment)
+                outcome, deployment = await api.evidence(Run(row.run_id, row.run_url), row.target)
+                if outcome == "UNKNOWN" or (deployment and deployment in (row.current_id, row.latest_id)):
+                    async with store.engine.begin() as conn:
+                        await conn.exec_driver_sql("UPDATE rollbacks SET state='unknown' WHERE token=?", (row.token,))
+                        await notice(conn, row, UNKNOWN)
+                    continue
+                state = {"RELEASED": "success", "FAILED": "failure"}.get(outcome)
         except ProviderError as exc:
             if exc.kind in (Failure.CREDENTIALS, Failure.DENIED) and row.warning != str(exc):
                 revision = await label(settings, row.url, row.target)

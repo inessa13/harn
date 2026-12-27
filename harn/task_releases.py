@@ -15,6 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from . import automation, draft_runs, github_actions, rebase_git, release_controls as controls
 from . import release_runs as journal
+from . import release_targets as targets
 from . import release_versioning as versioning
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .deployments import Deployments, Run
@@ -155,7 +156,8 @@ def version_status(data):
     return f"Release version: {plan['version']}{tag}"
 
 
-async def proposal(settings, project, *, standalone=False, waiting=False, preview=False, prepared=False):
+async def proposal(settings, project, *, standalone=False, waiting=False, preview=False, prepared=False,
+                   selected=None, choose=False):
     api, ci = await adapters(settings, project)
     original = getattr(project, "original_pr", None)
     discover = not project.candidate and not project.merge_sha
@@ -169,8 +171,8 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
     evidence = getattr(project, "release_evidence", "")
     supplement = None
     if original:
-        if standalone or policy != versioning.SITE_POLICY:
-            raise Blocked("A prepared site release requires its original version policy and verified branch.")
+        if standalone or policy not in versioning.BITBUCKET_POLICIES:
+            raise Blocked("A prepared release requires its original version policy and verified branch.")
         prepared = True
         if pr.state == PullState.OPEN and live.master != original["base"]:
             raise Blocked("Master changed after preparation of the release PR. Review the saved release branch.")
@@ -230,13 +232,13 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
         elif policy:
             plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, evidence,
                                            merge=live.merge, parent=parent, settings=settings)
-            if policy == versioning.SITE_POLICY and not plan:
+            if policy in versioning.BITBUCKET_POLICIES and not plan:
                 if original:
                     raise Blocked("The prepared release merge lost its version advance.")
                 plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, evidence,
                                                settings=settings)
                 supplement = dict(source=f"ai/release-task-{project.task_id}",
-                                  title=f"Release personal_site {plan['version']}")
+                                  title=f"Release {'ws2' if policy == versioning.WS2_POLICY else 'personal_site'} {plan['version']}")
             plan = plan or {"policy": policy}
         action = "retry" if project.candidate else "manual"
         candidate = project.candidate or (live.merge if plan and plan.get("tag") else live.master)
@@ -248,7 +250,7 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             raise Blocked("The saved deployment commit is no longer eligible.")
     staging, included = None, True
     versioning.validate_completion(pr.repository, plan)
-    if policy == versioning.SITE_POLICY and action in ("merge", "update"):
+    if policy in versioning.BITBUCKET_POLICIES and action in ("merge", "update"):
         if await asyncio.to_thread(versioning.tag_target, pr.repository, plan["tag"], settings) is not None:
             raise Blocked(f"Expected tag {plan['tag']} is already in use. Review the version plan.")
     if action == "merge" and live.current_base and github_actions.supported(project.repository):
@@ -270,14 +272,35 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
     if not standalone and not versioning.tag_completion(plan):
         if action == "merge" and pr.repository.host == Host.GITHUB:
             await ci.verified_workflow(pr.sha)
-        staging = await ci.preflight(live.master if supplement else candidate or pr.sha)
-        included = await api.ancestor(staging["sha"], candidate or live.master)
-        if not candidate and not included:
-            included = await api.ancestor(staging["sha"], pr.sha)
+        active = versioning.environments(pr.repository, getattr(api, "catalog_entry", {}))
+        prior = json.loads(project.rollout) if project.candidate and getattr(project, "rollout", None) else {}
+        names = targets.selection(active, list(prior) if prior else selected)
+        choosing = choose and active != ("staging",) and not project.candidate
+        rollout = {}
+        for name in names if not choosing else ():
+            if prior.get(name, {}).get("state") == "RELEASED":
+                rollout[name] = prior[name]
+                continue
+            scoped = ci if name == "staging" else ci.for_environment(name)
+            baseline = await scoped.preflight(live.master if supplement else candidate or pr.sha)
+            if name == "staging":
+                staging = baseline
+            else:
+                rollout[name] = dict(state="PENDING", baseline=baseline)
+            safe = await api.ancestor(baseline["sha"], candidate or live.master)
+            if not candidate and not safe:
+                safe = await api.ancestor(baseline["sha"], pr.sha)
+            included = included and safe
+    else:
+        rollout, choosing = {}, False
     snapshot = dict(action=action, task=project.task_id, alias=project.alias, repository=project.repository,
                     url=pr.url, number=pr.number,
                     source=pr.source, head=project.sha, master=live.master, target=pr.target, merge=live.merge,
                     candidate=candidate, staging=staging, warning=not included)
+    if choosing:
+        snapshot.update(active=list(active), selected=names)
+    elif rollout:
+        snapshot["targets"] = rollout
     if plan:
         snapshot["versioning"] = plan
     if original:
@@ -306,28 +329,43 @@ async def describe(data, settings, live=None):
     previous = data.get("previous_pr")
     standalone = data["action"] == "rebase"
     shas = (data["head"], external, data["master"], staging, data["candidate"], live.destination if older else None)
+    rollout = data.get("targets", {})
+    shas += tuple(item["baseline"]["sha"] for item in rollout.values())
     revisions = await labels(settings, data["repository"], (sha for sha in shas if sha))
     title = "Confirm rebase" if standalone else "Confirm release"
     if data.get("supplement"):
         title = "Prepare release PR"
     text = f"{title}\n\nTask: #{data['task']}\nService: {data['alias']}\n"
     tagged = versioning.tag_completion(data.get("versioning"))
-    if tagged:
+    if rollout:
+        text = f"Release · {data['alias']} · {data['versioning']['tag']}\n{version_status(data)}\n"
+        for name, item in rollout.items():
+            if item["state"] == "RELEASED":
+                text += f"✅ {name} · Already deployed\n"
+            else:
+                text += f"Current {name}: {revisions[item['baseline']['sha']]}\n"
+        deployments = [f"Deploy {name}" for name, item in rollout.items() if item["state"] != "RELEASED"]
+    elif tagged:
         text = f"Release · {data['alias']}\n{version_status(data)}\n\nTask: #{data['task']}\n"
     elif not standalone:
         text += f"Environment: staging\n{version_status(data)}\n"
     if data.get("supplement"):
         return (text + f"Original PR: #{data['number']} · Merged {data['url']}\n"
                 f"Preparing {data['supplement']['title']} from {short(data['master'])}.\n"
-                "Confirm merge and staging deployment after verification and CI pass.")
+                "Confirm merge and deployment after verification and CI pass.")
+    warning = ("Deployment could remove changes from a selected environment." if rollout else
+               "Deployment could remove changes from the current staging revision.")
     if original := data.get("original_pr"):
         text += f"Original PR: #{original['number']} · Merged {original['url']}\n"
         if data["action"] == "merge":
             text += f"Release PR: #{data['number']} · CI passed {data['url']}\n"
             text += f"Verified commit: {revisions[data['head']]}\nCurrent master: {revisions[data['master']]}\n"
-            text += "Merge, verify the exact tag and deploy this merge to staging."
+            if rollout:
+                text += "Merge into master → Verify release tag → " + " → ".join(deployments)
+            else:
+                text += "Merge, verify the exact tag and deploy this merge to staging."
             if data["warning"]:
-                text += "\n⚠️ Deployment could remove changes from the current staging revision."
+                text += f"\n⚠️ {warning}"
             return text
     if previous:
         text += f"Previous PR: #{previous['number']} {previous['url']}\n"
@@ -375,7 +413,11 @@ async def describe(data, settings, live=None):
         if previous:
             steps.append(f"Use PR #{data['number']} for this task")
         conflict = not data["current"] and replay != "clean"
-        if tagged:
+        if rollout:
+            if data["action"] == "update":
+                steps.extend(("Prepare version", "Verify changes", "Update pull request", "Wait for CI"))
+            steps.extend(("Merge into master", "Verify release tag", *deployments))
+        elif tagged:
             steps.extend(("Prepare version", "Verify changes", "Update pull request", "Wait for CI",
                           "Merge into master", "Verify release tag"))
         elif not standalone:
@@ -403,8 +445,10 @@ async def describe(data, settings, live=None):
         else:
             later = ", including later changes" if data["candidate"] != data["merge"] else ""
             text += f"Already merged. No rebase needed. Deploy current master at {revisions[data['candidate']]}{later}. No merge will occur."
+    if rollout and data["action"] in ("manual", "retry"):
+        text += "\nVerify release tag → " + " → ".join(deployments)
     if data["warning"]:
-        text += "\n⚠️ Deployment could remove changes from the current staging revision."
+        text += f"\n⚠️ {warning}"
     return text
 
 
@@ -464,21 +508,55 @@ def diagnostic(exc):
     return "Unexpected error. Ask an operator to inspect the task journal."
 
 
+def selection_options(data):
+    return {"selected": list(data["targets"])} if data.get("targets") else {}
+
+
 async def callback(settings, store, message, action, key, *, click=None):
     if not message.is_allowed(settings.chat_id, settings.allowed_user_ids):
         return STALE
     try:
-        if action in ("s", "b"):
-            project, version = await lookup(store, message, selection=key)
-            data, _, live = await proposal(settings, project, standalone=action == "b", preview=True)
-            text = await describe(data, settings, live)
+        if action in ("s", "b", "e0", "e1", "go"):
+            previous = None
+            if action in ("s", "b"):
+                project, version = await lookup(store, message, selection=key)
+                options = {"choose": True} if action == "s" else {}
+                data, _, live = await proposal(settings, project, standalone=action == "b", preview=True, **options)
+            else:
+                previous = await journal.pending(store, message, key)
+                if not previous:
+                    raise Blocked(STALE)
+                project, version = await lookup(store, message, alias=previous.alias)
+                data = json.loads(previous.snapshot)
+                if "selected" not in data or previous.generation != version:
+                    raise Blocked(STALE)
+                if action == "go":
+                    fresh, _, live = await proposal(settings, project, preview=True, selected=data["selected"])
+                    if list(fresh.get("targets", {})) != data["selected"]:
+                        raise Blocked(STALE)
+                    # Only the selected environments were inspected after Continue.
+                    data.pop("active")
+                    data.pop("selected")
+                    data.update(targets=fresh["targets"], warning=fresh["warning"])
+                    compare(data, fresh)
+                    data = fresh
+                else:
+                    targets.toggle(data, int(action[1]))
+            if "selected" in data:
+                text = f"Release · {project.alias}\n\n{version_status(data)}\n\nSelect environments"
+            else:
+                text = await describe(data, settings, live)
             async with store.engine.begin() as conn:
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 if await journal.generation(conn, journal.service(project.repository)) != version:
                     raise Blocked("Service reservation changed during preview. Review the latest status.")
-                token = await journal.save_preview(conn, message, project, version, data,
-                                                   origin_update=click.update_id if click else None)
-                if data.get("supplement"):
+                if previous and not await journal.consume_locked(conn, message, key, False):
+                    raise Blocked(STALE)
+                origin = previous.origin_update if previous else (click.update_id if click else None)
+                token = await journal.save_preview(conn, message, project, version, data, origin_update=origin)
+                if "selected" in data:
+                    markup = targets.picker(token, data)
+                elif data.get("supplement"):
                     if not await journal.consume_locked(conn, message, token, True):
                         raise Blocked(STALE)
                     markup = None
@@ -505,6 +583,8 @@ async def callback(settings, store, message, action, key, *, click=None):
         restore_project = None
         behind = False
         if action in ("c", "z", "v"):
+            if "selected" in expected:
+                raise Blocked(STALE)
             replay = expected.get("replay")
             if ((action in ("z", "v")) != (replay not in (None, "clean", "unavailable")) or replay == "unavailable"
                     or (action == "v" and expected["action"] != "update")
@@ -515,7 +595,8 @@ async def callback(settings, store, message, action, key, *, click=None):
             project, version = await lookup(store, message, alias=preview.alias)
             if version != preview.generation:
                 raise Blocked("The service reservation changed. Review the latest release status.")
-            data, _, _ = await proposal(settings, project, standalone=expected["action"] == "rebase")
+            data, _, _ = await proposal(settings, project, standalone=expected["action"] == "rebase",
+                                        **selection_options(expected))
             compare(expected, data)
         elif click:
             try:
@@ -606,6 +687,9 @@ async def resume(settings, store, row):
     repo = Repository.parse(data["repository"])
     versioning.validate_completion(repo, plan)
     tagged = versioning.tag_completion(plan)
+    rollout = targets.saved(row, data)
+    name = targets.pending(rollout)
+    baseline = rollout[name]["baseline"] if name else data.get("staging")
     if row.phase == "DEPLOYING":
         if tagged:
             raise Blocked("A tag release cannot enter deployment.")
@@ -614,10 +698,12 @@ async def resume(settings, store, row):
                 await journal.advance(store, row, "UNKNOWN", reason=UNKNOWN, settings=settings)
             return
         ci = Deployments(repo, settings)
+        if name:
+            ci = ci.for_environment(name)
         state, deployment = await ci.evidence(Run(row.run_id, row.run_url), row.candidate)
-        if deployment and not new_deployment(repo, deployment, data["staging"]):
+        if deployment and not new_deployment(repo, deployment, baseline):
             state = "UNKNOWN"
-        if not state and row.age > 3600 and not deployment:
+        if not state and row.phase_age > 3600 and not deployment:
             state = "UNKNOWN"
         if state or deployment:
             reason = {"FAILED": f"Deployment failed. {RETRY}", "UNKNOWN": UNKNOWN}.get(state)
@@ -628,7 +714,7 @@ async def resume(settings, store, row):
     if row.phase == "CONFIRMED":
         revision = await label(settings, data["repository"], row.candidate or data["head"])
         kwargs = {"prepared": True} if data.get("versioning") else {}
-        fresh, api, live = await proposal(settings, project, **kwargs)
+        fresh, api, live = await proposal(settings, project, **kwargs, **selection_options(data))
         compare(data, fresh)
         intent = await journal.advance(store, row, "MERGING")
         if not intent:
@@ -645,6 +731,10 @@ async def resume(settings, store, row):
         return
     api, ci = await adapters(settings, project)
     tag = plan.get("tag")
+    if name:
+        active = versioning.environments(repo, getattr(api, "catalog_entry", {}))
+        targets.selection(active, list(rollout))
+        ci = ci.for_environment(name)
     if plan and release_policy(api, repo) != plan["policy"]:
         raise Blocked("The saved release versioning policy changed. Restore it before continuing.")
     live = await inspect(api, project)
@@ -669,7 +759,7 @@ async def resume(settings, store, row):
         raise Blocked(STALE)
     if automatic and not tag and live.master != row.candidate:
         raise Blocked("Master changed after the merge. Review the deployment plan manually.")
-    if (automatic and data["action"] == "manual" and plan.get("policy") == versioning.SITE_POLICY
+    if (automatic and data["action"] == "manual" and plan.get("policy") in versioning.BITBUCKET_POLICIES
             and not await plan_delivered(store, row.token)):
         return
     if tag and not await tag_ready(store, row, repo, tag, settings):
@@ -683,14 +773,19 @@ async def resume(settings, store, row):
         # Only the workflow may change as part of this merge. Keep the confirmed staging history.
         digest = await ci.verified_workflow(data["head"], row.candidate)
         expected = dict(data, staging=dict(data["staging"], config=digest))
-    compare(expected, dict(data, task=row.task_id, staging=await ci.preflight(row.candidate)))
-    if automatic and not await api.ancestor(data["staging"]["sha"], row.candidate):
+    observed = await ci.preflight(row.candidate)
+    if name:
+        if baseline != observed:
+            raise Blocked(f"{name} deployment changed. Review the latest revision and configuration.")
+    else:
+        compare(expected, dict(data, task=row.task_id, staging=observed))
+    if automatic and not await api.ancestor(baseline["sha"], row.candidate):
         raise Blocked("Deployment may remove staging changes. Review the deployment plan manually.")
     intent = await journal.advance(store, row, "DEPLOYING")
     if not intent:
         return
     try:
-        run = await ci.dispatch(row.candidate, branch=data["staging"]["branch"])
+        run = await ci.dispatch(row.candidate, branch=baseline["branch"])
     except ProviderError as exc:
         await refused(store, intent, exc, revision)
     except Exception:
@@ -739,7 +834,7 @@ async def check(settings, store, row):
         if (row.phase == "MERGED" and isinstance(exc, ProviderError)
                 and exc.kind in (Failure.TRANSPORT, Failure.THROTTLED) and row.phase_age < TAG_WAIT_SECONDS):
             plan = json.loads(row.snapshot).get("versioning")
-            if versioning.tag_completion(plan) or (plan or {}).get("policy") == versioning.SITE_POLICY:
+            if versioning.tag_completion(plan) or (plan or {}).get("policy") in versioning.BITBUCKET_POLICIES:
                 await journal.waiting_for_tag(store, row, plan["tag"])
                 return
         if row.phase in ("CONFIRMED", "MERGED"):
@@ -749,10 +844,10 @@ async def check(settings, store, row):
 
 
 def auto_plan(data):
-    proven_site = (data["action"] == "manual"
-                   and (data.get("versioning") or {}).get("policy") == versioning.SITE_POLICY
+    proven_merge = (data["action"] == "manual"
+                   and (data.get("versioning") or {}).get("policy") in versioning.BITBUCKET_POLICIES
                    and data.get("candidate") == data.get("merge") and full_sha(data.get("merge")))
-    if ((data["action"] not in ("merge", "update") and not proven_site)
+    if ((data["action"] not in ("merge", "update") and not proven_merge)
             or data.get("external_head") or data.get("previous_pr")):
         raise Blocked("An external head, replacement PR, manual merge or deployment retry requires manual confirmation.")
     if data["warning"]:
@@ -789,9 +884,11 @@ async def auto_admit(settings, store, task, project, grant):
                 raise Blocked("Verification history is inconsistent.")
             data, api, _ = await proposal(settings, project, preview=True)
             auto_plan(data)
-            if (data["staging"] and data["action"] == "update" and not data["current"]
-                    and not await api.ancestor(data["staging"]["sha"], data["master"])):
-                raise Blocked("Replay may remove staging changes. Review the staging warning manually.")
+            if data["action"] == "update" and not data["current"]:
+                baselines = [item["baseline"] for item in data.get("targets", {}).values()]
+                for baseline in baselines or [data["staging"]]:
+                    if baseline and not await api.ancestor(baseline["sha"], data["master"]):
+                        raise Blocked("Replay may remove staging changes. Review the staging warning manually.")
         except OperationalError:
             raise
         except Exception as exc:

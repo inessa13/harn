@@ -8,6 +8,8 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/help` | Any topic, including General | List the commands and their menu descriptions. |
 | `/repos` | Any topic, including General | Show `selfmeta` (Meta-repository) first, then project aliases alphabetically. Each entry shows only the name, credential-free URL and branch, or `Default branch` if unset. `selfmeta` is not a task intake shortcut. Use `/repos 2` when offered. Long entries may arrive in a UTF-8 text file. |
 | `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest stable tag or successful staging deployment and current release work. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
+| `/rel ws2` | Any topic with project access | Show public-site and ru1 with environment buttons. Open a specific history with `/rel ws2 public-site` or `/rel ws2 ru1 [page]`. |
+| `/rollback ws2` | Any topic with project access | Pick one environment or use `/rollback ws2 ru1 [SHA]`. Only successful deployments in the selected history are eligible. Review the environment and commit before confirmation. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
 | `/details` | Task's dedicated topic | Show UTC creation time, original description, repositories and the recorded revision, implementation progress, agent test results, local commit SHAs, independent outcomes, publication progress, saved targets and available PR links. In `FAILED`, show the recorded stage, affected project (if known) and reason. An accepted `/retry` immediately hides the previous failure. Long replies arrive as UTF-8 text files. |
@@ -209,6 +211,8 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 | External and behind | Replay the external changes, test and push | Replay, test, push, merge and deploy |
 
 For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. Standalone Rebase does neither.
+
+For [ws2](releases.md#release-ws2-to-selected-environments), select public-site, ru1 or both and press **Continue**. Review the current versions and steps before confirming. **/auto** updates public-site followed by ru1. **/details** shows individual outcomes and offers a retry of the failed target on the same commit. An uncertain dispatch needs operator reconciliation.
 
 For [davo-tools](releases.md#release-davo-tools-by-tag), the exact tag completes Release. Check the old and new version and expected tag before confirming. The success message includes **Pull request** and **View tag**. Both `/status` and `/details` show the version, tag and short merge SHA. If the wait expires, choose **Retry tag verification** in `/details` to recheck the saved SHA. Use `/rel davo-tools` to browse all stable GitHub tags including manual tags. Pages show up to five releases, sorted by numeric version, with the latest first. Dates refer to the commit in UTC. Use **Previous**, **Next** and **Cancel** to navigate or close the page. Git tag projects have no staging rollback.
 

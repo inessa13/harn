@@ -27,8 +27,8 @@ COMMANDS = [
     Command(command="delete", description="Clean up task artifacts. In General use /delete <id> for a missing topic."),
     Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
     Command(command="auto", description="Toggle automatic progression for this task"),
-    Command(command="rel", description="Show active releases, Git tags and staging history"),
-    Command(command="rollback", description="Roll back a staging project to a successful deployment"),
+    Command(command="rel", description="Show active releases, Git tags and deployment history"),
+    Command(command="rollback", description="Roll back an environment to a successful deployment"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "api: Verify the API response"
