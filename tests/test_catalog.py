@@ -153,23 +153,24 @@ verification_image = "python:3.12"
 target_branch = "develop"
 options = { required = true, versions = [1, 2] }
 ''')
-    expected = ('api | https://github.com/example/api | develop | {"required": true, "versions": [1, 2]}\n'
-                'web | web-url')
+    meta = f"selfmeta (Meta-repository) | {settings.meta_repo_url} | develop"
+    expected = f"{meta}\napi | https://github.com/example/api | develop\nweb | web-url | Default branch"
     await handle_update(event(1, "/repos@haRNBot", thread_id=None, is_topic=False), settings, store, bot)
     assert await deliver_one(bot, store)
     assert bot.send_message.await_args.kwargs == {"chat_id": -42, "text": expected}
     bot.send_document.assert_not_awaited()
 
-    description = "Проект" * 710
+    description = "Project description" * 300
     publish(remote, f'[projects.api]\nurl = "api-url"\ndescription = "{description}"')
     await handle_update(event(2, "/repos"), settings, store, bot)
     publish(remote, "[invalid")
     await handle_update(event(3, "/repos"), settings, store, bot)
     for _ in range(2):
         assert await deliver_one(bot, store)
-        args = bot.send_document.await_args.kwargs
+        args = bot.send_message.await_args.kwargs
         assert args["message_thread_id"] == 10
-        assert args["document"].data.decode("utf-8") == f'api\napi-url\n{description}'
+        assert args["text"] == f"{meta}\napi | api-url | Default branch"
+    bot.send_document.assert_not_awaited()
     assert not await deliver_one(bot, store)
 
 
@@ -179,7 +180,7 @@ async def test_intake_and_preparation_refresh_independently(remote, settings, st
     publish(remote, "[projects.reserved]")
     await handle_update(event(1, "/repos"), settings, store, bot)
     assert await deliver_one(bot, store)
-    assert "no available repositories" in bot.send_message.await_args.kwargs["text"]
+    assert "no available project repositories" in bot.send_message.await_args.kwargs["text"]
 
     entries = []
     for alias in ("api", "ui"):

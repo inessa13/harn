@@ -127,7 +127,7 @@ Run the first deployment manually. Empty staging history displays `Deployment is
 
 ## Roll back and verify
 
-1. Deploy two different trusted commits that support release management, waiting for each run to succeed. Record their SHAs, the volume and workspace mounts, and existing task IDs. Check both deployments on the provider and in `/rel harn`. Dates are UTC. The latest success is marked **Current**, even after a failed attempt.
+1. Deploy two different trusted commits that support release management, waiting for each run to succeed. Record their SHAs, the volume and workspace mounts, and existing task IDs. Check both deployments on the provider and in `/rel harn`. Dates are UTC. The latest success is marked **Current**, even after a failed attempt. With enough history to page, turn on **Watch** and navigate with **Next** or **Previous**. The same message follows the selected page and refreshes as it changes; separately opened views stay independent. Check that **Cancel** stops Watch and that a restart does not resume it.
 2. From an allowlisted personal account in the configured forum, use `/rollback harn [SHA]`, or browse `/rel harn` and select **Rollback** to reveal targets for that five-entry page. Choose a target, review the separate confirmation and select **Confirm rollback**. The bot rechecks the project and deployment history. A stale request needs a fresh confirmation. **Cancel** on a history page only closes that page.
 3. Follow **View deployment**. After the bot restarts, verify the completion message, detached SHA, SQLite integrity and task IDs, backup file, workspace mounts and contents. Confirm a third deployment for the selected SHA in both histories. Use these checks from the server checkout.
 

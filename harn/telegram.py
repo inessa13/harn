@@ -97,7 +97,7 @@ async def handle_command(
             text, markup = await releases.browse(settings, store, incoming, catalog, command, arguments)
         except (Blocked, ProviderError) as exc:
             text, markup = str(exc), None
-        await store.queue_reply(incoming, text, markup=markup)
+        await store.queue_reply(incoming, text, markup=markup, literal=bool(markup and release_controls.history_control(markup)))
         return
     elif command == "repos":
         page = arguments[0] if arguments else "1"
@@ -105,7 +105,7 @@ async def handle_command(
             reply = REPOS_USAGE
         else:
             catalog = await asyncio.to_thread(load_catalog, settings)
-            reply = repository_page(catalog, page)
+            reply = repository_page(catalog, page, settings)
     elif command == "delete" and incoming.thread_id == 1 and arguments:
         number = arguments[0]
         if (len(arguments) != 1 or not number.isascii() or not number.isdecimal()
@@ -321,6 +321,10 @@ async def handle_release_click(client, settings, store, incoming, query):
     except TelegramAPIError:
         log.info("Could not acknowledge release click for update %s", incoming.update_id)
     _, action, key, *_ = query.data.split(":")
+    if action in ("p", "r", "t"):
+        click = await releases.reconcile_watch(client, store, click)
+        if not click:
+            return True
     if action == "r":
         try:
             response = await releases.reveal(settings, store, incoming, query.data, click)
@@ -330,11 +334,13 @@ async def handle_release_click(client, settings, store, incoming, query):
             await store.queue_reply(incoming, response)
         else:
             await release_controls.edit(client, store, incoming.chat_id, message.message_id)
-    elif action in ("p", "t"):
-        response = await releases.callback(settings, store, incoming, query.data)
+    elif action in ("p", "t", "w"):
+        response = await releases.history_click(client, settings, store, incoming, click, query.data)
         if response:
             await store.queue_reply(incoming, response)
     else:
+        if action == "h":
+            releases.stop_watch(store, incoming.chat_id, message.message_id)
         await release_controls.edit(client, store, incoming.chat_id, message.message_id)
         if action != "h":
             await task_releases.callback(settings, store, incoming, action, key, click=click)
@@ -390,7 +396,10 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 parts = data.split(":")
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id, query.from_user.id, "")
-                if len(parts) == 3 and await store.select_start(incoming, parts[1], parts[2]):
+                trusted = (client and message.from_user and message.from_user.is_bot
+                           and message.from_user.id == client.id and not message.forward_origin)
+                if (len(parts) == 3 and (parts[2] != start_modes.AUTO or trusted)
+                        and await store.select_start(incoming, parts[1], parts[2], settings, message.message_id)):
                     response = "Start mode selected."
                     if client:
                         try:
@@ -411,7 +420,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:", "rel:h:", "rel:p:", "rel:r:", "rel:t:")):
+                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:",
+                                    "rel:h:", "rel:p:", "rel:r:", "rel:t:", "rel:w:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
                 else:

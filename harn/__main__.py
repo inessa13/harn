@@ -3,6 +3,7 @@ import logging
 import sys
 
 from aiogram import Bot
+from aiogram.client.default import DefaultBotProperties
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
@@ -14,6 +15,7 @@ from .preparation import run_preparations
 from .publisher import run_publications
 from .rebases import run_rebases
 from .release_controls import recover as recover_controls
+from .releases import stop_watches
 from .recording import run_recordings
 from .rollback_runs import recover_rollbacks, run_rollbacks
 from .sentry import init_sentry
@@ -35,7 +37,7 @@ async def main() -> None:
         print(settings_error_message(exc), file=sys.stderr)
         raise SystemExit(2) from None
 
-    async with Bot(settings.bot_token.get_secret_value()) as bot:
+    async with Bot(settings.bot_token.get_secret_value(), default=DefaultBotProperties(link_preview_is_disabled=True)) as bot:
         store = await Store.open(settings.database_path, legacy_model=settings.draft_model)
         try:
             await recover_rollbacks(store, settings)
@@ -58,6 +60,7 @@ async def main() -> None:
                 group.create_task(register_menu(bot, settings.chat_id))
                 log.info("harn started. Starting Telegram polling.")
         finally:
+            await stop_watches(store)
             await store.engine.dispose()
 
 

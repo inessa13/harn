@@ -6,7 +6,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | Command | Where | Reply or action |
 | --- | --- | --- |
 | `/help` | Any topic, including General | List the commands and their menu descriptions. |
-| `/repos` | Any topic, including General | List aliases alphabetically with unlabeled values: safe URL first, then target branch when present. Verification images and commands are omitted. Use `/repos 2` when offered. A long entry may arrive as a UTF-8 text file. |
+| `/repos` | Any topic, including General | Show `selfmeta` (Meta-repository) first, then project aliases alphabetically. Each entry shows only the name, credential-free URL and branch, or `Default branch` if unset. `selfmeta` is not a task intake shortcut. Use `/repos 2` when offered. Long entries may arrive in a UTF-8 text file. |
 | `/rel` | Any topic, including General | In General and unregistered topics, show each project's latest stable tag or successful staging deployment and current release work. Task topics list only registered repositories including unchanged projects. Missing or reassigned aliases are unavailable. Use `/rel harn` or `/rel harn 2` for five entries per page. |
 | `/rollback harn` | Any topic, including General | Propose the previous distinct successful staging commit. Use `/rollback harn 5df5cc4` for a specific successful commit. |
 | `/status` | Task's dedicated topic or General | Show the ID and state in a task topic, or the workload, problems and orchestrator health in General. |
@@ -22,7 +22,9 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
 | `/auto` | Registered task's original topic | Toggle automation for this task only. `/details` shows whether it is on. |
 
-On `/rel harn` or `/rel harn 2`, select **Rollback** to reveal eligible targets on that page. Choosing a target opens a separate confirmation. **Cancel** closes just that page, without affecting other pages or rollback prompts. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback.
+**Previous** and **Next** edit the original history message. Each new `/rel <project> [page]` opens a separate view with **Watch: Off**. Turn Watch on to check the displayed page every 10 seconds, subject to backoff. The bot edits that message only when the results change. Watch follows paging and stops on toggle-off, **Cancel**, loss of access or restart. It never starts a release or rollback.
+
+On `/rel harn` or `/rel harn 2`, select **Rollback** when offered to reveal eligible targets on that page. Choosing a target opens a separate confirmation. **Cancel** stops Watch and closes just that view, without affecting other views or rollback prompts. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback. Links and URL buttons in bot messages remain usable without Telegram link previews.
 
 Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
@@ -44,6 +46,8 @@ The task stays in `NEW` until an allowlisted member selects one of two buttons:
 - **Ask** starts a read-only conversation without a draft. If the task has no conversation yet, the registration description is the first question. Continue with ordinary messages.
 
 After either mode's latest successful result, choose **Draft specification** to prepare the shared change using the saved conversation and the original repository commits. The action appears once accepted turns finish. Old buttons expire when you send a follow-up or change modes. To return to **Explore** and **Ask** instead, send `/ask`. While accepted turns finish the task shows `LEAVING_CONVERSATION` and does not accept new turns. Implementation still requires review and approval.
+
+When Explore finishes without open questions and automation is off, **Auto** appears alongside **Draft specification**. **Auto** starts drafting with the same conversation and enables full `/auto` automation for that task, including eligible approval and release. Choose **Draft specification** to start drafting without turning automation on.
 
 Automation is off for new and existing tasks. Turn on `/auto` in a registered task's original topic to queue drafting when Explore finishes without outstanding questions, approve an eligible saved revision, and release eligible published services according to their saved policy. It never selects the initial mode, starts a draft from an Ask answer, or acts on a past Explore result. Answer questions normally; eligible work resumes when the workflow clears them. Harn identifies automatic decisions in the topic. Turning automation off prevents new automatic admissions, but does not cancel work already admitted. See [staging release](releases.md#recover-a-task-release) for manual-only decisions.
 
@@ -104,6 +108,8 @@ In `WAITING_APPROVAL`, the bot posts a numbered summary and review card with the
 To request changes, send feedback in the topic while review Ask is off. The first accepted message withdraws approval for the current card and resumes the task's Codex session. Its files remain available under **Read vN**. If a legacy file is unreadable as UTF-8, the card identifies the path and offers reading and feedback. A validated replacement gets the next revision number.
 
 Any allowlisted member can tap **Approve vN** on the current eligible card. harn records the snapshot's SHA-256, revision number, approving Telegram user ID and UTC time and enters `RECORDING_SPEC`. Approval removes **Read** and **Approve** from the card and deletes the open readers. The approval covers the full snapshot across all selected projects. If feedback and approval arrive together, the first accepted action decides the outcome. harn records the exact snapshot on the meta-repository branch checked during [draft validation](drafting.md#validate-and-deliver-a-revision) and posts the revision, short commit label and permanent link in the original topic. `/status` then shows `IMPLEMENTING`. Use `/details` to inspect a pending recording, saved commit or failure. If a task was already approved before upgrading or failed during recording, send `/retry` in its original topic to record that approval. A restart resumes pending recording and delivery from SQLite. If `/clearchat` deletes the current review, harn reissues the deleted card or summary with the same revision.
+
+With task automation on, a current validated snapshot, including v1, can be approved before its card arrives if no questions are outstanding. The topic identifies the approval as automatic, and the audit record links it to the automation grant.
 
 ### Ask about the draft without requesting edits
 
@@ -338,7 +344,7 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 
 ## Verify the upgrade in the test forum
 
-1. Open the command menu in General and select `/help`. Check that the reply contains only the same commands and descriptions in order. Repeat in a dedicated topic. Type `/repos` to see the settings and `/rel` to see releases by project and current work.
+1. Open the command menu in General and select `/help`. Check that the reply contains only the same commands and descriptions in order. Repeat in a dedicated topic. Type `/repos` to see repository names, URLs and branches and `/rel` to see releases by project and current work.
 2. In an existing task's topic, send `/details`. Check the original ID, description, repositories and `Created: unknown` for a pre-upgrade task.
 3. Register a task in a disposable topic. Save the `/details` reply, restart harn with the same database and compare the ID and creation time to a fresh `/details` reply.
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check that the result replaces the confirmation text, then send `/status` to verify the original ID and state.

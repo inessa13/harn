@@ -1,25 +1,30 @@
 """Telegram release browsing and confirmation in the configured forum."""
 
 import asyncio
+import json
+import logging
 import re
+from asyncio import sleep
 from hashlib import sha256
 from secrets import token_hex
 
 from aiogram.types import InlineKeyboardButton as Button
 from aiogram.types import InlineKeyboardMarkup
 
-from . import rebases, release_progress, release_versioning, rollback_runs, task_releases
+from . import rebases, release_controls, release_progress, release_versioning, rollback_runs
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .commands import available_aliases
 from .deployments import Deployments, current
 from .git_providers import GitHub
 from .git_urls import Repository
 from .interfaces import Blocked, Failure, ProviderError
-from .revision_labels import label, labels, short
+from .revision_labels import display_commits, label, labels, short
 
 UNCONFIGURED = "Deployment is not configured"
 UNAVAILABLE = "This rollback is unavailable or already handled."
 PAGE_SIZE = 5
+WATCH_INTERVAL = 10
+log = logging.getLogger(__name__)
 
 
 def keyboard(rows):
@@ -116,14 +121,14 @@ def rollback_targets(key, active, entries):
     return [buttons[offset:offset + 3] for offset in range(0, len(buttons), 3)]
 
 
-async def page(alias, repo, history, number, settings=None):
+async def page(alias, repo, history, number, settings=None, *, watching=False):
     active = current(history)
     key = project_key(alias, repo.url)
     end = number * PAGE_SIZE
     entries = history[end - PAGE_SIZE:end]
     if not entries:
         return "No releases on this page.", None
-    revisions = await labels(settings, repo, (entry.sha for entry in entries))
+    revisions = await labels(settings, repo, (entry.sha for entry in entries), watch=watching)
     prefixes = page_labels(entries)
     lines = [f"{alias} · staging · UTC · Page {number}"]
     buttons = []
@@ -136,13 +141,47 @@ async def page(alias, repo, history, number, settings=None):
         revision = (prefixes[entry.sha] if revision == prefix else
                     revision.removesuffix(f" ({prefix})") + f" ({prefixes[entry.sha]})")
         lines.append(describe(entry, active, revision) + (f"\n   {title}" if title else ""))
-    rollback = Button(text="Rollback", callback_data=f"rel:r:{key}:{number}:{page_key(history, entries)}")
-    buttons.extend(navigation(key, number, len(history) > end, [rollback]))
+    actions = []
+    if rollback_targets(key, active, entries):
+        actions.append(Button(text="Rollback", callback_data=f"rel:r:{key}:{number}:{page_key(history, entries)}"))
+    buttons.extend(navigation(key, number, len(history) > end, actions))
     return "\n\n".join(lines), keyboard(buttons)
 
 
+def history_keyboard(markup, key, number, *, watching=False, view=None, cancel=None):
+    view = view or token_hex(6)
+    rows = json.loads(markup)["inline_keyboard"] if markup else [
+        [button.model_dump(exclude_none=True) for button in row] for row in navigation(key, number, False)
+    ]
+    for row in rows:
+        for button in row:
+            data = button.get("callback_data", "")
+            if data.startswith("rel:p:"):
+                button["callback_data"] = ":".join(data.split(":")[:4]) + f":{view}"
+            if data.startswith("rel:r:"):
+                button["callback_data"] = f"{data}:{view}"
+            if cancel and data.startswith("rel:h:"):
+                button["callback_data"] = cancel
+    rows[-1].insert(0, {"text": f"Watch: {'On' if watching else 'Off'}",
+                        "callback_data": f"rel:w:{key}:{number}:{int(watching)}:{view}"})
+    return json.dumps({"inline_keyboard": rows})
+
+
+async def history_page(settings, store, message, alias, repo, entry, number, *, watching=False):
+    if uses_tags(repo, entry):
+        text, markup = await tag_page(alias, repo, number, settings)
+    else:
+        history = await Deployments(repo, settings).history(limit=number * PAGE_SIZE + 1)
+        text, markup = (await page(alias, repo, history, number, settings, watching=watching)
+                        if history else (UNCONFIGURED, None))
+    if not markup:
+        text = f"{alias} · UTC · Page {number}\n\n{text}"
+    operation = (await release_progress.operations(store, message)).get((alias, repo))
+    return display_commits(f"{text}\n\n{operation}" if operation else text), markup
+
+
 async def reveal(settings, store, message, data, saved):
-    _, _, key, number, expected = data.split(":")
+    _, _, key, number, expected, *_ = data.split(":")
     catalog = await asyncio.to_thread(load_catalog, settings)
     allowed, _ = await scope(store, message, catalog)
     alias = next((name for name in available_aliases(allowed) if project_key(name, project_url(allowed[name])) == key), None)
@@ -156,7 +195,8 @@ async def reveal(settings, store, message, data, saved):
     entries = history[end - PAGE_SIZE:end]
     if page_key(history, entries) != expected:
         return "Release history changed. Reopen the project history."
-    targets = rollback_targets(key, current(history), entries)
+    targets = rollback_targets(token_hex(8) if release_controls.history_control(saved.markup) else key,
+                               current(history), entries)
     if not targets:
         return "There is no eligible rollback target on this page."
     original = InlineKeyboardMarkup.model_validate_json(saved.markup)
@@ -171,12 +211,13 @@ async def reveal(settings, store, message, data, saved):
         if not fresh or not await store.save_topic_update(conn, message):
             return UNAVAILABLE
         await conn.exec_driver_sql("""
-            UPDATE release_messages SET markup=?,revision=revision+1,edit_at=0 WHERE chat_id=? AND message_id=?
+            UPDATE release_messages SET markup=?,revision=revision+1,edit_at=COALESCE(edit_at,0)
+            WHERE chat_id=? AND message_id=?
         """, (markup, message.chat_id, saved.message_id))
     return None
 
 
-async def propose(store, message, alias, repo, history, prefix, settings=None):
+async def propose(store, message, alias, repo, history, prefix, settings=None, *, source=None):
     active = current(history)
     if not active:
         return "No successful deployments.", None
@@ -187,7 +228,7 @@ async def propose(store, message, alias, repo, history, prefix, settings=None):
     if not targets:
         return "No matching successful release with a different SHA.", None
     target = next(item.sha for item in history if item.sha in targets)
-    token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target)
+    token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target, source=source)
     if not token:
         return "A release or rollback is active or unresolved for this service.", None
     revisions = await labels(settings, repo, (active.sha, target))
@@ -218,6 +259,204 @@ async def scope(store, message, catalog):
     return allowed, missing
 
 
+async def history_project(settings, store, message, key):
+    if message.access_denial_reason(settings.chat_id, settings.allowed_user_ids, allow_general=True):
+        return None
+    catalog = await asyncio.to_thread(load_catalog, settings)
+    allowed, _ = await scope(store, message, catalog)
+    for alias in available_aliases(allowed):
+        url = project_url(allowed[alias])
+        if project_key(alias, url) == key:
+            return alias, Repository.parse(url), allowed[alias]
+    return None
+
+
+async def current_view(conn, chat_id, message_id):
+    return (await conn.exec_driver_sql("""
+        SELECT * FROM release_messages r WHERE chat_id=? AND message_id=?
+        AND close_update IS NULL AND NOT history_unavailable
+        AND NOT EXISTS (SELECT 1 FROM missing_topics WHERE chat_id=r.chat_id AND thread_id=r.thread_id)
+    """, (chat_id, message_id))).first()
+
+
+async def update_view(conn, row, text, markup, rendered):
+    await conn.exec_driver_sql("""
+        UPDATE release_messages SET history_text=?,markup=?,history_render=?,revision=revision+1,
+            edit_at=CASE WHEN edit_at>0 THEN edit_at ELSE 0 END WHERE chat_id=? AND message_id=?
+    """, (text, markup, rendered, row.chat_id, row.message_id))
+
+
+def watch_keyboard(markup, watching):
+    rows = json.loads(markup)
+    for row in rows["inline_keyboard"]:
+        for button in row:
+            data = button.get("callback_data", "")
+            if data.startswith("rel:w:"):
+                parts = data.split(":")
+                parts[4] = str(int(watching))
+                button.update(text=f"Watch: {'On' if watching else 'Off'}", callback_data=":".join(parts))
+    return json.dumps(rows)
+
+
+def stop_watch(store, chat, mid):
+    store.history_watches.pop((chat, mid), None)
+
+
+async def stop_watches(store):
+    store.history_watches.clear()
+    tasks = list(store.history_watch_tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def reconcile_watch(bot, store, source):
+    coordinates = (source.chat_id, source.message_id)
+    control = release_controls.history_control(source.markup)
+    if not control or control.split(":")[4] != "1" or coordinates in store.history_watches:
+        return source
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = await current_view(conn, *coordinates)
+        if not row or row.revision != source.revision or coordinates in store.history_watches:
+            return None
+        await update_view(conn, row, row.history_text, watch_keyboard(row.markup, False), row.history_render)
+        row = await current_view(conn, *coordinates)
+    await release_controls.edit(bot, store, *coordinates)
+    return row
+
+
+async def history_click(bot, settings, store, message, source, data):
+    _, action, key, *args = data.split(":")
+    coordinates = (source.chat_id, source.message_id)
+    try:
+        if action == "p" and args and re.fullmatch(r"[1-9][0-9]{0,6}", args[0]):
+            number = int(args[0])
+            project = await history_project(settings, store, message, key)
+            if not project:
+                stop_watch(store, *coordinates)
+                return RESTRICTED
+            text, rendered_markup = await history_page(settings, store, message, *project, number)
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                row = await current_view(conn, *coordinates)
+                if not row or data not in release_controls.callbacks(row.markup):
+                    return None
+                if not await store.save_topic_update(conn, message):
+                    return None
+                cancel = next((value for value in release_controls.callbacks(row.markup)
+                               if (value or "").startswith("rel:h:")), None)
+                markup = history_keyboard(rendered_markup, key, number, watching=coordinates in store.history_watches,
+                                          cancel=cancel)
+                await update_view(conn, row, text, markup, release_controls.history_render(text, markup))
+        elif action == "w" and len(args) == 3:
+            enabling = args[1] == "0" and coordinates not in store.history_watches
+            if enabling and not await history_project(settings, store, message, key):
+                return RESTRICTED
+            session = object()
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                row = await current_view(conn, *coordinates)
+                if not row or data not in release_controls.callbacks(row.markup):
+                    return None
+                if not await store.save_topic_update(conn, message):
+                    return None
+                await update_view(conn, row, row.history_text, watch_keyboard(row.markup, enabling), row.history_render)
+                if enabling:
+                    store.history_watches[coordinates] = session
+                else:
+                    stop_watch(store, *coordinates)
+            if enabling:
+                previous = store.history_watch_workers.get(coordinates)
+                task = asyncio.create_task(watch(bot, settings, store, message, coordinates, session, previous))
+                store.history_watch_workers[coordinates] = task
+                store.history_watch_tasks.add(task)
+                task.add_done_callback(store.history_watch_tasks.discard)
+        elif action == "t" and len(args) == 1:
+            control = release_controls.history_control(source.markup)
+            if control:
+                key = control.split(":")[2]
+            project = await history_project(settings, store, message, key)
+            if not project:
+                return RESTRICTED
+            alias, repo, entry = project
+            if uses_tags(repo, entry):
+                return no_rollback(alias)
+            history = await Deployments(repo, settings).history(prefix=args[0].lower())
+            text, markup = (await propose(store, message, alias, repo, history, args[0].lower(), settings, source=source)
+                            if history else (UNCONFIGURED, None))
+            await store.queue_reply(message, text, markup=markup)
+            return None
+        else:
+            return UNAVAILABLE
+        await release_controls.edit(bot, store, *coordinates)
+        return None
+    except CatalogUnavailable:
+        return "The project catalog is temporarily unavailable."
+    except (ProviderError, Blocked) as exc:
+        return str(exc)
+    except ValueError:
+        return UNCONFIGURED
+
+
+async def watch(bot, settings, store, message, coordinates, session, previous=None):
+    delay = WATCH_INTERVAL
+    try:
+        while store.history_watches.get(coordinates) is session:
+            await sleep(delay)
+            if previous:
+                await asyncio.shield(previous)
+                previous = None
+            if store.history_watches.get(coordinates) is not session:
+                break
+            async with store.engine.connect() as conn:
+                row = await current_view(conn, *coordinates)
+            control = release_controls.history_control(row.markup) if row else None
+            if not control:
+                break
+            if row.edit_at is not None:
+                continue
+            _, _, key, number, _, view = control.split(":")
+            try:
+                project = await history_project(settings, store, message, key)
+                if not project:
+                    break
+                if store.history_watches.get(coordinates) is not session:
+                    break
+                text, markup = await history_page(settings, store, message, *project, int(number), watching=True)
+            except ProviderError as exc:
+                if exc.kind in (Failure.CREDENTIALS, Failure.DENIED) and not exc.retry_after:
+                    break
+                delay = max(min(delay * 2, 300), exc.retry_after or 0)
+                continue
+            except (CatalogUnavailable, TimeoutError):
+                delay = min(delay * 2, 300)
+                continue
+            except (Blocked, ValueError):
+                break
+            delay = WATCH_INTERVAL
+            cancel = next(data for data in release_controls.callbacks(row.markup) if (data or "").startswith("rel:h:"))
+            markup = history_keyboard(markup, key, int(number), watching=True, view=view, cancel=cancel)
+            rendered = release_controls.history_render(text, markup)
+            if rendered == row.history_render:
+                continue
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("BEGIN IMMEDIATE")
+                fresh = await current_view(conn, *coordinates)
+                if (not fresh or fresh.revision != row.revision
+                        or store.history_watches.get(coordinates) is not session):
+                    continue
+                await update_view(conn, fresh, text, markup, rendered)
+            await release_controls.edit(bot, store, *coordinates)
+    except Exception:
+        log.exception("Release history Watch stopped unexpectedly")
+    finally:
+        if store.history_watches.get(coordinates) is session:
+            stop_watch(store, *coordinates)
+        if store.history_watch_workers.get(coordinates) is asyncio.current_task():
+            store.history_watch_workers.pop(coordinates, None)
+
+
 async def browse(settings, store, message, catalog, command, args):
     if command == "rel":
         available, missing = await scope(store, message, catalog)
@@ -244,16 +483,10 @@ async def browse(settings, store, message, catalog, command, args):
         repo = Repository.parse(url)
     except ValueError:
         return UNCONFIGURED, None
-    tagged = uses_tags(repo, catalog[alias])
     if command == "rel":
-        if tagged:
-            text, markup = await tag_page(alias, repo, number, settings)
-        else:
-            history = await Deployments(repo, settings).history(limit=number * PAGE_SIZE + 1)
-            text, markup = await page(alias, repo, history, number, settings) if history else (UNCONFIGURED, None)
-        operation = (await release_progress.operations(store, message)).get((alias, repo))
-        return (f"{text}\n\n{operation}" if operation else text), markup
-    if tagged:
+        text, markup = await history_page(settings, store, message, alias, repo, catalog[alias], number)
+        return text, history_keyboard(markup, project_key(alias, repo.url), number)
+    if uses_tags(repo, catalog[alias]):
         return no_rollback(alias), None
     history = await Deployments(repo, settings).history(prefix=arg.lower())
     if not history:
@@ -306,17 +539,7 @@ async def callback(settings, store, message, data):
             return await rebases.cancel(store, message, args[0])
         if action in ("y", "n") and len(args) == 1:
             return await decide(settings, store, message, args[0], action == "y")
-        if action not in ("p", "t") or len(args) != 2:
-            return UNAVAILABLE
-        catalog = await asyncio.to_thread(load_catalog, settings)
-        allowed, _ = await scope(store, message, catalog)
-        for alias in available_aliases(allowed):
-            if project_key(alias, project_url(catalog[alias])) == args[0]:
-                command = "rel" if action == "p" else "rollback"
-                text, markup = await browse(settings, store, message, catalog, command, [alias, args[1]])
-                await store.queue_reply(message, text, markup=markup)
-                return None
-        return RESTRICTED if allowed is not catalog else UNAVAILABLE
+        return UNAVAILABLE
     except Blocked as exc:
         return str(exc)
     except CatalogUnavailable:

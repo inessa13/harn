@@ -114,6 +114,9 @@ class Store:
     def __init__(self, engine: AsyncEngine):
         self.engine = engine
         self.release_edit_lock = asyncio.Lock()
+        self.history_watches = {}
+        self.history_watch_tasks = set()
+        self.history_watch_workers = {}
         self.health = LoopHealth()
 
     @classmethod
@@ -334,7 +337,10 @@ class Store:
                                          markup=start_modes.keyboard(task.start_token) if choosing else None)
             return task_id
 
-    async def select_start(self, message: IncomingMessage, token: str, choice: str) -> bool:
+    async def select_start(self, message: IncomingMessage, token: str, choice: str,
+                           settings: Settings, source_id: int) -> bool:
+        if not message.is_allowed(settings.chat_id, settings.allowed_user_ids):
+            return False
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
@@ -344,12 +350,32 @@ class Store:
             choosing = (task.state == "NEW" and task.start_mode == start_modes.CHOICE
                         and choice in start_modes.CONVERSATIONS)
             shortcut = task.sources_ready and task.state in start_modes.CONVERSATIONS and choice == start_modes.DRAFT
+            explore = None
+            grant = None
+            if choice == start_modes.AUTO and task.sources_ready and task.state == task.start_mode == start_modes.EXPLORE:
+                explore = (await conn.exec_driver_sql("""
+                    SELECT run_id, markup FROM draft_events WHERE run_id=(
+                        SELECT run_id FROM draft_runs WHERE task_id=? AND stage='EXPLORE' ORDER BY rowid DESC LIMIT 1
+                    ) AND message_id=? AND kind LIKE 'conversation:0%' AND markup IS NOT NULL
+                """, (task.id, source_id))).first()
+                if not (explore and f"start:{token}:AUTO" in explore.markup):
+                    return False
+                grant = await automation.grant(conn, task.id)
+                if grant and not await automation.authorized(conn, task.id, settings):
+                    return False
+                shortcut = True
             if not (choosing or shortcut):
                 return False
             if (await start_modes.pending(conn, task.id)
                     or (await conn.exec_driver_sql("SELECT missing FROM task_topics WHERE id=?", (task.id,))).scalar()
-                    or not await self.save_topic_update(conn, message, task_id=task.id)):
+                    or not await self.save_topic_update(conn, message, automation.ON if explore else "",
+                                                        task_id=task.id)):
                 return False
+            if explore:
+                grant_id = grant.id if grant else await automation.enable(conn, task.id, message.user_id)
+                await conn.exec_driver_sql("UPDATE draft_runs SET automation_id=? WHERE run_id=?",
+                                           (grant_id, explore.run_id))
+                choice = start_modes.DRAFT
             ready = task.sources_ready and choice in start_modes.CONVERSATIONS
             if ready:
                 queued = await start_modes.enqueue(conn, task.id, choice)
@@ -770,6 +796,8 @@ class Store:
 
     async def approve(self, update_id: int | None, user_id: int | None, chat_id: int, topic: int,
                       message_id: int | None, key: str | None, settings: Settings) -> bool | str:
+        if update_id is not None and (chat_id != settings.chat_id or topic <= 1 or user_id not in settings.allowed_user_ids):
+            return False
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
             automatic = update_id is None
@@ -777,7 +805,7 @@ class Store:
                 SELECT v.task_id, v.revision, v.run_id, v.sha256, v.archive, v.approval_key FROM draft_revisions v
                 JOIN tasks t ON t.id = v.task_id JOIN draft_events e ON e.run_id = v.run_id
                 WHERE t.chat_id = ? AND t.thread_id = ? AND t.state = 'WAITING_APPROVAL'
-                  AND e.kind = 'card' AND e.message_id IS NOT NULL
+                  AND e.kind = 'card'
                   AND (? OR (e.message_id = ? AND v.approval_key = ?))
                   AND v.revision = (SELECT MAX(revision) FROM draft_revisions WHERE task_id = t.id)
                   AND v.run_id = (SELECT run_id FROM draft_runs WHERE task_id = t.id AND stage != 'ASK'
@@ -850,14 +878,13 @@ class Store:
                 return
             grant = await automation.grant(conn, task.id)
             reply = ("Automation: off. No new automatic actions will start; already admitted work is not canceled."
-                     if grant else "Automation: on for this task. Questions and manual-only decisions still require a reply or action.")
+                     if grant else automation.ON)
             if not await self.save_topic_update(conn, message, reply, task_id=task.id):
                 return
             if grant:
                 await conn.exec_driver_sql("UPDATE automation_grants SET disabled_at=CURRENT_TIMESTAMP WHERE id=?", (grant.id,))
             else:
-                await conn.exec_driver_sql("INSERT INTO automation_grants(id,task_id,user_id) VALUES (?,?,?)",
-                                           (uuid4().hex, task.id, message.user_id))
+                await automation.enable(conn, task.id, message.user_id)
 
     async def was_processed(self, update_id: int) -> bool:
         async with self.engine.connect() as conn:
@@ -1103,7 +1130,7 @@ class Store:
                                            (message_id, reply.id))
                 await self.retire_cleanup_controls(conn, reply, message_id)
             await task_topics.bind(conn, reply, message_id)
-            await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup)
+            await release_controls.bind(conn, reply.chat_id, reply.thread_id, message_id, reply.markup, reply.text)
             await spec_repair_runs.bind(conn, reply, message_id)
             if reply.source == "release":
                 await conn.exec_driver_sql("UPDATE release_events SET message_id=? WHERE id=?", (message_id, reply.id))
@@ -1325,6 +1352,10 @@ class Store:
     async def advance_cleanup(self, job: Cleanup, ids: list[int], *, rejected: bool = False) -> None:
         async with self.engine.begin() as conn:
             if not rejected:
+                await conn.exec_driver_sql("""
+                    UPDATE release_messages SET history_unavailable=1,edit_at=NULL,revision=revision+1
+                    WHERE chat_id=? AND thread_id=? AND message_id=? AND history_text IS NOT NULL
+                """, [(job.chat_id, job.thread_id, message_id) for message_id in ids])
                 # A successful cleanup may remove the only message a member can
                 # answer. Reissue the active prompt after the cleanup cutoff.
                 await conn.exec_driver_sql("""

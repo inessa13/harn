@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.methods import EditMessageText, SendMessage
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from harn import __main__ as startup
 
@@ -57,6 +59,14 @@ async def test_successful_startup_logs_once(startup_env, caplog):
     startup.run_title_sync.assert_awaited_once()
     levels = [record.levelno for record in caplog.records if record.getMessage() == STARTUP_MESSAGE]
     assert levels == [logging.INFO]
+    bot = startup.poll_updates.await_args.args[0]
+    text = "Read https://example.org/guide"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Guide", url="https://example.org/guide")]])
+    for method in (SendMessage(chat_id=-42, text=text, reply_markup=keyboard),
+                   EditMessageText(chat_id=-42, message_id=800, text=text, reply_markup=keyboard)):
+        encoded = bot.session.prepare_value(method.link_preview_options, bot=bot, files={})
+        assert encoded == '{"is_disabled": true}'
+        assert method.text == text and method.reply_markup == keyboard
 
 
 @pytest.mark.asyncio

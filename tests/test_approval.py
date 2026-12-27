@@ -154,6 +154,31 @@ async def test_auto_approval_waits_for_review_question_and_recovers(review, sett
     assert (await store.task(-42, 55)).state == "RECORDING_SPEC"
 
 
+async def test_first_revision_auto_approves_before_card_delivery(draft_meta, settings, store, db_path, tmp_path, bot):
+    settings.workspace_root = tmp_path
+    write_change(tmp_path / "2", 2)
+    seed_completed(db_path)
+    await adopt_review(settings, DraftQueue(store.engine, settings))
+    with sqlite3.connect(db_path) as db:
+        revision, key = db.execute("SELECT revision,approval_key FROM draft_revisions").fetchone()
+        assert revision == 1
+        assert db.execute("SELECT message_id FROM draft_events WHERE kind='card'").fetchone() == (None,)
+    await handle_update(approval_event(40, f"approve:{key}"), settings, store, bot)
+    assert (await store.task(-42, 55)).state == "WAITING_APPROVAL"
+    await handle_update(event(41, "/auto", thread_id=55), settings, store)
+    await asyncio.gather(store.check_auto_approvals(settings), store.check_auto_approvals(settings))
+    assert (await store.task(-42, 55)).state == "RECORDING_SPEC"
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT revision,g.user_id FROM draft_approvals a JOIN automation_grants g "
+                          "ON a.automation_id=g.id").fetchall() == [(1, 7)]
+        assert db.execute("SELECT count(*) FROM spec_recordings").fetchone() == (1,)
+        assert db.execute("SELECT message_id FROM draft_events WHERE kind='card'").fetchone() == (None,)
+    while await deliver_one(bot, store):
+        pass
+    assert any("Revision v1 approved automatically." in call.kwargs["text"] for call in bot.send_message.await_args_list)
+    assert bot.edit_message_reply_markup.await_count == 1
+
+
 @pytest.mark.parametrize("decision", ["approve", "edit", "off"])
 async def test_manual_decision_wins_before_auto_approval(review, settings, store, db_path, bot, decision):
     key, _ = review

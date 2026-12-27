@@ -36,7 +36,9 @@ async def test_command_reply_replay_after_failed_send(thread, is_topic, settings
         assert not await deliver_one(bot, store)
     first, second = bot.send_message.await_args_list
     assert first == second
-    args = dict(chat_id=-42, text="api | https://github.com/example/api\nui | https://bitbucket.org/example/ui")
+    args = dict(chat_id=-42, text="selfmeta (Meta-repository) | https://github.com/example/meta | Default branch\n"
+                                 "api | https://github.com/example/api | Default branch\n"
+                                 "ui | https://bitbucket.org/example/ui | Default branch")
     if thread == 10:
         args["message_thread_id"] = 10
     assert first.kwargs == args
@@ -85,7 +87,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
     assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "usage", "clearchat",
                                                "notes", "ask", "delete", "decline", "auto", "rel", "rollback"]
-    assert "settings" in next(item.description for item in menu if item.command == "repos")
+    assert next(item.description for item in menu if item.command == "repos") == "List repository names, URLs and branches"
     assert next(item.description for item in menu if item.command == "help") == "List available commands"
     for number, thread in enumerate([None, 10], 1):
         await handle_update(event(number, "/help", thread_id=thread), settings, store, bot)
@@ -117,16 +119,17 @@ async def test_catalog_pages_and_errors(settings, store, bot, catalog):
         listing.extend(rows)
         page += 1
     assert page > 1
-    assert [row for row in listing if row] == [
-        value for alias in aliases for value in (alias, "url", "main", f"Description for {alias}")
-    ]
+    assert [row for row in listing if row] == ["selfmeta (Meta-repository)", str(settings.meta_repo_url),
+                                              "Default branch"] + [
+        value for alias in aliases for value in (alias, "url", "main")]
     await handle_update(event(50, "/repos 9000"), settings, store, bot)
     await deliver_one(bot, store)
-    assert f"1–{page}" in bot.send_message.await_args.kwargs["text"]
+    assert "page is unavailable" in bot.send_message.await_args.kwargs["text"]
     catalog.return_value = {"empty": {}}
     await handle_update(event(51, "/repos"), settings, store, bot)
     await deliver_one(bot, store)
-    assert "no available repositories" in bot.send_message.await_args.kwargs["text"]
+    text = bot.send_message.await_args.kwargs["text"]
+    assert "no available project repositories" in text and "selfmeta (Meta-repository)" in text
     catalog.side_effect = CatalogUnavailable()
     await handle_update(event(52, "/repos"), settings, store, bot)
     await deliver_one(bot, store)
@@ -260,11 +263,29 @@ async def test_long_details_queued_in_full_across_restart(settings, store, open_
 async def test_oversized_catalog_entry_is_a_lossless_attachment(settings, store, bot, catalog):
     alias = "a" * 5000
     value = "f" * 40
-    catalog.return_value = {alias: {"url": "url", "commit": value, "verification_image": "private-image",
+    catalog.return_value = {alias: {"url": "url", "target_branch": value, "verification_image": "private-image",
                                     "verification_command": "private-command"}}
     await handle_update(event(1, "/repos"), settings, store)
     assert await deliver_one(bot, store)
+    assert "Next: /repos 2" in bot.send_message.await_args.kwargs["text"]
+    await handle_update(event(2, "/repos 2"), settings, store)
+    assert await deliver_one(bot, store)
     assert bot.send_document.await_args.kwargs["document"].data.decode() == f"{alias}\nurl\n{value}"
+
+
+async def test_catalog_filters_before_layout(settings, store, bot, catalog):
+    settings.meta_repo_branch = "catalog"
+    catalog.return_value = {"api": {"url": "https://github.com/example/api", "target_branch": "main",
+                                    "verification_command": "secret\n" * 1000, "description": "hide"},
+                            "reserved": {}, "unsafe": {"url": "https://user:secret@github.com/example/api"},
+                            "scp-secret": {"url": "secret@github.com:example/api"}}
+    await handle_update(event(1, "/repos"), settings, store, bot)
+    assert await deliver_one(bot, store)
+    assert bot.send_message.await_args.kwargs["text"].splitlines() == [
+        "selfmeta (Meta-repository) | https://github.com/example/meta | catalog",
+        "api | https://github.com/example/api | main",
+    ]
+    bot.send_document.assert_not_awaited()
 
 
 @pytest.mark.parametrize(("command", "fields", "expected"), [
