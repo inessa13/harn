@@ -35,10 +35,15 @@ async def migrate(conn):
     """)
 
 
-async def propose(store, message, alias, repo, active, latest, target):
+async def propose(store, message, alias, repo, active, latest, target, *, source=None):
     token = token_hex(16)
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        if source and not (await conn.exec_driver_sql("""
+            SELECT 1 FROM release_messages WHERE chat_id=? AND thread_id=? AND message_id=? AND revision=?
+              AND close_update IS NULL AND NOT history_unavailable
+        """, (message.chat_id, message.thread_id, source.message_id, source.revision))).first():
+            return None
         if await release_runs.generation(conn, release_runs.service(repo.url)) is None:
             return None
         await conn.exec_driver_sql("""

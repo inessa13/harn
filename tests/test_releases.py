@@ -1,14 +1,18 @@
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
+from harn import releases
 from harn.deployments import Deployments, Release, Run
 from harn.git_urls import Host
 from harn.git_providers import GitHub
 from harn.interfaces import Failure, ProviderError
 from harn.releases import page
 from harn.rollback_runs import check_rollbacks, recover_rollbacks
+from harn.storage import Cleanup
 from harn.telegram import deliver_one, handle_update
 from tests.fixtures import approval_event, event, release_event
 
@@ -18,6 +22,16 @@ A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 def release(i, sha, state="success"):
     return Release(str(i), sha, state, datetime(2026, 12, 20, tzinfo=UTC), f"Commit {i}")
+
+
+def button_named(rows, text):
+    return next(button for row in rows for button in row if button.text == text)
+
+
+def edited(bot, mid=800):
+    edit = bot.edit_message_text.await_args.kwargs
+    assert edit["message_id"] == mid
+    return edit["text"], edit["reply_markup"].inline_keyboard
 
 
 async def test_history_displays_new_deployment_description_without_rewriting_older_entries():
@@ -68,16 +82,13 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 5
     assert [button.text for button in rows[0]] == ["Rollback", "Next"]
     assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
-    bot.send_message.return_value = event(802).message
     await handle_update(release_event(3, rows[0][1].callback_data, rows, topic=10), settings, store, bot)
-    text, page = await reply(bot, store)
+    text, page = edited(bot)
     assert "Page 2" in text and [button.text for button in page[0]] == ["Rollback", "Previous", "Next"]
-    await handle_update(release_event(4, rows[0][0].callback_data, rows, topic=10), settings, store, bot)
-    edited = bot.edit_message_reply_markup.await_args.kwargs
-    assert edited["message_id"] == 800
-    targets = edited["reply_markup"].inline_keyboard
-    assert targets[0][0].callback_data.endswith(B) and targets[0][1].callback_data.endswith(C)
-    assert targets[-1] == rows[-1] and targets[-2] == rows[-2][1:]
+    await handle_update(release_event(4, page[0][0].callback_data, page, topic=10), settings, store, bot)
+    _, targets = edited(bot)
+    assert targets[0][0].callback_data.endswith(C)
+    assert targets[-1] == page[-1] and targets[-2] == page[-2][1:]
     assert await store.next_reply(0) is None
     await handle_update(release_event(5, targets[0][0].callback_data, targets, topic=10), settings, store, bot)
     assert "Confirm rollback" in (await reply(bot, store))[0]
@@ -92,7 +103,7 @@ async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, 
     assert "v1.10.0 (bbbbbbb)" in text and "aaaaaaa" in text and B not in text
     tags.assert_awaited_once_with({A, B, C})
     await handle_update(release_event(2, buttons[0][0].callback_data, buttons, topic=10), settings, store, bot)
-    targets = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+    _, targets = edited(bot)
     button = targets[0][0]
     assert button.text == "bbbbbbb" and button.callback_data.endswith(B)
     await handle_update(release_event(3, button.callback_data, targets, topic=10), settings, store, bot)
@@ -105,22 +116,24 @@ async def test_version_labels_keep_exact_rollback_payload(settings, store, bot, 
     api.dispatch.assert_awaited_once_with(B)
 
 
-@pytest.mark.parametrize("changed", [False, True])
-async def test_rollback_reveal_refuses_unbound_or_ineligible_history(settings, store, bot, api, changed):
-    api.history.return_value = [release(5, A), release(4, A), release(3, B, "failure")]
+async def test_rollback_reveal_refuses_unbound_or_ineligible_history(settings, store, bot, api):
+    api.history.return_value = [release(5, A), release(4, A), release(3, B)]
     await handle_update(event(1, "/rel api"), settings, store, bot)
     text, buttons = await reply(bot, store)
     assert text.count("Current") == 1
     reveal = buttons[0][0].callback_data
     for update, args in enumerate(({"topic": 11}, {"topic": 10, "actor": 8}, {"topic": 10, "message_id": 900}), 2):
         await handle_update(release_event(update, reveal, buttons, **args), settings, store, bot)
-    bot.edit_message_reply_markup.assert_not_awaited()
-    if changed:
-        api.history.return_value.insert(0, release(6, B))
+    bot.edit_message_text.assert_not_awaited()
+    api.history.return_value[-1] = release(3, B, "failure")
     await handle_update(release_event(5, reveal, buttons, topic=10), settings, store, bot)
     explanation, _ = await reply(bot, store)
-    assert ("history changed" if changed else "no eligible rollback target") in explanation
-    bot.edit_message_reply_markup.assert_not_awaited()
+    assert "history changed" in explanation
+    bot.edit_message_text.assert_not_awaited()
+    bot.send_message.return_value = event(802).message
+    await handle_update(event(6, "/rel api"), settings, store, bot)
+    _, buttons = await reply(bot, store)
+    assert not any(button.text == "Rollback" for row in buttons for button in row)
     api.dispatch.assert_not_awaited()
 
 
@@ -229,8 +242,8 @@ async def test_dismiss_history(settings, store, bot, api, monkeypatch, open_stor
     await handle_update(event(100, f"/rel api {page}", thread_id=topic), settings, store, bot)
     _, keyboard = await reply(bot, store)
     if page == 2:
-        assert len(keyboard) == 2 and keyboard[0][1].text == "Previous"
-    cancel, = keyboard[-1]
+        assert len(keyboard) == 2 and keyboard[0][0].text == "Previous"
+    cancel = button_named(keyboard, "Cancel")
     assert cancel.text == "Cancel" and cancel.callback_data.startswith("rel:h:")
     assert all(len(b.callback_data.encode()) <= 64 for row in keyboard for b in row)
 
@@ -283,7 +296,8 @@ async def test_dismiss_keeps_rollback_and_other_pages(settings, store, bot, api)
         if n == 2:
             first = keyboard
     assert first[-1] != keyboard[-1]
-    await handle_update(release_event(4, first[-1][0].callback_data, first, message_id=802, topic=10), settings, store, bot)
+    await handle_update(release_event(4, button_named(first, "Cancel").callback_data, first,
+                                      message_id=802, topic=10), settings, store, bot)
     bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=802)
     await handle_update(approval_event(5, yes, topic=10), settings, store, bot)
     api.dispatch.assert_awaited_once_with(B)
@@ -311,12 +325,12 @@ async def test_tag_pages_and_policy_change_stop_rollback(settings, store, bot, a
     text, buttons = await reply(bot, store)
     assert "v1.8.0 · aaaaaaa · Latest" in text and text.count("Dec 26, 19:22") == 5
     assert buttons[0][0].url.endswith("/tree/v1.8.0")
-    assert [row[0].text for row in buttons[-2:]] == ["Next", "Cancel"]
+    assert [row[0].text for row in buttons[-2:]] == ["Next", "Watch: Off"]
     assert all(b.text != "Rollback" for row in buttons for b in row)
     await handle_update(release_event(604, buttons[-2][0].callback_data, buttons, topic=10, message_id=803), settings, store, bot)
-    text, second = await reply(bot, store)
+    text, second = edited(bot, 803)
     assert "Page 2" in text and "Latest" not in text and "v1.3.0" in text
-    assert [row[0].text for row in second[-2:]] == ["Previous", "Cancel"]
+    assert [row[0].text for row in second[-2:]] == ["Previous", "Watch: Off"]
     await handle_update(event(605, "/rollback davo-tools"), settings, store, bot)
     assert "uses Git tag releases" in (await reply(bot, store))[0]
     # An earlier staging keyboard and an already issued confirmation must both stop here.
@@ -330,3 +344,155 @@ async def test_tag_pages_and_policy_change_stop_rollback(settings, store, bot, a
         assert expected in (await reply(bot, store))[0]
     api.history.assert_not_awaited()
     api.dispatch.assert_not_awaited()
+
+
+@pytest_asyncio.fixture
+async def watch_ticks(store, monkeypatch):
+    timers = asyncio.Queue()
+
+    async def sleep(delay):
+        resume = asyncio.Event()
+        await timers.put((delay, resume))
+        await resume.wait()
+
+    async def next_tick(delay=10):
+        interval, resume = await asyncio.wait_for(timers.get(), 3)
+        assert interval == delay
+        return resume
+
+    monkeypatch.setattr(releases, "sleep", sleep)
+    yield next_tick
+    await releases.stop_watches(store)
+
+
+async def history_action(bot, settings, store, update, keyboard, name, **where):
+    data = button_named(keyboard, name).callback_data
+    await handle_update(release_event(update, data, keyboard, **{"topic": 10, **where}), settings, store, bot)
+
+
+async def test_watch_updates_only_its_page_and_backs_off(settings, store, bot, api, watch_ticks):
+    changed, resume = asyncio.Event(), asyncio.Event()
+    api.history.return_value += [release(index, C) for index in range(5, 10)]
+    for update, mid, number in [(1, 800, 2), (2, 802, 1)]:
+        bot.send_message.return_value = event(mid).message
+        await handle_update(event(update, f"/rel api {number}"), settings, store, bot)
+        _, keyboard = await reply(bot, store)
+        if number == 2:
+            watched = keyboard
+    api.history.reset_mock()
+    await history_action(bot, settings, store, 3, watched, "Watch: Off", actor=8)
+    await history_action(bot, settings, store, 4, watched, "Watch: Off", message_id=802)
+    api.history.assert_not_awaited()
+    await history_action(bot, settings, store, 5, watched, "Watch: Off")
+    text, active = edited(bot)
+    assert "Page 2" in text and button_named(active, "Watch: On")
+    (await watch_ticks()).set()
+    tick = await watch_ticks()
+    api.history.assert_awaited_once_with(limit=11)
+    bot.edit_message_text.assert_awaited_once()
+
+    async def provider(**kwargs):
+        changed.set()
+        await resume.wait()
+        raise ProviderError(Host.GITHUB, "deployments", Failure.THROTTLED, 429, 45)
+
+    api.history.side_effect = provider
+    tick.set()
+    await asyncio.wait_for(changed.wait(), 3)
+    resume.set()
+    tick = await watch_ticks(45)
+    bot.edit_message_text.assert_awaited_once()
+    api.history.side_effect = None
+    api.history.return_value = api.history.return_value[:5]
+    tick.set()
+    await watch_ticks()
+    text, active = edited(bot)
+    assert "Page 2" in text and "No releases on this page" in text
+    assert button_named(active, "Watch: On") and button_named(active, "Cancel")
+    assert bot.send_message.await_count == 2
+    await history_action(bot, settings, store, 6, active, "Watch: On")
+    assert button_named(edited(bot)[1], "Watch: Off")
+    api.dispatch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("action", ["Next", "Cancel"])
+async def test_delayed_refresh_cannot_overwrite_navigation_or_dismissal(action, settings, store, bot, api, watch_ticks):
+    history = api.history.return_value + [release(index, C) for index in range(5, 10)]
+    api.history.return_value = history
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    await history_action(bot, settings, store, 2, keyboard, "Watch: Off")
+    _, keyboard = edited(bot)
+    tick = await watch_ticks()
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def provider(*, limit):
+        if limit == 6:
+            started.set()
+            await resume.wait()
+            return [release(18, C)] + history
+        return history
+
+    api.history.side_effect = provider
+    tick.set()
+    await asyncio.wait_for(started.wait(), 3)
+    task = store.history_watch_workers[-42, 800]
+    await history_action(bot, settings, store, 3, keyboard, action)
+    resume.set()
+    if action == "Next":
+        (await watch_ticks()).set()
+        await watch_ticks()
+        text, current = edited(bot)
+        assert "Page 2" in text and button_named(current, "Watch: On")
+        assert api.history.await_args.kwargs == {"limit": 11}
+        assert bot.edit_message_text.await_count == 2
+    else:
+        await asyncio.wait_for(task, 3)
+        bot.delete_message.assert_awaited_once()
+        bot.edit_message_text.assert_awaited_once()
+        api.history.reset_mock()
+        await history_action(bot, settings, store, 4, keyboard, "Rollback")
+        api.history.assert_not_awaited()
+    bot.send_message.assert_awaited_once()
+    api.dispatch.assert_not_awaited()
+
+
+async def test_watch_rechecks_scope_and_restarts_off(settings, store, open_store, bot, api, catalog, watch_ticks):
+    await handle_update(event(1, "repos: api\nTest"), settings, store, bot)
+    await reply(bot, store)
+    bot.send_message.return_value = event(802).message
+    api.history.return_value += [release(index, C) for index in range(5, 10)]
+    await handle_update(event(2, "/rel api"), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    await history_action(bot, settings, store, 3, keyboard, "Watch: Off", message_id=802)
+    _, keyboard = edited(bot, 802)
+    tick = await watch_ticks()
+    task = store.history_watch_workers[-42, 802]
+    original = catalog.return_value
+    catalog.return_value = {"api": {"url": "https://github.com/other/repo"}}
+    api.history.reset_mock()
+    tick.set()
+    await asyncio.wait_for(task, 3)
+    api.history.assert_not_awaited()
+    catalog.return_value = original
+    restarted = await open_store()
+    await history_action(bot, settings, restarted, 4, keyboard, "Next", message_id=802)
+    text, second = edited(bot, 802)
+    assert "Page 2" in text and button_named(second, "Watch: Off")
+    assert not restarted.history_watches
+    await history_action(bot, settings, restarted, 5, second, "Cancel", message_id=802)
+    bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=802)
+
+
+async def test_watch_stops_when_cleanup_removes_history(settings, store, bot, api, watch_ticks):
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    await history_action(bot, settings, store, 2, keyboard, "Watch: Off")
+    tick = await watch_ticks()
+    task = store.history_watch_workers[-42, 800]
+    await store.advance_cleanup(Cleanup(3, -42, 10, 801, 0, 0, False), [800])
+    api.history.reset_mock()
+    tick.set()
+    await asyncio.wait_for(task, 3)
+    api.history.assert_not_awaited()
+    bot.edit_message_text.assert_awaited_once()

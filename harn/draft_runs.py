@@ -610,10 +610,9 @@ class DraftQueue:
                 latest = (await conn.exec_driver_sql("""
                     SELECT run_id FROM draft_runs WHERE task_id=? AND stage=? ORDER BY rowid DESC LIMIT 1
                 """, (run.task_id, run.stage))).scalar_one()
-                grant = (await automation.authorized(conn, run.task_id, self.settings)
-                         if task.start_mode == run.stage == start_modes.EXPLORE and task.sources_ready
-                         and "answer" in result and latest == run.run_id
-                         else None)
+                eligible = (task.start_mode == run.stage == start_modes.EXPLORE and task.sources_ready
+                            and "answer" in result and "questions" not in result and latest == run.run_id)
+                grant = await automation.authorized(conn, run.task_id, self.settings) if eligible else None
                 if grant and not await artifact_runs.job_state(conn, run.task_id):
                     await start_modes.queue_preparation(conn, run.task_id, start_modes.DRAFT)
                     await conn.exec_driver_sql("UPDATE draft_runs SET automation_id=? WHERE run_id=?",
@@ -622,7 +621,10 @@ class DraftQueue:
                 elif latest == run.run_id:
                     token = uuid4().hex
                     await conn.exec_driver_sql("UPDATE tasks SET start_token = ? WHERE id = ?", (token, run.task_id))
-                    markup = start_modes.keyboard(token, draft_only=True)
+                    offer_auto = eligible and not await automation.grant(conn, run.task_id)
+                    markup = start_modes.keyboard(token, draft_only=True, offer_auto=offer_auto)
+                    if offer_auto:
+                        text += "\n\nAuto starts drafting and enables task automation through eligible releases."
             await conn.exec_driver_sql("INSERT INTO draft_events(run_id,kind,reply,markup) VALUES (?, 'conversation:0', ?, ?)",
                                        (run.run_id, text, markup))
             await attach_context(conn, run.run_id)

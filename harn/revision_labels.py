@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from .git_providers import provider_for
 from .git_urls import Repository
-from .interfaces import ProviderError
+from .interfaces import Failure, ProviderError
 
 
 def short(sha):
@@ -20,7 +20,7 @@ def display_commits(text):
     return COMMIT_LABEL.sub(lambda match: short(match[1]) if match[1] is not None else match[0], text)
 
 
-async def labels(settings, repo, shas):
+async def labels(settings, repo, shas, *, watch=False):
     shas = set(shas)
     if not shas or repo is None or settings is None:
         return {sha: short(sha) for sha in shas}
@@ -29,7 +29,15 @@ async def labels(settings, repo, shas):
             repo = Repository.parse(repo)
         async with asyncio.timeout(3):
             tags = await provider_for(repo, settings).version_tags(shas)
-    except (ValueError, ProviderError, TimeoutError):
+    except ProviderError as exc:
+        if watch and (exc.retry_after or exc.kind in (Failure.THROTTLED, Failure.TRANSPORT)):
+            raise
+        tags = {}
+    except TimeoutError:
+        if watch:
+            raise
+        tags = {}
+    except ValueError:
         tags = {}
     return {sha: f"{tags[sha]} ({short(sha)})" if sha in tags else short(sha) for sha in shas}
 

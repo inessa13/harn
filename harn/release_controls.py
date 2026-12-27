@@ -5,7 +5,7 @@ from time import time
 from uuid import uuid4
 
 from aiogram.exceptions import (
-    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter,
+    TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
 )
 from aiogram.types import InlineKeyboardMarkup
 
@@ -33,17 +33,45 @@ async def migrate(conn):
     if "restore_update" not in columns:
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN restore_update INTEGER")
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN restore_markup TEXT")
+    if "history_text" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_text TEXT")
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_render TEXT")
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_unavailable INTEGER NOT NULL DEFAULT 0")
 
 
 def callbacks(markup):
     return {b.get("callback_data") for row in json.loads(markup)["inline_keyboard"] for b in row}
 
 
-async def bind(conn, chat, thread, mid, markup):
+def history_control(markup):
+    return next((data for data in callbacks(markup) if (data or "").startswith("rel:w:")), None)
+
+
+def history_render(text, markup):
+    rows = []
+    for row in json.loads(markup)["inline_keyboard"]:
+        buttons = []
+        for button in row:
+            data = button.get("callback_data", "")
+            if data.startswith(("rel:h:", "rel:w:")):
+                continue
+            if data.startswith("rel:p:"):
+                button["callback_data"] = ":".join(data.split(":")[:4])
+            if data.startswith("rel:r:"):
+                button["callback_data"] = ":".join(data.split(":")[:5])
+            buttons.append(button)
+        if buttons:
+            rows.append(buttons)
+    return json.dumps([text, rows], sort_keys=True)
+
+
+async def bind(conn, chat, thread, mid, markup, text=None):
     if markup and any((data or "").startswith("rel:") for data in callbacks(markup)):
+        history = text is not None and history_control(markup)
         await conn.exec_driver_sql("""
-            INSERT OR IGNORE INTO release_messages(chat_id,thread_id,message_id,markup) VALUES(?,?,?,?)
-        """, (chat, thread, mid, markup))
+            INSERT OR IGNORE INTO release_messages(chat_id,thread_id,message_id,markup,history_text,history_render)
+            VALUES(?,?,?,?,?,?)
+        """, (chat, thread, mid, markup, text if history else None, history_render(text, markup) if history else None))
 
 
 def group(data):
@@ -69,21 +97,26 @@ async def claim(store, msg, source, data):
         saved = (await conn.exec_driver_sql("""
             SELECT * FROM release_messages WHERE chat_id=? AND message_id=?
         """, (chat, mid))).first()
-        if saved and (saved.thread_id != thread or saved.close_update is not None or data not in callbacks(saved.markup)):
+        if saved and (saved.thread_id != thread or saved.close_update is not None or data not in callbacks(saved.markup)
+                      or (action != "h" and saved.history_unavailable)):
             return None
-        if action in ("h", "p", "r", "t"):
+        if action in ("h", "p", "r", "t", "w"):
             if not saved:
                 # Pages sent before the upgrade had navigation but no dismissal token.
-                if action in ("h", "r") or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
+                if action in ("h", "r", "w") or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
                     return None
                 await bind(conn, chat, thread, mid, markup)
-                return True
+                return (await conn.exec_driver_sql("""
+                    SELECT * FROM release_messages WHERE chat_id=? AND message_id=?
+                """, (chat, mid))).first()
             if action != "h":
+                if history_control(markup) != history_control(saved.markup):
+                    return None
                 return saved
             if not await store.save_topic_update(conn, msg):
                 return None
             await conn.exec_driver_sql("""
-                UPDATE release_messages SET close_update=?,edit_at=0,revision=revision+1
+                UPDATE release_messages SET close_update=?,edit_at=COALESCE(edit_at,0),revision=revision+1
                 WHERE chat_id=? AND message_id=?
             """, (msg.update_id, chat, mid))
             return saved
@@ -222,18 +255,32 @@ async def edit(bot, store, chat=None, mid=None):
                         for line in json.loads(row.markup)["inline_keyboard"]]
                 rows = [line for line in rows if line]
                 keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
-                await bot.edit_message_reply_markup(**target, reply_markup=keyboard)
+                if row.history_text is not None:
+                    await bot.edit_message_text(**target, text=row.history_text, reply_markup=keyboard)
+                else:
+                    await bot.edit_message_reply_markup(**target, reply_markup=keyboard)
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
             error = ("message is not modified" not in exc.message.lower() and
-                     (row.restore_update is not None or "message to edit not found" not in exc.message.lower()))
+                     (row.history_text is not None or row.restore_update is not None
+                      or "message to edit not found" not in exc.message.lower()))
+        except TelegramNotFound:
+            if row.history_text is None or row.close_update is not None:
+                retry = int(time()) + 30
+            else:
+                error = True
         except TelegramAPIError as exc:
             retry = int(time()) + (exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30)
         async with store.engine.begin() as conn:
             result = await conn.exec_driver_sql("""
                 UPDATE release_messages SET edit_at=?,restore_update=CASE WHEN ? IS NOT NULL THEN restore_update END,
+                    history_unavailable=CASE WHEN history_text IS NOT NULL AND ? THEN 1 ELSE history_unavailable END,
                     restore_markup=CASE WHEN ? IS NOT NULL THEN restore_markup END
                 WHERE chat_id=? AND message_id=? AND revision=?
-            """, (retry, retry, retry, row.chat_id, row.message_id, row.revision))
+            """, (retry, retry, error, retry, row.chat_id, row.message_id, row.revision))
+            if not result.rowcount and retry:
+                await conn.exec_driver_sql("""
+                    UPDATE release_messages SET edit_at=MAX(edit_at,?) WHERE chat_id=? AND message_id=?
+                """, (retry, row.chat_id, row.message_id))
             if result.rowcount and error and row.restore_update is not None:
                 await conn.exec_driver_sql("""
                     INSERT INTO release_events(event_key,task_id,reply,markup)

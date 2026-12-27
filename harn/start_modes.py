@@ -6,16 +6,17 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 CHOICE = "CHOICE"
 DRAFT = "DRAFT"
+AUTO = "AUTO"
 EXPLORE = "EXPLORE"
 ASK = "PRE_DRAFT_ASK"
 LEAVING = "LEAVING_CONVERSATION"
 CONVERSATIONS = (EXPLORE, ASK)
-LABELS = {DRAFT: "Draft specification", EXPLORE: "Explore", ASK: "Ask"}
+LABELS = {DRAFT: "Draft specification", AUTO: "Auto", EXPLORE: "Explore", ASK: "Ask"}
 CHOOSE = "Choose Explore or Ask."
 
 
-def keyboard(token: str, *, draft_only: bool = False) -> str:
-    choices = (DRAFT,) if draft_only else CONVERSATIONS
+def keyboard(token: str, *, draft_only: bool = False, offer_auto: bool = False) -> str:
+    choices = (DRAFT, AUTO) if offer_auto else (DRAFT,) if draft_only else CONVERSATIONS
     return json.dumps({"inline_keyboard": [[
         {"text": LABELS[choice], "callback_data": f"start:{token}:{choice}"} for choice in choices
     ]]})

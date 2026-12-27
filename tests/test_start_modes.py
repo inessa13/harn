@@ -14,7 +14,7 @@ from harn.interfaces import RunEvent
 from harn.preparation import prepare_one
 from harn.telegram import deliver_one, handle_update
 from harn.turns import process_turn
-from tests.fixtures import approval_event, event, write_change
+from tests.fixtures import approval_event, event, release_event, write_change
 from tests.test_drafting import output
 from tests.test_preparation import commit, projects
 
@@ -100,6 +100,7 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
         assert "Which project?\n2. What outcome?" in reply["text"]
     else:
         assert reply["text"].startswith("First answer\n")
+    assert "Auto" not in buttons(bot)
     shortcut = reply["reply_markup"].inline_keyboard[0][0].callback_data
 
     await handle_update(event(3, "/notes"), settings, store)
@@ -371,11 +372,64 @@ async def test_auto_does_not_promote_ask_or_run_after_off(mode, switched_off, se
     await queue.finish(run, result={"answer": "Ready."})
     await deliver_all(bot, store)
     assert "Draft specification" in buttons(bot)
+    assert ("Auto" in buttons(bot)) == switched_off
     assert not await store.claim_preparation()
     if switched_off:
         await handle_update(event(5, "/auto"), settings, store)
         await store.check_auto_approvals(settings)
         assert not await store.claim_preparation()
+
+
+@pytest.mark.parametrize("first", ["Auto", "long result", "Draft specification", "follow-up", "already on"])
+async def test_explore_auto_is_bound_to_one_current_result(first, settings, store, bot, catalog, db_path):
+    await handle_update(event(1), settings, store)
+    await deliver_all(bot, store)
+    await pick(bot, store, settings, 2, buttons(bot)["Explore"])
+    await store.finish_preparation(await store.claim_preparation(), None)
+    queue = DraftQueue(store.engine, settings)
+    run = await queue.next_run(int(time()), 60)
+    answer = "No open questions."
+    if first == "long result":
+        answer = "Exploration details.\n" * 500 + answer
+    await queue.finish(run, result={"answer": answer})
+    await queue.cleaned(run)
+    await deliver_all(bot, store)
+    result = bot.send_message.await_args.kwargs
+    assert "enables task automation through eligible releases" in result["text"]
+    keys = buttons(bot)
+    assert tuple(keys) == ("Draft specification", "Auto")
+
+    async def click(number, action, **kwargs):
+        await handle_update(release_event(number, keys[action], result["reply_markup"].inline_keyboard,
+                                          **{"topic": 10, **kwargs}), settings, store, bot)
+
+    for number, where in enumerate(({"actor": 8}, {"topic": 11}, {"message_id": 801}), 3):
+        await click(number, "Auto", **where)
+    assert not (await store.task(-42, 10)).auto_enabled
+    assert not await store.claim_preparation()
+    if first == "follow-up":
+        await handle_update(event(6, "One more question"), settings, store)
+        await click(7, "Auto")
+        assert not await store.claim_preparation()
+        assert not (await store.task(-42, 10)).auto_enabled
+        return
+    if first == "already on":
+        await handle_update(event(6, "/auto"), settings, store)
+    elif first == "Draft specification":
+        await click(6, first)
+    await asyncio.gather(click(7, "Auto"), click(7, "Auto"))
+    await click(8, "Draft specification")
+    auto = first != "Draft specification"
+    assert (await store.task(-42, 10)).auto_enabled == auto
+    job = await store.claim_preparation()
+    assert job.mode == start_modes.DRAFT
+    await store.finish_preparation(job, None)
+    assert not await store.claim_preparation()
+    with sqlite3.connect(db_path) as db:
+        assert db.execute("SELECT count(*) FROM draft_runs WHERE stage='SPEC_DRAFTING'").fetchone() == (1,)
+        assert db.execute("SELECT user_id FROM automation_grants").fetchall() == ([(7,)] if auto else [])
+        assert db.execute("SELECT run_id FROM draft_runs WHERE automation_id IS NOT NULL").fetchall() == (
+            [(run.run_id,)] if auto else [])
 
 
 async def test_concurrent_followups_bind_to_the_first_thread_at_reservation(settings, store, bot, catalog):

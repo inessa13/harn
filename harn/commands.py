@@ -1,9 +1,10 @@
-import json
+import re
 from typing import NamedTuple
 
 from . import start_modes
 from .catalog import project_url
 from .display_state import display
+from .git_urls import credential_free_url
 from .storage import DRAFTING_NOTICE, Task
 
 
@@ -14,7 +15,7 @@ class Command(NamedTuple):
 
 COMMANDS = [
     Command(command="help", description="List available commands"),
-    Command(command="repos", description="List repository aliases and settings"),
+    Command(command="repos", description="List repository names, URLs and branches"),
     Command(command="status", description="Show task and release progress or orchestrator status in General"),
     Command(command="details", description="Show task details, release timings, checks and recovery actions"),
     Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
@@ -41,25 +42,26 @@ def available_aliases(catalog: dict[str, dict]) -> list[str]:
     return sorted(alias for alias, entry in catalog.items() if project_url(entry))
 
 
-def repository_page(catalog: dict[str, dict], requested: str) -> str:
-    aliases = available_aliases(catalog)
-    if not aliases:
-        return "There are no available repositories."
+def repository_page(catalog: dict[str, dict], requested: str, settings=None) -> str:
+    def branch(value):
+        return value if isinstance(value, str) and value.strip() else "Default branch"
 
-    entries = []
-    for alias in aliases:
-        entry = {"url": project_url(catalog[alias])}
-        for key in sorted(catalog[alias], key=lambda field: (field != "target_branch", field)):
-            if key not in {"url", "verification_image", "verification_command", "_verification_profile"}:
-                value = catalog[alias][key]
-                entry[key] = value if isinstance(value, str) and value else json.dumps(value, ensure_ascii=False, default=str)
-        entries.append(entry)
-    values = [[alias, *entry.values()] for alias, entry in zip(aliases, entries)]
+    values = []
+    for alias in available_aliases(catalog):
+        url = project_url(catalog[alias])
+        scp_user = re.match(r"([^/@:]+)@[^/:]+:", url)
+        if not scp_user or scp_user[1] == "git":
+            values.append([alias, url, branch(catalog[alias].get("target_branch"))])
+    if not values:
+        values.append(["There are no available project repositories."])
+    if settings:
+        values.insert(0, ["selfmeta (Meta-repository)", credential_free_url(str(settings.meta_repo_url)),
+                          branch(settings.meta_repo_branch)])
     rows = [" | ".join(entry) for entry in values]
     compact = all(len(row) <= 100 and "\n" not in row and "\r" not in row for row in rows)
     separator = "\n" if compact else "\n\n"
     blocks = rows if compact else ["\n".join(entry) for entry in values]
-    capacity = TEXT_LIMIT - len(f"\nNext: /repos {len(aliases)}")
+    capacity = TEXT_LIMIT - len(f"\nNext: /repos {len(values)}")
     pages: list[str] = []
     page = ""
     for block in blocks:
@@ -73,7 +75,7 @@ def repository_page(catalog: dict[str, dict], requested: str) -> str:
     total = len(pages)
     digits = requested.lstrip("0")
     if not digits or len(digits) > len(str(total)) or int(digits) > total:
-        return f"Available repository pages: 1–{total}. Use /repos 1."
+        return "That repository page is unavailable. Use /repos 1."
     number = int(digits)
     footer = f"\nNext: /repos {number + 1}" if number < total else ""
     return pages[number - 1] + footer
