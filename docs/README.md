@@ -4,6 +4,8 @@ The [MVP specification](mvp.md) defines the task lifecycle, orchestrator require
 
 For member commands and manual test scenarios, see the [Telegram guide](telegram.md).
 
+See [GitHub Actions recovery](ci-recovery.md) for failed PR checks, retries and verified Codex fixes.
+
 For Git access, catalog settings, preparation recovery, independent verification and the EC2 acceptance procedure, see the [workspace guide](workspace.md).
 
 See [verification images](verification-images.md) for cache keys, staging rollout and manual cleanup.

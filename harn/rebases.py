@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 
-from . import rebase_agent, rebase_git, release_progress
+from . import ci_git, ci_recovery, github_actions, rebase_agent, rebase_git, release_progress
 from . import rebase_runs as journal
 from . import release_runs as releases
 from . import task_releases as release
@@ -52,7 +52,7 @@ async def inputs(conn, row, project):
     return saved
 
 
-async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, settings=None):
+async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, settings=None, failure=None):
     preview_text = await release.describe(preview, settings) if preview else None
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -82,6 +82,20 @@ async def stop(store, row, reason, phase="FAILED", snapshot=None, preview=None, 
         await releases.free(conn, row.token)
         services = await releases.published(conn, row.task_id)
         info = json.loads(row.snapshot)
+        if failure:
+            p = next(p for p in services if p.alias == row.alias)
+            buttons = await ci_recovery.offer(conn, p, failure)
+            await journal.notice(conn, result, ci_recovery.summary(p, failure),
+                                 json.dumps(dict(inline_keyboard=buttons)) if buttons else None)
+            return
+        if info["action"] in ("ci_fix", "ci_retry"):
+            title = "Fix with Codex" if info["action"] == "ci_fix" else "Retry CI"
+            p = next((p for p in services if p.alias == row.alias), None)
+            text = f"{title} · {phase} · PR #{info['number']}\n{reason}\nNo merge performed."
+            if result.confirmed:
+                text += f"\nVerified commit: {result.candidate}"
+            await journal.notice(conn, result, text, releases.markup([p]) if p and phase == "DONE" else None)
+            return
         message = f"Rebase · {phase}\nPR #{info['number']} {info['url']}\nPrevious head: {row.head}"
         if "external_head" in info:
             message += f"\nExternal head: {info['external_head']}"
@@ -146,6 +160,9 @@ async def cancel(store, message, token):
         ).first()
     if not row:
         return release.STALE
+    if json.loads(row.snapshot)["action"] == "ci_fix":
+        await stop(store, row, "CI fix cancelled. No remote change.", "CANCELLED")
+        return "See /details for CI status."
     await stop(store, row, "Rebase cancelled. No remote change.", "CANCELLED")
     return "See /details for rebase status."
 
@@ -181,6 +198,9 @@ async def validate(settings, store, row):
         raise Blocked("Requester is no longer authorized.")
     p = await checked_project(store, row)
     data = json.loads(row.snapshot)
+    if data["action"] == "ci_fix":
+        api, live, _ = await ci_recovery.validate(settings, p, data)
+        return p, api, live
     kwargs = {"prepared": True} if row.confirmed and data.get("versioning") else {}
     fresh, api, live = await release.proposal(
         settings, p, standalone=data["action"] == "rebase", waiting=row.confirmed, **kwargs
@@ -193,12 +213,13 @@ async def validate(settings, store, row):
 
 async def prepare(settings, store, row):
     data = json.loads(row.snapshot)
-    plan = data.get("versioning")
+    repair = data["action"] == "ci_fix"
+    plan = None if repair else data.get("versioning")
     if plan and not await release.plan_delivered(store, row.token):
         return
     p, _, _ = await validate(settings, store, row)
     source = row.master if data.get("supplement") else data.get("external_head", row.head)
-    if not plan and data["current"] and source == row.head:
+    if not repair and not plan and data["current"] and source == row.head:
         if "previous_pr" in data:
             async with store.engine.begin() as conn:
                 await journal.move(conn, row, "UPDATED", confirmed=1, candidate=source, remote_tip=source, pr_tip=source)
@@ -217,6 +238,12 @@ async def prepare(settings, store, row):
             )
         ).all()
     files = approved_files(saved.archive, saved.sha256)
+    if repair:
+        candidate, context = await asyncio.to_thread(
+            ci_git.prepare, settings, row, Repository.parse(p.repository), saved, files,
+            p.release_evidence, solutions[-1] if solutions else None)
+        await queue_candidate(store, row, context, settings, candidate, saved)
+        return
     if row.phase == "ANSWERED":
         context = json.loads(row.context)
         candidate = None
@@ -245,6 +272,10 @@ async def prepare(settings, store, row):
                 await release_progress.refresh(conn, row.token, preparing=True)
         path = rebase_git.directory(settings.workspace_root, row.token) / "checkout"
         candidate = await asyncio.to_thread(versioning.prepare, path, Repository.parse(p.repository), plan, candidate)
+    await queue_candidate(store, row, context, settings, candidate, saved)
+
+
+async def queue_candidate(store, row, context, settings, candidate, saved):
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         if context:
@@ -262,12 +293,16 @@ async def send(settings, store, row):
     data = json.loads(row.snapshot)
     source = data.get("external_head", row.head)
     unchanged = source == row.candidate
-    if (unchanged and not data["current"]) or (not data.get("versioning") and unchanged != data["current"]):
+    repair = data["action"] == "ci_fix"
+    if repair and unchanged:
+        raise Blocked("Expected a new CI fix commit.")
+    if not repair and ((unchanged and not data["current"]) or (not data.get("versioning") and unchanged != data["current"])):
         raise Blocked("Candidate differs from the confirmed update plan.")
     with TemporaryDirectory() as temp:
         bare = Path(temp) / "trusted.git"
         if not unchanged:
-            await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare)
+            await asyncio.to_thread(rebase_git.export, settings.workspace_root, row, bare,
+                                    parent=row.head if repair else None)
         p, api, _ = await validate(settings, store, row)
         supplement = data.get("supplement")
         if supplement and await api.find_pull_request(supplement["source"], "master"):
@@ -366,6 +401,7 @@ async def reconcile(settings, store, row):
         or pr.url != data["url"]
         or pr.source != data["source"]
         or pr.target != "master"
+        or (data["action"] == "ci_fix" and pr.state != PullState.OPEN)
         or pr.sha != row.candidate
         or tip != row.candidate
     ):
@@ -436,18 +472,35 @@ async def drive(settings, store, row):
                 await conn.exec_driver_sql("UPDATE rebases SET cleaned=1 WHERE token=?", (row.token,))
         elif row.phase == "INTERRUPTED":
             await stop(store, row, row.reason + " Retry from /details with a fresh confirmation.")
+        elif row.phase == "PREPARING" and json.loads(row.snapshot)["action"] == "ci_retry":
+            if row.user_id not in settings.allowed_user_ids:
+                raise Blocked("Requester is no longer authorized.")
+            await ci_recovery.submit(settings, store, row, await checked_project(store, row))
         elif row.phase in ("PREPARING", "ANSWERED", "RESOLVED"):
             await prepare(settings, store, row)
         elif row.phase == "VERIFIED":
             await send(settings, store, row)
         elif row.phase in ("PUSHING", "UNKNOWN", "CREATING_PR", "PR_UNKNOWN"):
             await reconcile(settings, store, row)
+        elif row.phase in ("RETRYING", "RETRY_UNKNOWN", "CI_WAIT") or (
+                row.phase == "UPDATED" and json.loads(row.snapshot)["action"] == "ci_fix"):
+            p = await checked_project(store, row)
+            if await ci_recovery.monitor(settings, store, row, p):
+                await stop(store, row, f"GitHub Actions passed at {p.sha[:7]}. Review the PR and confirm Release.", "DONE")
         elif row.phase == "UPDATED":
             await updated(settings, store, row)
+    except github_actions.Failed as exc:
+        await stop(store, row, str(exc), failure=exc.evidence)
     except OperationalError:
         raise
     except Exception as exc:
-        if row.phase in TERMINAL:
+        if row.phase in ("RETRYING", "RETRY_UNKNOWN") and not isinstance(exc, Blocked):
+            if row.phase == "RETRYING":
+                async with store.engine.begin() as conn:
+                    result = await journal.move(conn, row, "RETRY_UNKNOWN", reason=ci_recovery.UNCERTAIN)
+                    if result:
+                        await journal.notice(conn, result, ci_recovery.UNCERTAIN)
+        elif row.phase in TERMINAL:
             log.warning("Rebase cleanup pending for task %s", row.task_id)
         elif row.phase in ("PUSHING", "UNKNOWN", "CREATING_PR", "PR_UNKNOWN"):
             if row.phase == "CREATING_PR":

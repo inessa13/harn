@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from sqlalchemy.exc import OperationalError
 
-from . import automation, draft_runs, rebase_git, release_controls as controls
+from . import automation, draft_runs, github_actions, rebase_git, release_controls as controls
 from . import release_runs as journal
 from . import release_versioning as versioning
 from .catalog import CatalogUnavailable, load_catalog, project_url
@@ -207,7 +207,9 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
             if current and not external and not waiting and (not policy or prepared):
                 if not live.current_base:
                     raise Blocked(f"Wait for the PR destination {live.destination} to refresh to master {live.master} before merge.")
-                if not live.ready:
+                if live.conflict:
+                    raise Blocked("The PR has merge conflicts. Review the branch before retrying.")
+                if not live.ready and not github_actions.supported(project.repository):
                     raise Blocked("PR is not ready. Check conflicts, branch protection and required checks.")
             if pr.repository.host == Host.GITHUB:
                 merge_token(settings)
@@ -249,6 +251,16 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
     if policy == versioning.SITE_POLICY and action in ("merge", "update"):
         if await asyncio.to_thread(versioning.tag_target, pr.repository, plan["tag"], settings) is not None:
             raise Blocked(f"Expected tag {plan['tag']} is already in use. Review the version plan.")
+    if action == "merge" and live.current_base and github_actions.supported(project.repository):
+        if live.conflict:
+            raise Blocked("The PR has merge conflicts. Review the branch before retrying.")
+        runs = await github_actions.current(api, live)
+        if not await github_actions.evaluate(api, live, runs):
+            if not waiting:
+                raise Blocked("GitHub Actions checks are pending for this PR.")
+            live = replace(live, ready=False)
+        elif not live.ready and (not waiting or live.merge_state == "blocked"):
+            raise Blocked("GitHub Actions passed. Review branch protection and merge restrictions.")
     if versioning.requires_ci(pr.repository, plan):
         if (action == "merge" and live.ready and live.current_base
                 and not await api.release_version_passed(live)):
@@ -546,6 +558,13 @@ async def callback(settings, store, message, action, key, *, click=None):
             reason = diagnostic(exc)
             if not isinstance(exc, (Blocked, ProviderError, CatalogUnavailable)):
                 reason += f" Reference: update {message.update_id}."
+            if isinstance(exc, github_actions.Failed):
+                from . import ci_recovery
+                buttons = await ci_recovery.offer(conn, project, exc.evidence)
+                if buttons:
+                    await controls.finish(conn, click, ci_recovery.summary(project, exc.evidence),
+                                          json.dumps(dict(inline_keyboard=buttons)))
+                    return None
             await controls.refuse(conn, click, reason, stage)
         return None
 
@@ -712,6 +731,8 @@ async def check(settings, store, row):
         if row.user_id not in settings.allowed_user_ids and not reconciling:
             raise Blocked("Requester is no longer authorized.")
         await resume(settings, store, row)
+    except github_actions.Failed as exc:
+        await journal.advance(store, row, "FAILED", settings=settings, reason=str(exc), failure=exc.evidence)
     except OperationalError:
         raise
     except Exception as exc:

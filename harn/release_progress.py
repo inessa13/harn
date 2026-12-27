@@ -11,6 +11,8 @@ from .revision_labels import short
 
 TICK = 15
 STAGES = {
+    "fix": ("Fix with Codex", "Fixing CI with Codex"),
+    "retry": ("Retry failed jobs", "Retrying failed jobs"),
     "prepare": ("Prepare version", "Preparing version"),
     "rebase": ("Rebase changes", "Rebasing changes"),
     "wait": ("Wait for verification", "Waiting for verification"),
@@ -79,6 +81,10 @@ def stage(row, data):
         return "tag" if (data.get("versioning") or {}).get("tag") else "deploy"
     if row.state:
         return "deploy" if row.state == "DEPLOYING" else "merge"
+    if data["action"] == "ci_retry" and row.phase in ("PREPARING", "RETRYING", "CI_WAIT"):
+        return "ci" if row.phase == "CI_WAIT" else "retry"
+    if data["action"] == "ci_fix" and row.phase in ("PREPARING", "ANSWERED", "RESOLVING", "RESOLVED"):
+        return "fix"
     if row.phase == "VERIFYING":
         if row.checked == "launched":
             return "test"
@@ -203,12 +209,17 @@ def checklist(row, data, project):
     if row.test_seconds is not None:
         times["test"] = row.test_seconds
     steps = []
-    if data["action"] == "update":
+    recovery = data["action"] in ("ci_fix", "ci_retry")
+    if data["action"] == "ci_retry":
+        steps.extend(("retry", "ci"))
+    if data["action"] == "ci_fix":
+        steps.append("fix")
+    if data["action"] in ("update", "ci_fix"):
         if not data.get("current"):
             steps.append("rebase")
-        if project.version:
+        if project.version and not recovery:
             steps.append("prepare")
-        if project.version or not data.get("current") or data.get("external_head"):
+        if recovery or project.version or not data.get("current") or data.get("external_head"):
             if row.stage == "wait" or times.get("wait"):
                 steps.append("wait")
             if (row.image or row.verification_image or "").startswith("build://") or row.environment:
@@ -217,9 +228,9 @@ def checklist(row, data, project):
         steps.extend(("push", "ci"))
     if data["action"] in ("update", "merge"):
         steps.append("merge")
-    if project.tag:
+    if project.tag and not recovery:
         steps.append("tag")
-    if not tag_completion(data.get("versioning")):
+    if not recovery and not tag_completion(data.get("versioning")):
         steps.append("deploy")
     lines = []
     current_index = steps.index(row.stage) if row.stage in steps else -1
@@ -231,7 +242,7 @@ def checklist(row, data, project):
             lines.append("✅ Verification image · Cached")
         elif key == row.stage:
             lines.append(f"🔄 {text} · {duration(project.elapsed)}")
-        elif row.phase == "WAITING" and key == "rebase":
+        elif row.phase == "WAITING" and key in ("rebase", "fix"):
             lines.append(f"⏸ {text} · Answer the question in this topic")
         elif key in times:
             failed = row.stage == "action" and row.phase not in ("WAITING", "DONE") and key == last_stage
@@ -347,7 +358,8 @@ async def load(conn, task_id, now=None):
         p.announce_plan = p.automatic and bool(p.version) and not row.plan_sent
         p.elapsed = now - row.since
         if row.phase == "WAITING":
-            p.reason = "Answer the rebase question in this topic."
+            label = "CI fix" if data["action"] == "ci_fix" else "rebase"
+            p.reason = f"Answer the {label} question in this topic."
         elif row.release_pull and row.phase == "DONE" and row.stage == "action":
             p.reason = "CI passed. Confirm the release PR or use /details."
         elif row.phase == "UPDATED" and row.stage == "action":

@@ -43,6 +43,12 @@ class Inspection:
     draft: bool = False
     counts: tuple[int, int] | None = field(default=None, compare=False)
 
+    merge_state: str | None = field(default=None, compare=False)
+
+    @property
+    def conflict(self):
+        return self.merge_state == "dirty"
+
     @property
     def current_base(self):
         return self.destination == self.master

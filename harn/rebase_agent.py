@@ -1,4 +1,4 @@
-"""Run conflict-only turns on the existing Codex scheduler and proxy."""
+"""Run branch update turns on the existing Codex scheduler and proxy."""
 
 import asyncio
 import json
@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from docker.types import Mount
 
-from . import rebase_runs, session_usage, topic_prompts
+from . import ci_git, rebase_runs, session_usage, topic_prompts
 from .draft_runs import DraftError, effective_model
 from .interfaces import Blocked
 from .rebase_git import directory
@@ -25,6 +25,7 @@ class Turn:
     deadline: int
     resume_thread: str | None
     input: str
+    repair: bool = False
     thread_id = None
     implementing = False
 
@@ -45,7 +46,8 @@ def mounts(settings, run):
 
 async def enqueue(conn, row, context, settings):
     model = row.model or await effective_model(conn, settings.chat_id, settings)
-    if await rebase_runs.move(conn, row, "RESOLVING", conflicted=1, context=context, model=model):
+    conflict = "ci" not in json.loads(context)
+    if await rebase_runs.move(conn, row, "RESOLVING", conflicted=conflict, context=context, model=model):
         await conn.exec_driver_sql(
             """
             INSERT INTO rebase_turns(run_id,token,context,state) VALUES (?,?,?,'queued')
@@ -81,7 +83,7 @@ async def next_turn(engine, now, timeout):
             )
         ]
         context = json.loads(item.context)
-        prompt = (
+        prompt = ci_git.prompt(item, decisions) if "ci" in context else (
             f"Resolve Git replay conflicts for task #{item.task_id}, project {item.alias}. Read inputs/approval "
             "and the read-only checkout. Compare inputs/base, inputs/upstream (master plus replayed work), "
             "and inputs/task (the commit being applied). A missing version means absence. Preserve both "
@@ -97,10 +99,10 @@ async def next_turn(engine, now, timeout):
         )
         if len(prompt.encode()) > 120000:
             prompt = ""
-        return Turn(item.run_id, item.token, item.task_id, item.model, state, deadline, item.session, prompt)
+        return Turn(item.run_id, item.token, item.task_id, item.model, state, deadline, item.session, prompt, "ci" in context)
 
 
-def parse(message):
+def parse(message, *, repair=False):
     try:
         data = json.loads(message)
         encoded = json.dumps(data, ensure_ascii=False).encode()
@@ -109,8 +111,11 @@ def parse(message):
             return isinstance(value, str) and value.strip() and "\0" not in value
 
         if isinstance(data, dict):
+            if (repair and data.keys() == {"summary", "edits"} and text(data["summary"])
+                    and len(data["summary"]) <= 1000 and isinstance(data["edits"], list) and len(encoded) <= 200000):
+                return data
             if (
-                data.keys() == {"summary", "files"}
+                not repair and data.keys() == {"summary", "files"}
                 and text(data["summary"])
                 and len(data["summary"]) <= 1000
                 and isinstance(data["files"], dict)
@@ -127,6 +132,8 @@ def parse(message):
                 return data
     except (TypeError, ValueError, RecursionError):
         pass
+    if repair:
+        raise DraftError("Codex could not repair CI within the approved scope.")
     raise DraftError("Codex could not resolve the conflict within the approved scope.")
 
 
@@ -151,13 +158,15 @@ async def finish(engine, run, thread=None, data=None, error=None):
             await rebase_runs.move(conn, row, "INTERRUPTED", reason=error)
         elif "question" in data:
             await rebase_runs.move(conn, row, "WAITING", session=thread)
+            repair = "ci" in json.loads(row.context or "{}")
+            label = "CI fix" if repair else "Rebase conflict"
             question = (
-                f"Rebase conflict · {data['question']}\n"
+                f"{label} · {data['question']}\n"
                 + "\n".join(f"{i}. {s}" for i, s in enumerate(data["options"], 1))
                 + f"\nRecommendation: {data['recommendation']}\n{topic_prompts.instruction(run.run_id)}"
             )
             markup = json.dumps(
-                {"inline_keyboard": [[{"text": "Cancel rebase", "callback_data": f"rel:k:{run.token}"}]]}
+                {"inline_keyboard": [[{"text": "Cancel CI fix" if repair else "Cancel rebase", "callback_data": f"rel:k:{run.token}"}]]}
             )
             await rebase_runs.notice(conn, row, question, markup, "question:" + run.run_id)
         else:
@@ -185,7 +194,7 @@ async def process(engine, runtime, run, workspace=None):
             thread = reported_thread(event.output, run.resume_thread)
             if not thread:
                 raise DraftError("Missing rebase session.")
-            data = draft_result(event.output, parser=parse)
+            data = draft_result(event.output, parser=lambda msg: parse(msg, repair=run.repair))
             await finish(engine, run, thread, data)
             return
         if time() >= run.deadline or not run.input:

@@ -98,7 +98,7 @@ def apply_files(path, expected, files):
         raise Blocked("Unresolved conflict or invalid changes.")
 
 
-def replay(root, row, repo, solutions, *, source_sha=None, settings=None, release_only=False):
+def replay(root, row, repo, solutions, *, source_sha=None, settings=None, release_only=False, checkout_only=False):
     """Reconstruct interrupted replay from immutable inputs and accepted resolutions."""
     head = row.head if source_sha is None else source_sha
     if not full_sha(head) or not full_sha(row.master):
@@ -134,6 +134,9 @@ def replay(root, row, repo, solutions, *, source_sha=None, settings=None, releas
     )
     if local(path, "rev-parse", "task", "master").splitlines() != [head, row.master]:
         raise Blocked("Remote branches changed. Open /details for a fresh preview.")
+    if checkout_only:
+        local(path, "checkout", "--detach", head)
+        return head, None
     base = local(path, "merge-base", head, row.master)
     if base == row.master:
         if not local(path, "diff", "--name-only", row.master, head):
@@ -190,7 +193,7 @@ def prepare_context(root, token, context, files):
             target.write_bytes(blob.stdout)
 
 
-def export(root, row, bare):
+def export(root, row, bare, *, parent=None):
     """Import only the tested commit graph. The authenticated repo has no working tree."""
     from .verification_checkout import prepare
 
@@ -228,4 +231,8 @@ def export(root, row, bare):
             timeout=300,
             check=True,
         )
-    local(bare, "merge-base", "--is-ancestor", row.master, row.candidate)
+    if parent:
+        if local(bare, "rev-list", "--parents", "-1", row.candidate) != f"{row.candidate} {parent}":
+            raise Blocked("Repair must be a direct child of the verified head.")
+    else:
+        local(bare, "merge-base", "--is-ancestor", row.master, row.candidate)
