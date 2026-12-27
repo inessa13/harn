@@ -235,8 +235,8 @@ def resolve(repo, entry):
             and (not isinstance(policy, str) or policy not in POLICIES.get(repo, {})
                  or (repo == HARN and policy != DEFAULTS[HARN]))):
         raise Blocked("Invalid release versioning policy for the registered repository.")
-    if "release_environments" in entry and (
-            policy != WS2_POLICY or entry["release_environments"] != list(WS2_ENVIRONMENTS)):
+    if (policy == WS2_POLICY or "release_environments" in entry) and (
+            policy != WS2_POLICY or entry.get("release_environments") != list(WS2_ENVIRONMENTS)):
         raise Blocked("Invalid release environments for the registered repository.")
     return policy
 

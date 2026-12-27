@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from harn import reconcile_release
 from harn import rebases, release_progress, release_runs, release_versioning as versioning, releases, task_releases
 from harn.deployments import Deployments, Run
 from harn.interfaces import Blocked
@@ -25,6 +26,8 @@ ENTRY = dict(url=versioning.WS2.url, release_versioning="ws2-v1", release_enviro
 def test_policy(tmp_path):
     assert versioning.environments(versioning.WS2, ENTRY) == tuple(ACTIVE)
     assert versioning.environments(versioning.PERSONAL_SITE, {}) == ("staging",)
+    with pytest.raises(Blocked):
+        versioning.resolve(versioning.WS2, {"release_versioning": "ws2-v1"})
     with pytest.raises(Blocked):
         versioning.resolve(versioning.PERSONAL_SITE, ENTRY)
     for names in [[], ["ru2"], ["ru1", "ru1"], ACTIVE[::-1]]:
@@ -185,7 +188,8 @@ async def test_environment_history(store, settings, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unknown_dispatch_survives_restart(store, settings, tmp_path, monkeypatch, open_store):
+@pytest.mark.parametrize("target", ACTIVE)
+async def test_unknown_dispatch_survives_restart(store, settings, tmp_path, monkeypatch, open_store, target):
     site = await setup_world(store, settings, tmp_path, monkeypatch, "open")
     _, token = await click(store, settings, 8000, "s", str(site.p.selection))
     _, token = await click(store, settings, 8001, "go", token)
@@ -198,14 +202,32 @@ async def test_unknown_dispatch_survives_restart(store, settings, tmp_path, monk
     await task_releases.check_releases(settings, store)
     git(site.remote, "tag", "v0.45.1", site.master)
     dispatch = AsyncMock(side_effect=TimeoutError)
-    site.environments["public-site"].dispatch = dispatch
+    if target == "ru1":
+        await task_releases.check_releases(settings, store)
+        await task_releases.check_releases(settings, store)
+    site.environments[target].dispatch = dispatch
     await task_releases.check_releases(settings, store)
     await store.engine.dispose()
     store = await open_store()
     await task_releases.check_releases(settings, store)
     item = await project(store)
-    assert item.state == "UNKNOWN" and item.busy and not site.deployed
-    assert json.loads(item.rollout)["public-site"]["state"] == "UNKNOWN"
+    assert item.state == "UNKNOWN" and item.busy
+    assert json.loads(item.rollout)[target]["state"] == "UNKNOWN"
+    monkeypatch.setattr(reconcile_release, "Deployments", task_releases.Deployments)
+    uid = "00000000-0000-4000-8000-000000000001"
+    if target == "ru1":
+        # The completed site's URL now lives only in the per-environment journal.
+        with pytest.raises(Blocked, match="already belongs"):
+            await reconcile_release.reconcile(settings, store, item.attempt_id, uid, 1)
+    await reconcile_release.reconcile(settings, store, item.attempt_id, uid, 42)
+    await task_releases.check_releases(settings, store)
+    if target == "public-site":
+        await task_releases.check_releases(settings, store)
+        await task_releases.check_releases(settings, store)
+    result = await project(store)
+    assert result.state == "RELEASED" and not result.busy
+    assert json.loads(result.rollout)[target]["run_id"] == uid
+    assert site.deployed == [(name, site.master) for name in ACTIVE if name != target]
     dispatch.assert_awaited_once()
 
 
@@ -265,3 +287,32 @@ async def test_selected_baseline_change_blocks_confirmation(store, settings, tmp
     with pytest.raises(Blocked):
         await task_releases.callback(settings, store, actor, "c", token)
     assert not site.deployed and not site.merged and not (await project(store)).busy
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("available", [None, "public-site", "ru1"])
+async def test_bootstrap_histories(store, settings, monkeypatch, available):
+    catalog = {"ws2": ENTRY}
+
+    async def history(self, **kwargs):
+        assert self.environment in ACTIVE
+        return [release(1, A)] if self.environment == available else []
+
+    monkeypatch.setattr(Deployments, "history", history)
+    text, buttons = await releases.browse(settings, store, actor, catalog, "rel", ["ws2"])
+    assert all(name in buttons for name in ACTIVE)
+    assert text.count("No deployments yet.") == (1 if available else 2)
+    assert (A[:7] in text) == bool(available)
+    assert releases.UNCONFIGURED not in text
+    for name in ACTIVE:
+        text, controls = await releases.browse(settings, store, actor, catalog, "rel", ["ws2", name])
+        assert name in text and "Rollback" not in controls
+        assert ("No deployments yet." in text) == (name != available)
+        text, controls = await releases.browse(settings, store, actor, catalog, "rollback", ["ws2", name])
+        assert not controls
+        if name != available:
+            assert name in text and "No deployments yet." in text
+            with pytest.raises(Blocked, match=f"No successful {name} deployment"):
+                await Deployments(versioning.WS2, settings).for_environment(name).preflight(A)
+    text, controls = await releases.browse(settings, store, actor, catalog, "rel", ["ws2", "ru2"])
+    assert "Select an active environment" in text and not controls

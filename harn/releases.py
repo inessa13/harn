@@ -51,6 +51,12 @@ def uses_tags(repo, entry):
     return bool(policy and getattr(release_versioning.handler(repo, policy), "completion", "staging") == "tag")
 
 
+def empty_history(environment, *, scoped=True):
+    if environment == "staging":
+        return UNCONFIGURED
+    return (f"{environment} · " if scoped else "") + "No deployments yet."
+
+
 def no_rollback(alias):
     return f"{alias} uses Git tag releases.\nRollback is unavailable for this project."
 
@@ -72,7 +78,7 @@ async def summary(alias, entry, settings, operations):
                     history = await Deployments(repo, settings).for_environment(name).history(limit=1)
                     active = current(history)
                     line = (describe(active, active, await label(settings, repo, active.sha)) if active else
-                            ("No successful deployments" if history else UNCONFIGURED))
+                            ("No successful deployments" if history else empty_history(name, scoped=False)))
                 except (ProviderError, Blocked) as exc:
                     line = str(exc)
                 if name != "staging":
@@ -189,7 +195,7 @@ async def history_page(settings, store, message, alias, repo, entry, number, *, 
         api = Deployments(repo, settings).for_environment(name)
         history = await api.history(limit=number * PAGE_SIZE + 1)
         text, markup = (await page(alias, repo, history, number, settings, watching=watching, environment=name)
-                        if history else (UNCONFIGURED, None))
+                        if history else (empty_history(name), None))
     if not markup:
         text = f"{alias} · UTC · Page {number}\n\n{text}"
     operation = (await release_progress.operations(store, message)).get((alias, repo))
@@ -407,7 +413,7 @@ async def history_click(bot, settings, store, message, source, data):
             history = await Deployments(repo, settings).for_environment(name).history(prefix=prefix)
             text, markup = (await propose(store, message, alias, repo, history, prefix, settings,
                                           source=source, environment=name)
-                            if history else (UNCONFIGURED, None))
+                            if history else (empty_history(name), None))
             await store.queue_reply(message, text, markup=markup)
             return None
         else:
@@ -532,7 +538,7 @@ async def browse(settings, store, message, catalog, command, args):
         return no_rollback(alias), None
     history = await Deployments(repo, settings).for_environment(name).history(prefix=arg.lower())
     if not history:
-        return UNCONFIGURED, None
+        return empty_history(name), None
     return await propose(store, message, alias, repo, history, arg.lower(), settings, environment=name)
 
 

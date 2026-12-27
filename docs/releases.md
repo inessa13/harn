@@ -58,15 +58,27 @@ If creation or a merge is uncertain, inspect the recorded branch and PR before i
 
 ### Release ws2 to selected environments
 
-Keep the catalog unchanged until PR 77 is merged, the master pipeline confirms
-the exact v0.45.0 merge, both approved initial deployments have successful
-Bitbucket records with pipeline UUIDs and the updated harn is running.
-Add these fields to the existing `projects.ws2` entry after approval.
+PR 77 produced `v0.45.0` at `03328a1ac3aed0e038931cd4668141f28608beb1`.
+After deploying and verifying harn v0.13.0, obtain catalog approval and add
+these fields to the existing `projects.ws2` entry before deploying either server.
 
 ```toml
 release_versioning = "ws2-v1"
 release_environments = ["public-site", "ru1"]
 ```
+
+Verify the running bot reads the approved catalog revision. Check that
+`/rel ws2` and `/rollback ws2` offer both environments, that `/rel ws2 public-site`
+and `/rel ws2 ru1` show independent histories and that `/rel ws2 ru2` is rejected.
+An empty history is expected until the first deployment. Each selected target
+requires a previous successful deployment with a pipeline UUID.
+
+**Do not start Release or /auto for ws2 during bootstrap.** With separate
+maintenance approval for each server, run `deploy-public-site` first, then
+`deploy-ru1` after a successful isolated rehearsal. Use the exact merge SHA
+above for both. Check the matching Bitbucket deployment, pipeline UUID, SHA
+and Telegram version for each before starting the first task. Skip world
+catalog updates on public-site.
 
 The policy is bound to bitbucket.org/davo/ws2. The validator and harn agree
 on the literal runtime assignment in ws/__init__.py, project version and
