@@ -30,6 +30,7 @@ async def test_upgrade(store, settings, tmp_path, open_store, db_path):
         for table in ("publication_events", "draft_events", "artifact_events"):
             db.execute(f"ALTER TABLE {table} DROP COLUMN markup")
         db.execute("ALTER TABLE rollbacks DROP COLUMN service")
+        db.execute("ALTER TABLE rollbacks DROP COLUMN environment")
         db.execute("DROP TABLE service_claims")
         for table in ("rebase_checks", "rebase_turns", "rebases"):
             db.execute(f"DROP TABLE {table}")

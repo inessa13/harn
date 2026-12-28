@@ -345,7 +345,7 @@ async def handle_release_click(client, settings, store, incoming, query):
             await store.queue_reply(incoming, response)
         else:
             await release_controls.edit(client, store, incoming.chat_id, message.message_id)
-    elif action in ("p", "t", "w"):
+    elif action in ("p", "t", "w", "q"):
         response = await releases.history_click(client, settings, store, incoming, click, query.data)
         if response:
             await store.queue_reply(incoming, response)
@@ -436,8 +436,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
-                if data.startswith(("rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:",
-                                    "rel:h:", "rel:p:", "rel:r:", "rel:t:", "rel:w:")):
+                if data.startswith(("rel:e0:", "rel:e1:", "rel:go:", "rel:b:", "rel:s:", "rel:c:", "rel:z:", "rel:v:", "rel:x:",
+                                    "rel:q:", "rel:h:", "rel:p:", "rel:r:", "rel:t:", "rel:w:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
                 else:

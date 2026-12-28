@@ -56,6 +56,61 @@ Ordinary PRs can keep all three declarations unchanged. **Release** and **/auto*
 
 If creation or a merge is uncertain, inspect the recorded branch and PR before intervening. Harn reconciles remote state without resending ambiguous requests. After a five-minute tag timeout, inspect the master pipeline for that merge and use **Retry deployment** in `/details` to recheck the exact tag. A failed deployment retries the same commit. Never move a conflicting tag. Cleanup checks each branch against its own verified SHA. Standalone deployment, `/rel` and `/rollback` retain their staging behavior.
 
+### Release ws2 to selected environments
+
+PR 77 produced `v0.45.0` at `03328a1ac3aed0e038931cd4668141f28608beb1`.
+After deploying and verifying harn v0.13.0, obtain catalog approval and add
+these fields to the existing `projects.ws2` entry before deploying either server.
+
+```toml
+release_versioning = "ws2-v1"
+release_environments = ["public-site", "ru1"]
+```
+
+Verify the running bot reads the approved catalog revision. Check that
+`/rel ws2` and `/rollback ws2` offer both environments, that `/rel ws2 public-site`
+and `/rel ws2 ru1` show independent histories and that `/rel ws2 ru2` is rejected.
+An empty history is expected until the first deployment. Each selected target
+requires a previous successful deployment with a pipeline UUID.
+
+**Do not start Release or /auto for ws2 during bootstrap.** With separate
+maintenance approval for each server, run `deploy-public-site` first, then
+`deploy-ru1` after a successful isolated rehearsal. Use the exact merge SHA
+above for both. Check the matching Bitbucket deployment, pipeline UUID, SHA
+and Telegram version for each before starting the first task. Skip world
+catalog updates on public-site.
+
+The policy is bound to bitbucket.org/davo/ws2. The validator and harn agree
+on the literal runtime assignment in ws/__init__.py, project version and
+local virtual ws lock entry. From 0.45.0 a fix or maintenance release becomes
+0.45.1. Features, breaking, mixed or unclear changes become 0.46.0. Ordinary
+PRs may retain their version. After a verified unversioned manual merge, harn
+opens a version-only PR from the current master tip. Manual users confirm that
+PR after CI. Valid automation can continue on its own. The latest PR pipeline
+must pass **Check release version** and **PostgreSQL and Redis integration tests**
+for the verified head and current master.
+
+**Release** starts with both environments checked. Leave at least one selected.
+**Continue** shows the current deployments and ordered steps. **/auto** takes
+both in catalog order. The project reservation covers both deployments and
+rollback. After exact tag verification, harn starts the matching custom
+pipeline at the merge SHA and checks both its result and the matching
+environment deployment. A single selected environment completes the project
+on success. With both selected, ru1 starts after public-site succeeds.
+The inactive ru2 pipeline has no role in release readiness.
+
+If ru1 fails, inspect its run and use **Retry ru1** from **/details** after
+correcting the failure. Harn retains the public-site evidence and pinned
+commit. Restart resumes known pipeline IDs. For an uncertain dispatch keep
+the reservation and use the reconciliation procedure below only after
+independently identifying the exact pipeline. Never dispatch a second copy
+to resolve uncertainty.
+
+A schema check runs before service replacement, including on rollback. Stop
+for approved maintenance on pending or unknown migrations. For the first ru1
+update follow the ws2 world catalog playbook and verify the isolated restore
+and catalog delta before maintenance. No automatic database restore occurs.
+
 ### Release davo-tools by tag
 
 After the davo-tools workflow is on master and this harn version is running, enable `release_versioning = "davo-tools-v1"` only under `[projects.davo-tools]` in the trusted catalog. The repository must be `github.com/inessa13/davo-tools`. Use the existing verification command. Allow the API token to read Actions runs and jobs. The release needs no staging history, deployment permissions or `deploy.yml`. The default completion mode for other projects and older snapshots remains staging.

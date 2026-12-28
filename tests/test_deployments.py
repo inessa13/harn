@@ -113,3 +113,47 @@ async def test_permission_error_and_no_retry_on_lost_dispatch_response(provider,
         await api.dispatch(A)
     assert error.value.kind == Failure.UNCERTAIN
     assert len(posts) == 1
+
+
+@pytest.mark.parametrize("environment", ["public-site", "ru1"])
+async def test_ws2_pipeline_identity_and_history(settings, environment):
+    from harn.release_versioning import WS2
+
+    settings.bitbucket_api_token = SecretStr("test")
+    uid = "{" + str(uuid4()) + "}"
+    pattern = "deploy-" + environment
+    target = dict(commit=dict(hash=B), selector=dict(type="custom", pattern=pattern),
+                  type="pipeline_ref_target", ref_name="master", ref_type="branch")
+    other = "ru1" if environment == "public-site" else "public-site"
+
+    def record(name, sha):
+        return dict(uuid="id-" + name, environment=dict(name=name),
+                    state=dict(name="COMPLETED", status=dict(name="SUCCESSFUL"), completion_date=DATE),
+                    release=dict(commit=dict(hash=sha), pipeline=dict(uuid=uid)))
+
+    records = [record(other, A), record("ru2", A), record(environment, B)]
+
+    def respond(req):
+        path = req.url.path
+        assert path.startswith("/2.0/repositories/davo/ws2")
+        if path.endswith("/deployments"):
+            return httpx.Response(200, json=dict(values=records))
+        if path.endswith("/pipelines"):
+            body = json.loads(req.content)["target"]
+            assert body["selector"] == target["selector"] and body["commit"]["hash"] == B
+            assert body["ref_name"] == "master"
+            return httpx.Response(201, json=dict(uuid=uid, build_number=42))
+        assert path.endswith("/pipelines/" + uid)
+        return httpx.Response(200, json=dict(uuid=uid, repository=dict(full_name=WS2.path),
+                                            target=target, build_number=42,
+                                            state=dict(name="COMPLETED", result=dict(name="SUCCESSFUL"))))
+
+    api = Deployments(WS2, settings, httpx.MockTransport(respond)).for_environment(environment)
+    assert [r.sha for r in await api.history()] == [B]
+    run = await api.dispatch(B, branch="master")
+    assert await api.evidence(run, B) == ("RELEASED", "id-" + environment)
+    records.pop()
+    assert await api.evidence(run, B) == (None, None)
+    target["selector"]["pattern"] = "deploy-" + other
+    with pytest.raises(ProviderError):
+        await api.evidence(run, B)

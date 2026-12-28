@@ -4,6 +4,7 @@ import json
 from dataclasses import dataclass
 from time import time
 
+from . import release_targets
 from .git_urls import Host, Repository
 from .release_versioning import tag_completion, tag_url
 from .revision_labels import short
@@ -108,7 +109,7 @@ EVIDENCE = """
     SELECT p.token,p.task_id,p.alias,p.snapshot,r.release_pull,p.automation_id,r.phase,r.conflicted,r.release_conflicts,
            c.state AS checked, c.image,
            e.phase AS environment,e.cache,e.build_started,e.ready,e.test_seconds,
-           a.state,a.run_url,a.merge_sha,a.candidate,r.candidate AS checked_sha,
+           a.state,a.run_url,a.rollout,a.merge_sha,a.candidate,r.candidate AS checked_sha,
            COALESCE(a.reason,r.reason) AS reason,
            COALESCE(r.created,unixepoch(a.created_at)) AS admitted,
            COALESCE(unixepoch(a.updated_at),r.updated) AS changed
@@ -167,6 +168,7 @@ class Project:
     automatic: bool = False
     announce_plan: bool = False
     original_url: str | None = None
+    environments: str = ""
 
     @property
     def active(self):
@@ -184,6 +186,8 @@ class Project:
             return f"⚠️ Action required · {self.reason}"
         if self.stage == "pending":
             return "⬜ Awaiting release · Open /details"
+        if self.stage == "deploy" and self.environments:
+            return self.environments
         return f"🔄 {STAGES[self.stage][1]} · {duration(self.elapsed)}"
 
     def buttons(self, multi):
@@ -232,10 +236,14 @@ def checklist(row, data, project):
         steps.append("tag")
     if not recovery and not tag_completion(data.get("versioning")):
         steps.append("deploy")
+    targets = release_targets.saved(row, data)
     lines = []
     current_index = steps.index(row.stage) if row.stage in steps else -1
     for index, key in enumerate(steps):
         text = STAGES[key][0] + (f" {project.tag}" if key == "tag" else "")
+        if key == "deploy" and targets:
+            lines.append(release_targets.progress(targets))
+            continue
         if key == "push" and data.get("supplement"):
             text = "Create release PR"
         if key == "image" and row.cache == "HIT":
@@ -312,7 +320,7 @@ class Progress:
                 lines.extend(("", "📦 " + (p.title if multi and not details else title)))
             if p.steps and (details or not multi):
                 lines.extend(("", p.steps))
-            if multi or not p.active:
+            if (multi or not p.active) and not (details and p.stage == "deploy" and p.environments):
                 lines.append(p.summary)
             if details and p.sha:
                 lines.append(f"Current commit: {short(p.sha)}")
@@ -366,6 +374,8 @@ async def load(conn, task_id, now=None):
             p.reason = "Review the conflict resolution and confirm Release again."
         else:
             p.reason = row.reason or "Review /details before continuing."
+        if targets := release_targets.saved(row, data):
+            p.environments = release_targets.progress(targets)
         p.steps = checklist(row, data, p)
     started = (await conn.exec_driver_sql(
         "SELECT min(started) FROM release_tracks WHERE task_id=?", (task_id,))).scalar_one()
@@ -407,11 +417,11 @@ async def operations(store, message):
                 result[key] = f"Task #{owner}{version}\n   {p.summary}"
         if task_id is None:
             for row in await conn.exec_driver_sql("""
-                SELECT b.alias,b.url,b.state,unixepoch(b.created_at) AS started FROM rollbacks b
+                SELECT b.alias,b.url,b.state,b.environment,unixepoch(b.created_at) AS started FROM rollbacks b
                 JOIN service_claims c ON c.owner=b.token WHERE b.chat_id=?
             """, (message.chat_id,)):
                 elapsed = f" · {duration(time() - row.started)}" if row.started else ""
                 result[(row.alias, Repository.parse(row.url))] = (
                     "⚠️ Rollback outcome unknown · Contact an operator" if row.state == "unknown"
-                    else f"🔄 Rolling back staging{elapsed}")
+                    else f"🔄 Rolling back {row.environment}{elapsed}")
         return result
