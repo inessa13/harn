@@ -24,8 +24,8 @@ from .provider_http import api_client, next_page, request
 FIRST_PROXY = "Run the first manual Bitbucket custom deploy on master for staging and confirm its success."
 # Protocol v1 accepts only the reviewed custom pipeline and forced-command client.
 PROXY_FILES = {
-    "bitbucket-pipelines.yml": "609e257b20bf05eb6b416bb7198f682cafe7caf18a7bd8c3fd2b048782a82932",
-    "scripts/deploy.sh": "b062138d4f6f9e5bae4a1b2ebc7036ee2890360146536b14180917cd707cb2e3",
+    "bitbucket-pipelines.yml": "b7a1e6f4982c6b7e77b5afb2ba68812c72d6d7d94ce4ec3dd6ff15908bc4687c",
+    "scripts/deploy.sh": "3f1f5999b5ac2fdd8d054e186898d2b7367594a8cfc334e5ae9ef8dea4bf86c9",
 }
 
 
