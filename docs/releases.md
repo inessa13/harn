@@ -56,6 +56,16 @@ Ordinary PRs can keep all three declarations unchanged. **Release** and **/auto*
 
 If creation or a merge is uncertain, inspect the recorded branch and PR before intervening. Harn reconciles remote state without resending ambiguous requests. After a five-minute tag timeout, inspect the master pipeline for that merge and use **Retry deployment** in `/details` to recheck the exact tag. A failed deployment retries the same commit. Never move a conflicting tag. Cleanup checks each branch against its own verified SHA. Standalone deployment, `/rel` and `/rollback` retain their staging behavior.
 
+### Release reverse-proxy to staging
+
+Enable `reverse-proxy-v1` only for `reverse-proxy` at `bitbucket.org/davo/reverse-proxy` targeting master during the approved rollout. Complete the proxy first-run guide and record a successful manual Bitbucket custom `deploy` on the reviewed SHA first. SSH installation alone cannot establish deployment history.
+
+Use `/rel reverse-proxy` to inspect staging, versions and commit IDs. From the task topic, inspect the Release preview in `/details` or use `/auto`. Harn plans the next patch for maintenance alone and the next minor for new functionality, mixed, breaking or uncertain work. It edits only the regular root VERSION file after replay and independently verifies the exact candidate. An externally merged unversioned PR requires a separately reviewed version PR. Approve that step manually.
+
+Require **Check release version** and **Validate Caddy and run shell tests** on the latest PR pipeline for both pinned tips. The two-parent merge must acquire its exact tag within five minutes. After a timeout verify the original tag through `/details`. A confirmed deployment failure allows a new attempt on the saved SHA. Reconcile an uncertain request against provider history before any retry. A single new deployment after the recorded baseline with matching pipeline UUID, repository, selector, branch, SHA and terminal results can restore tracking after a lost response. Ambiguous evidence keeps the service reserved.
+
+Use `/rollback reverse-proxy` for the preceding compatible success or append a unique SHA. Check current and target SHA before confirming. Harn reads the actual pipeline and client at that revision, rejects streamed SSH scripts and checks ancestry on master. Review any changes to these files together with the protocol fingerprints in harn and the installed switch. A rollback creates a new staging event. Version planning still uses master.
+
 ### Release ws2 to selected environments
 
 PR 77 produced `v0.45.0` at `03328a1ac3aed0e038931cd4668141f28608beb1`.
@@ -176,7 +186,7 @@ For the bot, add these permissions to the existing [provider credentials](stagin
 Keep the existing `projects.toml` structure. The repository URL selects the provider. The development setting `target_branch` is independent of the default branch used for deployments. Only harn ships CI configuration in this change.
 
 - For GitHub staging projects, configure `.github/workflows/deploy.yml` on the default branch with [workflow_dispatch](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) and a string input named `version`. Create a [Deployment](https://docs.github.com/en/rest/deployments/deployments) for the exact application SHA in `staging`, disable auto-merge and publish progress and terminal statuses with the run link. Use the harn workflow as the contract and adapt the build and deployment commands to the project.
-- For Bitbucket Cloud (`personal_site`, `reverse-proxy`, `ws2`), define a [custom pipeline](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pipelines/) named `deploy` in `bitbucket-pipelines.yml` with a `deployment: staging` step. Make this definition available to the commits eligible for rollback. The bot sends the full commit hash with the default branch context and reads [Bitbucket Deployments](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-deployments/).
+- For Bitbucket Cloud (`personal_site`, `reverse-proxy`), define a [custom pipeline](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-pipelines/) named `deploy` in `bitbucket-pipelines.yml` with a `deployment: staging` step. Make this definition available to the commits eligible for rollback. The bot sends the full commit hash with the default branch context and reads [Bitbucket Deployments](https://developer.atlassian.com/cloud/bitbucket/rest/api-group-deployments/).
 
 Run the first deployment manually. Empty staging history displays `Deployment is not configured`. Missing credentials and API access failures are reported separately. Earlier manual SSH releases are outside provider history.
 

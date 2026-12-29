@@ -28,7 +28,7 @@ COMMANDS = [
     Command(command="decline", description="Stop a pre-release task in its dedicated topic."),
     Command(command="auto", description="Toggle automatic progression for this task"),
     Command(command="rel", description="Show active releases, Git tags and deployment history"),
-    Command(command="rollback", description="Roll back an environment to a successful deployment"),
+    Command(command="rollback", description="Confirm a prior successful deployment, e.g. /rollback reverse-proxy [SHA]"),
 ]
 TEXT_LIMIT = 4096
 EXAMPLE = "api: Verify the API response"

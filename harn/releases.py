@@ -14,7 +14,7 @@ from aiogram.types import InlineKeyboardMarkup
 from . import rebases, release_controls, release_progress, release_versioning, rollback_runs
 from .catalog import CatalogUnavailable, load_catalog, project_url
 from .commands import available_aliases
-from .deployments import Deployments, current
+from .deployments import Deployments, FIRST_PROXY, current
 from .git_providers import GitHub
 from .git_urls import Repository
 from .interfaces import Blocked, Failure, ProviderError
@@ -151,11 +151,15 @@ async def page(alias, repo, history, number, settings=None, *, watching=False, e
     revisions = await labels(settings, repo, (entry.sha for entry in entries), watch=watching)
     prefixes = page_labels(entries)
     lines = [f"{alias} · {environment} · UTC · Page {number}"]
+    if repo == release_versioning.PROXY and not active:
+        lines.append(FIRST_PROXY)
     buttons = []
     for entry in entries:
         title = entry.title.splitlines()[0][:110] if entry.title else ""
         if entry.state in ("failure", "error"):
             title = "Deployment failed"
+        elif entry.state == "incompatible":
+            title = "Incompatible deployment. Rollback unavailable."
         revision = revisions[entry.sha]
         prefix = short(entry.sha)
         revision = (prefixes[entry.sha] if revision == prefix else
@@ -195,7 +199,7 @@ async def history_page(settings, store, message, alias, repo, entry, number, *, 
         api = Deployments(repo, settings).for_environment(name)
         history = await api.history(limit=number * PAGE_SIZE + 1)
         text, markup = (await page(alias, repo, history, number, settings, watching=watching, environment=name)
-                        if history else (empty_history(name), None))
+                        if history else (FIRST_PROXY if repo == release_versioning.PROXY else empty_history(name), None))
     if not markup:
         text = f"{alias} · UTC · Page {number}\n\n{text}"
     operation = (await release_progress.operations(store, message)).get((alias, repo))
@@ -240,12 +244,14 @@ async def reveal(settings, store, message, data, saved):
 async def propose(store, message, alias, repo, history, prefix, settings=None, *, source=None, environment="staging"):
     active = current(history)
     if not active:
-        return "No successful deployments.", None
+        return (FIRST_PROXY if repo == release_versioning.PROXY else "No successful deployments."), None
     targets = {item.sha for item in history if item.state == "success" and item.sha != active.sha
                and item.sha.startswith(prefix)}
     if prefix and (len(targets) > 1 or (targets and active.sha.startswith(prefix))):
         return "Ambiguous commit. Use a longer SHA.", None
     if not targets:
+        if repo == release_versioning.PROXY:
+            return "No compatible previous staging success for this SHA. Check master and the deploy protocol.", None
         return "No matching successful release with a different SHA.", None
     target = next(item.sha for item in history if item.sha in targets)
     token = await rollback_runs.propose(store, message, alias, repo, active, history[0], target, source=source, environment=environment)
@@ -288,6 +294,7 @@ async def history_project(settings, store, message, key):
         url = project_url(allowed[alias])
         try:
             repo = Repository.parse(url)
+            release_versioning.check_proxy(alias, repo, allowed[alias])
             names = release_versioning.environments(repo, allowed[alias])
         except (Blocked, ValueError):
             continue
@@ -413,7 +420,7 @@ async def history_click(bot, settings, store, message, source, data):
             history = await Deployments(repo, settings).for_environment(name).history(prefix=prefix)
             text, markup = (await propose(store, message, alias, repo, history, prefix, settings,
                                           source=source, environment=name)
-                            if history else (empty_history(name), None))
+                            if history else (FIRST_PROXY if repo == release_versioning.PROXY else empty_history(name), None))
             await store.queue_reply(message, text, markup=markup)
             return None
         else:
@@ -501,6 +508,7 @@ async def browse(settings, store, message, catalog, command, args):
     if args and (url := project_url(catalog.get(args[0], {}))):
         alias = args[0]
         repo = Repository.parse(url)
+        release_versioning.check_proxy(alias, repo, catalog[alias])
         names = release_versioning.environments(repo, catalog[alias])
         if names != ("staging",):
             if len(args) == 1:
@@ -538,7 +546,7 @@ async def browse(settings, store, message, catalog, command, args):
         return no_rollback(alias), None
     history = await Deployments(repo, settings).for_environment(name).history(prefix=arg.lower())
     if not history:
-        return empty_history(name), None
+        return (FIRST_PROXY if repo == release_versioning.PROXY else empty_history(name)), None
     return await propose(store, message, alias, repo, history, arg.lower(), settings, environment=name)
 
 
@@ -556,6 +564,7 @@ async def decide(settings, store, message, token, confirm):
     if valid:
         revision = await label(settings, row.url, row.target)
         repo = Repository.parse(row.url)
+        release_versioning.check_proxy(row.alias, repo, catalog[row.alias])
         if row.environment not in release_versioning.environments(repo, catalog[row.alias]):
             await rollback_runs.claim(store, token, "stale")
             return "Deployment environments changed. Request a new rollback."
@@ -568,15 +577,17 @@ async def decide(settings, store, message, token, confirm):
     if not valid:
         await rollback_runs.claim(store, token, "stale")
         return "Release history changed. Request a new rollback."
-    if row.environment != "staging":
+    if row.environment != "staging" or repo == release_versioning.PROXY:
         baseline = await api.preflight(row.target)
-        if baseline["latest"] != row.latest_id or baseline["current"] != row.current_id:
+        if (baseline["latest"] != row.latest_id or baseline["current"] != row.current_id
+                or repo == release_versioning.PROXY and (baseline["sha"] != row.current_sha
+                                                        or baseline["state"] != row.latest_state)):
             await rollback_runs.claim(store, token, "stale")
             return "Release history changed. Request a new rollback."
     if not await rollback_runs.claim(store, token, "dispatching"):
         return UNAVAILABLE
     try:
-        options = {"branch": "master"} if row.environment != "staging" else {}
+        options = {"branch": "master"} if row.environment != "staging" or repo == release_versioning.PROXY else {}
         run = await api.dispatch(row.target, **options)
     except ProviderError as exc:
         unknown = exc.kind == Failure.UNCERTAIN
