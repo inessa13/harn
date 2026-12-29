@@ -233,12 +233,12 @@ async def test_version_check_for_pinned_pull(settings, case):
 
 
 @pytest.mark.parametrize("case", ["passed", "failed", "old-base", "other-pr", "other-repo", "other-head",
-                                  "missing", "step-failed", "running", "no-run", "ambiguous", "wrong-prefix"])
-@pytest.mark.parametrize("ws2", [False, True])
+                                  "missing", "step-failed", "running", "no-run", "ambiguous", "wrong-prefix", "uuid", "pending-step"])
+@pytest.mark.parametrize("ws2", [False, True, "proxy"])
 async def test_bitbucket_short_revisions_and_release_pipeline(settings, case, ws2):
     remote = Remote(False)
     if ws2:
-        remote.repo = Repository.parse("https://bitbucket.org/davo/ws2")
+        remote.repo = Repository.parse("https://bitbucket.org/davo/" + ("reverse-proxy" if ws2 == "proxy" else "ws2"))
         remote.source = remote.repo.path
     uid = "{12345678-1234-1234-1234-123456789abc}"
     success = dict(name="COMPLETED", result=dict(name="SUCCESSFUL"))
@@ -248,7 +248,9 @@ async def test_bitbucket_short_revisions_and_release_pipeline(settings, case, ws
                   commit=dict(hash=B), destination_commit=dict(hash=A[:12]))
     run = dict(target=target, state=success, uuid=uid, repository=dict(full_name=remote.repo.path))
     names = ["Check release version", "Django tests", "Build web and nginx"]
-    if ws2:
+    if ws2 == "proxy":
+        names = ["Check release version", "Validate Caddy and run shell tests"]
+    elif ws2:
         names = ["Check release version", "PostgreSQL and Redis integration tests"]
     steps = [dict(name=name, state=success, pipeline=dict(uuid=uid)) for name in names]
     if case == "old-base":
@@ -261,6 +263,10 @@ async def test_bitbucket_short_revisions_and_release_pipeline(settings, case, ws
         run["repository"]["full_name"] = "fork/app"
     if case == "missing":
         steps.pop()
+    if case == "uuid":
+        steps[-1]["pipeline"]["uuid"] = "other"
+    if case == "pending-step":
+        steps[-1]["state"] = dict(name="IN_PROGRESS")
     if case == "step-failed":
         steps[0]["state"] = failed
 

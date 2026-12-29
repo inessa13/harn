@@ -4,7 +4,7 @@ import asyncio
 import re
 from base64 import b64decode
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from urllib.parse import urlsplit
@@ -17,7 +17,16 @@ from .config import Settings
 from .git_transport import WorkspaceError, lookup_branch
 from .git_urls import Host, Repository
 from .interfaces import Blocked, Failure, ProviderError, full_sha
+from .release_versioning import PROXY
 from .provider_http import api_client, next_page, request
+
+
+FIRST_PROXY = "Run the first manual Bitbucket custom deploy on master for staging and confirm its success."
+# Protocol v1 accepts only the reviewed custom pipeline and forced-command client.
+PROXY_FILES = {
+    "bitbucket-pipelines.yml": "b7a1e6f4982c6b7e77b5afb2ba68812c72d6d7d94ce4ec3dd6ff15908bc4687c",
+    "scripts/deploy.sh": "3f1f5999b5ac2fdd8d054e186898d2b7367594a8cfc334e5ae9ef8dea4bf86c9",
+}
 
 
 @dataclass(frozen=True)
@@ -111,7 +120,10 @@ class Deployments:
         """Newest first. Always include the current success even beyond the displayed page."""
         async with self.client("deployments") as client:
             if not self.github:
-                return await self.bitbucket_history(client)
+                history = await self.bitbucket_history(client)
+                if self.repo == PROXY:
+                    return await self.proxy_history(client, history, limit, prefix)
+                return history
             result = []
             active_sha = None
             async for item in self.pages(client, "deployments"):
@@ -167,6 +179,67 @@ class Deployments:
                                   commit.get("message") or release.get("name") or "", pipeline=pipeline.get("uuid")))
         return sorted(result, key=lambda r: r.date, reverse=True)
 
+    async def proxy_files(self, client, sha):
+        if not re.fullmatch("[0-9a-f]{40}", sha):
+            raise Blocked("Expected a full reverse-proxy commit.")
+        for name, expected in PROXY_FILES.items():
+            response = await request(client, self.repo.host, "proxy deployment protocol",
+                                     f"{self.root}/src/{sha}/{name}")
+            if sha256(response.content).hexdigest() != expected:
+                raise Blocked(f"Incompatible reverse-proxy deployment protocol at {sha}. Review {name}.")
+
+    async def proxy_run(self, client, release):
+        uid = str(UUID(release.pipeline))
+        data = (await request(client, self.repo.host, "proxy deployment run",
+                              f"{self.root}/pipelines/{{{uid}}}")).json()
+        build = number(data["build_number"])
+        return Run(uid, f"https://bitbucket.org/{self.repo.path}/pipelines/results/{build}")
+
+    async def proxy_history(self, client, history, limit, prefix):
+        """A successful legacy script or tag alone cannot authorize a rollback."""
+        from .git_providers import Bitbucket
+
+        active = current(history)
+        if not active:
+            return history
+        api = Bitbucket(self.repo, self.settings, transport=self.transport)
+        master = (await request(client, self.repo.host, "master",
+                                f"{self.root}/refs/branches/master")).json()["target"]["hash"]
+        for i, entry in enumerate(history):
+            if entry.state != "success" or (entry != active and
+                    ((limit and i >= limit) or not entry.sha.startswith(prefix))):
+                continue
+            try:
+                if not entry.pipeline or sum(r.pipeline == entry.pipeline for r in history) != 1:
+                    raise Blocked("Missing or ambiguous staging pipeline UUID.")
+                await self.proxy_files(client, entry.sha)
+                run = await self.proxy_run(client, entry)
+                if (await self.result(run.id, expected=run, sha=entry.sha) != "success"
+                        or not await api.ancestor(entry.sha, master)):
+                    raise Blocked("Unproven staging run or revision outside master.")
+            except (Blocked, ProviderError) as exc:
+                if isinstance(exc, ProviderError) and exc.status != 404 and exc.operation != "run identity":
+                    raise
+                if entry == active:
+                    raise Blocked(f"Cannot verify current staging deployment. {exc} {FIRST_PROXY}") from None
+                history[i] = replace(entry, state="incompatible")
+        return history
+
+    async def recover_proxy(self, sha, baseline):
+        """Only one new, independently verified deployment may resolve a lost POST."""
+        async with self.client("proxy deployment recovery") as client:
+            history = await self.bitbucket_history(client)
+            if (len(history) < 2 or history[1].id != baseline["latest"]
+                    or history[0].sha != sha or not history[0].pipeline
+                    or history[0].id in (baseline["latest"], baseline["current"])
+                    or history[0].date <= history[1].date):
+                return None
+            run = await self.proxy_run(client, history[0])
+        state, deployment = await self.evidence(run, sha)
+        if state in ("RELEASED", "FAILED") and deployment == history[0].id:
+            return run
+        return None
+
     async def default_branch(self, client) -> str:
         try:
             repo = (await request(client, self.repo.host, "default branch", self.root)).json()
@@ -219,6 +292,8 @@ class Deployments:
             raise ValueError
         history = await self.history(limit=1)
         active = current(history)
+        if not active and self.repo == PROXY:
+            raise Blocked(FIRST_PROXY)
         if not active:
             raise Blocked(f"No successful {self.environment} deployment. Configure reporting and deploy manually first.")
         latest = history[0]
@@ -246,6 +321,10 @@ class Deployments:
                     if any(r["status"] != "completed" for r in runs):
                         raise Blocked("Another Deploy run is pending.")
                 else:
+                    if self.repo == PROXY:
+                        if branch != "master":
+                            raise Blocked("reverse-proxy requires master.")
+                        await self.proxy_files(client, revision)
                     source = (await read(f"src/{revision}/bitbucket-pipelines.yml")).content
                     digest = sha256(source).hexdigest()
                     steps = yaml.safe_load(source)["pipelines"]["custom"][self.pipeline]
@@ -314,7 +393,7 @@ class Deployments:
                                          payload={"ref": branch, "inputs": {"version": sha}}, expected_status=200)
                 run = number(response.json()["workflow_run_id"])
                 return Run(run, f"https://github.com/{self.repo.path}/actions/runs/{run}")
-            if self.environment != "staging" and branch != "master":
+            if (self.environment != "staging" or self.repo == PROXY) and branch != "master":
                 raise Blocked("Deployment requires master.")
             target = {
                 "type": "pipeline_ref_target", "ref_type": "branch", "ref_name": branch,
@@ -344,7 +423,7 @@ class Deployments:
                     valid = (str(UUID(data["uuid"])) == run_id and target["commit"]["hash"] == sha
                              and data["repository"]["full_name"].lower() == self.repo.path
                              and target["selector"]["pattern"] == self.pipeline
-                             and (self.environment == "staging" or (
+                             and ((self.environment == "staging" and self.repo != PROXY) or (
                                  target["selector"]["type"] == "custom"
                                  and target["type"] == "pipeline_ref_target"
                                  and target["ref_name"] == "master" and target["ref_type"] == "branch"))

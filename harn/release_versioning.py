@@ -212,9 +212,55 @@ class Ws2Policy(PythonPackagePolicy):
     files = ("pyproject.toml", "uv.lock", "ws/__init__.py")
 
 
+class ProxyPolicy(StablePolicy):
+    files = ("VERSION",)
+    require_ci = True
+
+    def release_version(self, previous, version):
+        return Version(version, f"v{version}", previous)
+
+    def metadata(self, path, revision=None):
+        if revision:
+            if not local(path, "ls-tree", revision, "--", "VERSION").startswith("100644 blob "):
+                raise ValueError
+            result = local(path, "show", f"{revision}:VERSION", check=False)
+            result.check_returncode()
+            raw = result.stdout
+        else:
+            file = path / "VERSION"
+            if file.is_symlink() or not file.is_file() or file.stat().st_mode & 0o111:
+                raise ValueError
+            raw = file.read_bytes()
+        version = raw.decode("ascii").removesuffix("\n")
+        if not stable_version(version):
+            raise ValueError
+        return version, raw
+
+    def updated(self, metadata, version):
+        current, raw = metadata
+        if (not stable_version(version.previous) or version.version not in next_versions(version.previous)
+                or version.tag != f"v{version.version}" or current not in (version.previous, version.version)):
+            raise Blocked("VERSION conflicts with the planned reverse-proxy release.")
+        return version.version.encode() + raw[len(current):]
+
+    def apply(self, path, version):
+        metadata = self.metadata(path)
+        updated = self.updated(metadata, version)
+        if metadata[1] != updated:
+            (path / "VERSION").write_bytes(updated)
+
+    def validate(self, path, previous, version):
+        expected = self.updated(self.metadata(path, previous), version)
+        if (self.metadata(path)[1] != expected or local(path, "diff", "--summary", previous)
+                or local(path, "diff", "--name-only", previous) not in ("", "VERSION")):
+            raise ValueError
+
+
+PROXY = Repository.parse("https://bitbucket.org/davo/reverse-proxy")
+PROXY_POLICY = "reverse-proxy-v1"
 SITE_POLICY = "personal-site-v1"
 WS2_POLICY = "ws2-v1"
-BITBUCKET_POLICIES = (SITE_POLICY, WS2_POLICY)
+BITBUCKET_POLICIES = (SITE_POLICY, WS2_POLICY, PROXY_POLICY)
 WS2 = Repository.parse("https://bitbucket.org/davo/ws2")
 WS2_ENVIRONMENTS = ("public-site", "ru1")
 PERSONAL_SITE = Repository.parse("https://bitbucket.org/davo/personal_site")
@@ -222,6 +268,7 @@ DAVO_TOOLS = Repository.parse("https://github.com/inessa13/davo-tools")
 HARN = Repository.parse("https://github.com/inessa13/harn")
 DEFAULTS = {HARN: "harn-v1"}
 POLICIES = {
+    PROXY: {PROXY_POLICY: ProxyPolicy()},
     HARN: {"harn-v1": HarnPolicy()},
     DAVO_TOOLS: {"davo-tools-v1": DavoToolsPolicy()},
     WS2: {WS2_POLICY: Ws2Policy()},
@@ -229,8 +276,16 @@ POLICIES = {
 }
 
 
+def check_proxy(alias, repo, entry):
+    if repo == PROXY or entry.get("release_versioning") == PROXY_POLICY:
+        if alias != "reverse-proxy" or resolve(repo, entry) != PROXY_POLICY:
+            raise Blocked("Restore the reverse-proxy catalog identity and release policy.")
+
+
 def resolve(repo, entry):
     policy = entry.get("release_versioning", DEFAULTS.get(repo))
+    if repo == PROXY and (policy != PROXY_POLICY or entry.get("target_branch") != "master"):
+        raise Blocked("Configure reverse-proxy-v1 on reverse-proxy targeting master.")
     if ((repo in DEFAULTS or "release_versioning" in entry)
             and (not isinstance(policy, str) or policy not in POLICIES.get(repo, {})
                  or (repo == HARN and policy != DEFAULTS[HARN]))):

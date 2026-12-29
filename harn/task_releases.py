@@ -67,6 +67,7 @@ async def adapters(settings, project):
     url = project_url(entry)
     try:
         if url and Repository.parse(url) == repo:
+            versioning.check_proxy(project.alias, repo, entry)
             api = provider_for(repo, settings)
             api.catalog_entry = entry
             return api, Deployments(repo, settings)
@@ -237,8 +238,9 @@ async def proposal(settings, project, *, standalone=False, waiting=False, previe
                     raise Blocked("The prepared release merge lost its version advance.")
                 plan = await asyncio.to_thread(versioning.read_plan, pr.repository, policy, live.master, evidence,
                                                settings=settings)
+                name = {versioning.WS2_POLICY: "ws2", versioning.PROXY_POLICY: "reverse-proxy"}.get(policy, "personal_site")
                 supplement = dict(source=f"ai/release-task-{project.task_id}",
-                                  title=f"Release {'ws2' if policy == versioning.WS2_POLICY else 'personal_site'} {plan['version']}")
+                                  title=f"Release {name} {plan['version']}")
             plan = plan or {"policy": policy}
         action = "retry" if project.candidate else "manual"
         candidate = project.candidate or (live.merge if plan and plan.get("tag") else live.master)
@@ -694,6 +696,11 @@ async def resume(settings, store, row):
         if tagged:
             raise Blocked("A tag release cannot enter deployment.")
         if not row.run_id:
+            if repo == versioning.PROXY:
+                run = await Deployments(repo, settings).recover_proxy(row.candidate, baseline)
+                if run:
+                    await journal.advance(store, row, "DEPLOYING", run=run, settings=settings)
+                    return
             if row.state != "UNKNOWN":
                 await journal.advance(store, row, "UNKNOWN", reason=UNKNOWN, settings=settings)
             return
@@ -844,6 +851,8 @@ async def check(settings, store, row):
 
 
 def auto_plan(data):
+    if data.get("supplement") and data["versioning"]["policy"] == versioning.PROXY_POLICY:
+        raise Blocked("The merged PR kept VERSION. Confirm a separate verified version PR from /details.")
     proven_merge = (data["action"] == "manual"
                    and (data.get("versioning") or {}).get("policy") in versioning.BITBUCKET_POLICIES
                    and data.get("candidate") == data.get("merge") and full_sha(data.get("merge")))

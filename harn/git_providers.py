@@ -542,7 +542,9 @@ class Bitbucket(HostedRepository):
                 return False
             steps = await self._read(f"pipelines/{uid}/steps", params={"pagelen": 100})
             required = {"Check release version"}
-            if self.repository.path == "davo/ws2":
+            if self.repository.path == "davo/reverse-proxy":
+                required.add("Validate Caddy and run shell tests")
+            elif self.repository.path == "davo/ws2":
                 required.add("PostgreSQL and Redis integration tests")
             else:
                 required.update(("Django tests", "Build web and nginx"))

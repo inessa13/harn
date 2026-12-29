@@ -9,6 +9,7 @@ from sqlalchemy.exc import OperationalError
 from . import release_runs
 from .deployments import Deployments, Run
 from .git_urls import Repository
+from .release_versioning import PROXY
 from .interfaces import Failure, ProviderError
 from .revision_labels import label, short
 from .status import checkpoint, retrying
@@ -111,12 +112,23 @@ async def recover_rollbacks(store, settings=None):
 async def check_rollbacks(settings, store):
     async with store.engine.connect() as conn:
         rows = (await conn.exec_driver_sql(
-            "SELECT * FROM rollbacks WHERE state='running' AND chat_id=?", (settings.chat_id,)
+            """SELECT * FROM rollbacks WHERE (state='running' OR
+                (state='unknown' AND run_id IS NULL AND alias='reverse-proxy')) AND chat_id=?""", (settings.chat_id,)
         )).all()
     for row in rows:
         api = Deployments(Repository.parse(row.url), settings)
         try:
-            if row.environment == "staging":
+            if row.state == "unknown":
+                if Repository.parse(row.url) == PROXY:
+                    found = await api.recover_proxy(row.target, {"latest": row.latest_id, "current": row.current_id})
+                    if found:
+                        async with store.engine.begin() as conn:
+                            await conn.exec_driver_sql("""
+                                UPDATE rollbacks SET state='running', run_id=?, run_url=?
+                                WHERE token=? AND state='unknown' AND run_id IS NULL
+                            """, (found.id, found.url, row.token))
+                continue
+            if row.environment == "staging" and Repository.parse(row.url) != PROXY:
                 state = await api.result(row.run_id)
             else:
                 api = api.for_environment(row.environment)
