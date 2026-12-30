@@ -11,6 +11,7 @@ from .artifact_deletion import run_artifact_deletions
 from .cleanup import run_cleanups
 from .config import Settings, settings_error_message
 from .drafting import run_drafting
+from .opening_intake import run as run_opening_intake
 from .preparation import run_preparations
 from .publisher import run_publications
 from .rebases import run_rebases
@@ -45,6 +46,7 @@ async def main() -> None:
             async with asyncio.TaskGroup() as group:
                 track = store.health.track
                 track(group, "Telegram polling", poll_updates, bot, settings, store)
+                track(group, "Opening task intake", run_opening_intake, store, settings)
                 track(group, "Rollback tracking", run_rollbacks, settings, store)
                 track(group, "Rebase tracking", run_rebases, settings, store)
                 track(group, "Release tracking", run_releases, settings, store)

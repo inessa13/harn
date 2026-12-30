@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 
 from harn import status, topic_titles
 from harn.intake import IncomingMessage
-from harn.telegram import deliver_one, edit_title, handle_update
+from harn.telegram import deliver_one, edit_icon, edit_title, handle_update
 from tests.fixtures import GIT_URLS, event
 
 
@@ -39,7 +39,7 @@ async def test_spec_title_and_forum_count_share_one_display_state(store, setting
     for _ in range(5):
         assert await sync_title(bot, store, settings)
     assert [call.kwargs["name"].split("]")[0] for call in bot.edit_forum_topic.await_args_list] == [
-        "[Spec", "[Spec", "[Spec", "[Explore preparation", "[WAITING_APPROVAL",
+        "[Spec", "[Spec", "[Spec", "[ExpP", "[Appr",
     ]
     await update_state(store, 10, "PREPARING")
     assert not await sync_title(bot, store, settings)
@@ -78,7 +78,7 @@ async def test_titles_follow_latest_task_state_and_member_name(settings, store, 
     await handle_update(event(16, None, forum_topic_edited={"name": "Bot rename"}, is_bot=True), settings, store)
     await handle_update(event(14, None, forum_topic_edited={"name": "Older manual edit"}), settings, store)
     assert await sync_title(bot, store, settings)
-    assert bot.edit_forum_topic.await_args.kwargs["name"] == f"[WAITING_APPROVAL] #{task.id} · Checkout follow-up"
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == f"[Appr] #{task.id} · Checkout follow-up"
     assert not await sync_title(bot, store, settings)
 
 
@@ -104,7 +104,71 @@ async def test_existing_title_recovers_from_permission_error(settings, store, bo
     assert not await sync_title(bot, store, settings)
     assert "Topic title synchronization failures" not in await status.forum_status(store.engine, store.health, -42)
     long_title = topic_titles.render("WAITING_APPROVAL", 1, "🌍" * 120)
-    assert long_title.startswith("[WAITING_APPROVAL] #1 · ") and len(long_title.encode("utf-16-le")) <= 256
+    assert long_title.startswith("[Appr] #1 · ") and len(long_title.encode("utf-16-le")) <= 256
+
+
+async def test_icons_retry_independently_and_follow_latest_state(settings, store, open_store, bot, catalog, monkeypatch):
+    clock = SimpleNamespace(now=100)
+    monkeypatch.setattr(topic_titles, "time", lambda: clock.now)
+    bot.get_forum_topic_icon_stickers.return_value = [
+        SimpleNamespace(emoji=emoji, custom_emoji_id=str(index))
+        for index, emoji in enumerate(("⏳", "⚙️", "✅", "❌"), 1)
+    ]
+    await handle_update(event(10, None, forum_topic_created={"name": "Fix", "icon_color": 0,
+                                                            "icon_custom_emoji_id": "99"}), settings, store)
+    await handle_update(event(11, None, forum_topic_created={"name": "General", "icon_color": 0}, thread_id=1),
+                        settings, store)
+    await handle_update(event(12, None, forum_topic_created={"name": "Unregistered", "icon_color": 0}, thread_id=12),
+                        settings, store)
+    await handle_update(event(13), settings, store)
+    bot.edit_forum_topic.side_effect = TelegramForbiddenError(method=EditForumTopic(chat_id=-42, message_thread_id=10),
+                                                            message="Denied")
+    assert await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    assert bot.edit_forum_topic.await_args.kwargs == {"chat_id": -42, "message_thread_id": 10, "icon_custom_emoji_id": "1"}
+    assert not await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    bot.edit_forum_topic.side_effect = None
+    assert await sync_title(bot, store, settings)
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == "[NEW] #1 · Fix"
+    await update_state(store, 10, "FAILED")
+    await update_state(store, 10, "DONE")
+    await store.engine.dispose()
+    store = await open_store()
+    assert await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    assert bot.edit_forum_topic.await_args.kwargs == {"chat_id": -42, "message_thread_id": 10, "icon_custom_emoji_id": "3"}
+    assert not await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    assert await sync_title(bot, store, settings)
+
+
+async def test_upgrade_preserves_legacy_presentation_until_a_state_change(settings, store, open_store, bot, catalog):
+    await handle_update(event(1), settings, store)
+    await update_state(store, 10, "WAITING_APPROVAL")
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("DROP TRIGGER task_topic_presentation")
+        for column in ("icon_state", "icon_next_at", "generation", "title_dirty", "short_label"):
+            await conn.exec_driver_sql(f"ALTER TABLE topic_titles DROP COLUMN {column}")
+        await conn.exec_driver_sql("""
+            UPDATE topic_titles SET applied_state='WAITING_APPROVAL',base_title='Checkout' WHERE thread_id=10
+        """)
+    await store.engine.dispose()
+    store = await open_store()
+    assert not await sync_title(bot, store, settings)
+    assert not await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    assert await topic_titles.sync_one(store.engine, -42, partial(edit_title, bot), task_id=1)
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == "[WAITING_APPROVAL] #1 · Checkout"
+    await handle_update(event(12, None, forum_topic_edited={"name": "[Appr] #1 · Follow-up"}), settings, store)
+    assert await sync_title(bot, store, settings)
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == "[WAITING_APPROVAL] #1 · Follow-up"
+    await update_state(store, 10, "WAITING_CLARIFICATION")
+    assert await sync_title(bot, store, settings)
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == "[Clar] #1 · Follow-up"
+    bot.get_forum_topic_icon_stickers.return_value = []
+    assert await topic_titles.sync_icon(store.engine, -42, partial(edit_icon, bot, store))
+    await update_state(store, 10, "FAILED")
+    assert await sync_title(bot, store, settings)
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == "[Fail] #1 · Follow-up"
+    assert "WAITING_APPROVAL" in topic_titles.TITLE_STATES
+    labels = list(topic_titles.TITLE_STATES.values())
+    assert len(set(labels)) == len(labels) and all(3 <= len(label) <= 5 for label in labels)
 
 
 async def test_general_status_counts_only_forum_tasks(settings, store, bot, catalog, monkeypatch):

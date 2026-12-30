@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_en
 from . import (
     artifact_runs, automation, draft_runs, finalization_runs, publication_runs, rebase_runs, release_controls,
     release_progress, release_runs, rollback_runs, session_usage, spec_recordings, spec_repair_runs, start_modes,
-    task_topics, topic_prompts, topic_titles, verification_runs,
+    opening_intake, task_topics, topic_prompts, topic_titles, verification_runs,
 )
 from .config import DEFAULT_DRAFT_MODEL, Settings
 from .display_state import display
@@ -115,7 +115,9 @@ class Store:
         self.engine = engine
         self.release_edit_lock = asyncio.Lock()
         self.history_watches = {}
+        self.forum_icons = {}
         self.history_watch_tasks = set()
+        self.history_load_tasks = set()
         self.history_watch_workers = {}
         self.health = LoopHealth()
 
@@ -168,6 +170,7 @@ class Store:
                 """)
                 await draft_runs.migrate(conn, legacy_model)
                 await topic_titles.migrate(conn)
+                await opening_intake.migrate(conn)
                 await spec_recordings.migrate(conn)
                 await verification_runs.migrate(conn)
                 await publication_runs.migrate(conn)
@@ -299,7 +302,7 @@ class Store:
         return cls(engine)
 
     async def register(
-        self, message: IncomingMessage, description: str, projects: dict[str, str]
+        self, message: IncomingMessage, description: str, projects: dict[str, str], notice: str = ""
     ) -> int | None:
         async with self.engine.begin() as conn:
             await conn.exec_driver_sql("BEGIN IMMEDIATE")
@@ -309,33 +312,29 @@ class Store:
             )
             if row := existing.first():
                 return row.task_id
+            await self.save_topic_update(conn, message)
+            if (await conn.exec_driver_sql("SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?",
+                                           (message.chat_id, message.thread_id))).scalar():
+                return None
+            return await self.finish_registration(conn, message, description, projects, notice)
 
-            await conn.exec_driver_sql(
-                """
-                INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects, created_at,
-                                   start_mode, start_token)
-                VALUES (?, ?, ?, 'NEW', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?)
-                ON CONFLICT(chat_id, thread_id) DO NOTHING
-            """,
-                (
-                    message.chat_id,
-                    message.thread_id,
-                    message.user_id,
-                    description,
-                    json.dumps(projects, ensure_ascii=False),
-                    start_modes.CHOICE,
-                    uuid4().hex,
-                ),
-            )
-            task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
-            task_id = task.id
-            choosing = task.start_mode == start_modes.CHOICE
-            reply = f"Task #{task_id} registered."
-            if choosing:
-                reply += " How would you like to start?"
-            await self.save_topic_update(conn, message, reply, task_id=task_id,
-                                         markup=start_modes.keyboard(task.start_token) if choosing else None)
-            return task_id
+    async def finish_registration(self, conn, message, description, projects, notice):
+        inserted = await conn.exec_driver_sql("""
+            INSERT INTO tasks (chat_id, thread_id, user_id, state, description, projects, created_at,
+                               start_mode, start_token)
+            VALUES (?, ?, ?, 'NEW', ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?, ?)
+            ON CONFLICT(chat_id, thread_id) DO NOTHING
+        """, (message.chat_id, message.thread_id, message.user_id, description,
+              json.dumps(projects, ensure_ascii=False), start_modes.CHOICE, uuid4().hex))
+        task = await start_modes.task_in_topic(conn, message.chat_id, message.thread_id)
+        choosing = task.start_mode == start_modes.CHOICE
+        reply = f"Task #{task.id} registered." + (notice if inserted.rowcount else "")
+        if choosing:
+            reply += " How would you like to start?"
+        await conn.exec_driver_sql("""
+            UPDATE processed_updates SET task_id=?,reply=?,next_attempt_at=0,markup=? WHERE update_id=?
+        """, (task.id, reply, start_modes.keyboard(task.start_token) if choosing else None, message.update_id))
+        return task.id
 
     async def select_start(self, message: IncomingMessage, token: str, choice: str,
                            settings: Settings, source_id: int) -> bool:
@@ -701,7 +700,8 @@ class Store:
                 if task.state == start_modes.LEAVING:
                     await self.save_topic_update(conn, message, "The conversation is ending. Wait for the start choices.")
                 elif task.start_mode == start_modes.CHOICE:
-                    await self.save_topic_update(conn, message, start_modes.CHOOSE, task_id=task.id,
+                    await self.save_topic_update(conn, message, f"Task #{task.id} is already registered. {start_modes.CHOOSE}",
+                                                 task_id=task.id,
                                                  markup=start_modes.keyboard(task.start_token))
                 elif (message.text.strip() and not await artifact_runs.job_state(conn, task.id)
                       and await self.save_topic_update(conn, message, task_id=task.id)):
@@ -1258,6 +1258,8 @@ class Store:
             """, (message.chat_id, message.thread_id))
             enabled = (await conn.exec_driver_sql("SELECT notes FROM topic_modes WHERE chat_id=? AND thread_id=?",
                                                   (message.chat_id, message.thread_id))).scalar_one()
+            if enabled:
+                await opening_intake.discard(conn, message.chat_id, message.thread_id)
             await conn.exec_driver_sql("UPDATE processed_updates SET reply=?,next_attempt_at=0 WHERE update_id=?",
                                        ("Notes mode is on." if enabled else "Task mode is on.", message.update_id))
 

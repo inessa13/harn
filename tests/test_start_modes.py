@@ -68,7 +68,8 @@ async def test_registration_chooser_is_durable_and_selection_is_atomic(settings,
 @pytest.mark.parametrize("mode", ["Explore", "Ask"])
 async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_meta, mode, settings, store, open_store, bot, projects, tmp_path):
     del projects["api"]["verification_image"], projects["api"]["verification_command"]
-    await handle_update(event(1), settings, store)
+    await handle_update(event(1, "all: Sample request"), settings, store)
+    projects["later"] = {"url": "https://github.com/example/later"}
     await deliver_all(bot, store)
     initial = buttons(bot)
     await pick(bot, store, settings, 2, initial[mode])
@@ -81,7 +82,7 @@ async def test_read_only_conversation_exits_and_drafts_on_the_same_thread(draft_
     assert first.stage == {"Explore": start_modes.EXPLORE, "Ask": start_modes.ASK}[mode]
     assert first.resume_thread is None and first.input == "Sample request" and first.revision is None
     mounts = {mount["Target"]: mount["ReadOnly"] for mount in worker_mounts(settings, first)}
-    assert mounts == {"/task/.codex": False, "/task/repos/api": True}
+    assert mounts == {"/task/.codex": False, "/task/repos/api": True, "/task/repos/ui": True}
     command = codex_command(first)
     assert "Do not edit files" in command[-1]
     assert 'model_providers.harn.http_headers.X-Harn-Task-Id="1"' in command

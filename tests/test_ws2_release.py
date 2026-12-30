@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 from dataclasses import replace
@@ -257,13 +258,19 @@ async def test_picker_through_telegram(store, settings, tmp_path, monkeypatch, b
 async def test_environment_buttons(store, settings, monkeypatch, bot, command):
     from harn.telegram import handle_update
     from tests.fixtures import release_event
-    from tests.test_releases import edited, reply
+    from tests.test_releases import button_named, edited, reply, wait_for_navigation
 
     catalog = {"ws2": ENTRY}
     monkeypatch.setattr("harn.telegram.load_catalog", lambda *args: catalog)
     monkeypatch.setattr(releases, "load_catalog", lambda *a, **kw: catalog)
 
+    started, resume = asyncio.Event(), asyncio.Event()
+    navigation = False
+
     async def history(self, **kwargs):
+        if navigation and command == "rel":
+            started.set()
+            await resume.wait()
         return [release(2, A), release(1, B if self.environment == "ru1" else C)]
 
     monkeypatch.setattr(Deployments, "history", history)
@@ -271,7 +278,16 @@ async def test_environment_buttons(store, settings, monkeypatch, bot, command):
     text, rows = await reply(bot, store)
     assert "Select environment" in text
     button = next(b for row in rows for b in row if b.text == "ru1")
+    navigation = True
     await handle_update(release_event(2, button.callback_data, rows, topic=10), settings, store, bot)
+    if command == "rel":
+        await asyncio.wait_for(started.wait(), 3)
+        loading = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+        assert button_named(loading, "⏳").callback_data == button.callback_data
+        assert button_named(loading, "ru1") and button_named(loading, "Cancel")
+        bot.edit_message_text.assert_not_awaited()
+        resume.set()
+    await wait_for_navigation(store)
     text, controls = edited(bot) if command == "rel" else await reply(bot, store)
     assert "ru1" in text and B[:7] in text and C[:7] not in text
     assert all(len(b.callback_data.encode()) <= 64 for row in controls for b in row)

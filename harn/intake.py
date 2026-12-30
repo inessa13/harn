@@ -64,9 +64,21 @@ class TaskRequest:
             raise InvalidRequest("Enter a project alias before the description and after each comma.", log_reason="empty project alias")
         if not description.strip():
             raise InvalidRequest("Add a task description after a colon or on the next line.", log_reason="missing task description")
+        if len(aliases) > 1 and any(alias.casefold() == "all" for alias in aliases):
+            raise InvalidRequest("The 'all' selector must stand alone.", log_reason="mixed all selector")
         return cls(tuple(dict.fromkeys(aliases)), description)
 
     def projects(self, catalog: dict[str, dict]) -> dict[str, str]:
+        return self.selection(catalog)[0]
+
+    def selection(self, catalog: dict[str, dict]) -> tuple[dict[str, str], str]:
+        if len(self.aliases) == 1 and self.aliases[0].casefold() == "all":
+            selected = {key: url for key, entry in catalog.items() if (url := project_url(entry)) is not None}
+            skipped = sorted(catalog.keys() - selected.keys())
+            notice = f" Skipped projects without usable URLs: {', '.join(skipped)}." if skipped else ""
+            if not selected:
+                raise InvalidRequest("The catalog has no usable projects." + notice, log_reason="empty all selection")
+            return selected, notice
         keys_by_alias: dict[str, list[str]] = {}
         for key in catalog:
             keys_by_alias.setdefault(key.casefold(), []).append(key)
@@ -90,4 +102,12 @@ class TaskRequest:
             if url is None:
                 raise InvalidRequest(f"Project '{alias}' has no URL.", log_reason="project has no URL")
             selected[key] = url
-        return selected
+        return selected, ""
+
+
+def title_header(title: str, catalog: dict[str, dict] | None) -> bool:
+    header, colon, description = title.partition(":")
+    if not colon or not description.strip() or title.splitlines() != [title]:
+        return False
+    aliases = [alias.strip().casefold() for alias in header.split(",")]
+    return "all" in aliases or (catalog is not None and set(aliases) <= {key.casefold() for key in catalog})

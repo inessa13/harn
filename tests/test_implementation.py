@@ -13,6 +13,7 @@ from harn.commands import task_details
 from harn.draft_runs import DraftQueue
 from harn.drafting import checked_heads, codex_command, process_run, worker_mounts
 from harn.inspect_checkouts import inspect_checkout
+from harn.intake import IncomingMessage
 from harn.recording import record_one
 from harn.spec_recordings import RecordingQueue
 from harn.storage import ProjectBase
@@ -84,12 +85,15 @@ async def test_legacy_retry_and_shared_slot(store, settings, db_path, open_store
             ("SPEC_DRAFTING", "completed"), ("IMPLEMENTING", "reserved"), ("SPEC_DRAFTING", "queued")]
 
 
-async def projects(store, settings, tmp_path):
+async def projects(store, settings, tmp_path, *, use_saved=False):
     settings.workspace_root = tmp_path / "workspaces"
     root = task_directory(settings.workspace_root, 3)
     ensure_scaffold(root, 3)
-    with sqlite3.connect(settings.database_path) as db:
-        db.execute("UPDATE tasks SET projects = ? WHERE id=3", (json.dumps(GIT_URLS),))
+    if not use_saved:
+        with sqlite3.connect(settings.database_path) as db:
+            db.execute("UPDATE tasks SET projects = ? WHERE id=3", (json.dumps(GIT_URLS),))
+    else:
+        assert (await store.task(-42, TOPIC)).projects == GIT_URLS
     for alias, url in GIT_URLS.items():
         path = root / "repos" / alias
         path.mkdir()
@@ -136,13 +140,22 @@ async def complete(queue, runtime, run, result):
 
 
 @pytest.mark.parametrize("changed", [(), ("api",), ("api", "ui")])
-async def test_handoff(changed, settings, store, db_path, tmp_path, open_store):
+async def test_handoff(changed, settings, store, db_path, tmp_path, open_store, catalog):
+    catalog.return_value = {alias: {"url": url} for alias, url in GIT_URLS.items()}
+    for topic in (5, 6):
+        await store.register(IncomingMessage(topic, -42, topic, 7, ""), "Unrelated", GIT_URLS)
+    await handle_update(event(7, "all: Update the reports", thread_id=TOPIC), settings, store)
+    assert (await store.task(-42, TOPIC)).projects == GIT_URLS
+    catalog.return_value = dict(catalog.return_value, later={"url": "https://github.com/example/later"})
+    assert await DraftQueue(store.engine, settings).next_run(int(time()), 60) is None
     thread, job = await recorded_task(store, settings, db_path)
-    root = await projects(store, settings, tmp_path)
+    root = await projects(store, settings, tmp_path, use_saved=True)
     runtime = runtime_for(settings, root)
     queue = DraftQueue(store.engine, settings)
     run = await launch(queue, runtime)
     assert run.resume_thread is None and run.initialized
+    assert {mount["Target"]: mount["ReadOnly"] for mount in worker_mounts(settings, run)
+            if "/repos/" in mount["Target"]} == {"/task/repos/api": False, "/task/repos/ui": False}
     assert "python -m unittest" in codex_command(run)[-1]
     assert "Implementation is running" in task_details(await store.task(-42, TOPIC))
     for alias in changed:

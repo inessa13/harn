@@ -176,12 +176,12 @@ async def test_polling_retries_uncommitted_update(settings, store, bot, intake_l
     register = store.register
     fail_once = True
 
-    async def write(message, description, projects):
+    async def write(message, description, projects, notice):
         nonlocal fail_once
         if message.update_id == 25 and fail_once:
             fail_once = False
             raise OperationalError("write", None, Exception("Test failure"))
-        return await register(message, description, projects)
+        return await register(message, description, projects, notice)
 
     with (
         patch.object(store, "register", side_effect=write),
