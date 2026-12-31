@@ -30,7 +30,7 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from sqlalchemy.exc import OperationalError
 
 from .release_versioning import tag_completion
-from . import (artifact_runs, ci_recovery, decline, release_controls, release_progress, release_runs, releases, session_usage, spec_repair_runs,
+from . import (artifact_runs, ci_recovery, decline, opening_intake, release_controls, release_progress, release_runs, releases, session_usage, spec_repair_runs,
                start_modes, status, task_releases, task_topics, topic_titles)
 from .artifact_deletion import runtime_blocker
 from .catalog import CatalogUnavailable, load_catalog
@@ -331,8 +331,13 @@ async def handle_release_click(client, settings, store, incoming, query):
         await client.answer_callback_query(query.id)
     except TelegramAPIError:
         log.info("Could not acknowledge release click for update %s", incoming.update_id)
+    if click is release_controls.HISTORY_BUSY:
+        return True
     _, action, key, *_ = query.data.split(":")
-    if action in ("p", "r", "t"):
+    if action == "p":
+        releases.start_navigation(client, settings, store, incoming, click, query.data)
+        return True
+    if action in ("r", "t"):
         click = await releases.reconcile_watch(client, store, click)
         if not click:
             return True
@@ -345,7 +350,7 @@ async def handle_release_click(client, settings, store, incoming, query):
             await store.queue_reply(incoming, response)
         else:
             await release_controls.edit(client, store, incoming.chat_id, message.message_id)
-    elif action in ("p", "t", "w", "q"):
+    elif action in ("t", "w", "q"):
         response = await releases.history_click(client, settings, store, incoming, click, query.data)
         if response:
             await store.queue_reply(incoming, response)
@@ -546,24 +551,36 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
             await handle_command(incoming, settings, store, bot or update.bot, message.message_id)
             return
         reply_to = message.reply_to_message.message_id if message.reply_to_message else None
-        if await store.route_topic_text(incoming, message.message_id, reply_to):
+        catalog = None
+        if not incoming.text.strip():
             return
-        if not has_repos_header(incoming.text) and await store.task(incoming.chat_id, incoming.thread_id):
-            await store.queue_reply(incoming, CHAT_HINT)
+        handled, empty_topic, title = await opening_intake.collect(store, incoming, message.message_id)
+        if handled:
             return
+        if empty_topic:
+            if title and ":" in title:
+                catalog = await asyncio.to_thread(load_catalog, settings)
+                handled, _, _ = await opening_intake.collect(store, incoming, message.message_id, catalog=catalog)
+                if handled:
+                    return
+        else:
+            if await store.route_topic_text(incoming, message.message_id, reply_to):
+                return
+            if not has_repos_header(incoming.text):
+                await store.queue_reply(incoming, CHAT_HINT)
+                return
         request = TaskRequest.parse(incoming.text)
-        catalog = await asyncio.to_thread(load_catalog, settings)
-        projects = request.projects(catalog)
+        if catalog is None:
+            catalog = await asyncio.to_thread(load_catalog, settings)
+        projects, notice = request.selection(catalog)
     except InvalidRequest as exc:
         await store.queue_reply(incoming, str(exc))
         log.info("Request rejected update_id=%s — %s", incoming.update_id, exc.log_reason)
     except CatalogUnavailable:
         log.warning("Project catalog unavailable update_id=%s", incoming.update_id)
-        await store.queue_reply(
-            incoming, "The project catalog is temporarily unavailable. Please try again later."
-        )
+        await store.queue_reply(incoming, opening_intake.CATALOG_ERROR)
     else:
-        task_id = await store.register(incoming, request.description, projects)
+        task_id = await store.register(incoming, request.description, projects, notice)
         if task_id is None:
             log.info("Skipped message update_id=%s — update already processed", incoming.update_id)
         else:
@@ -742,7 +759,49 @@ async def edit_title(bot: Bot, chat_id: int, thread_id: int, name: str) -> int |
 
 
 async def run_title_sync(bot: Bot, store: Store, settings: Settings) -> None:
-    lock_path = settings.database_path.with_suffix(".titles.lock")
+    async with asyncio.TaskGroup() as group:
+        group.create_task(run_topic_sync(settings, ".titles.lock", partial(sync_titles, bot, store, settings.chat_id)))
+        group.create_task(run_topic_sync(settings, ".icons.lock", partial(
+            topic_titles.sync_icon, store.engine, settings.chat_id, partial(edit_icon, bot, store))))
+
+
+async def sync_titles(bot, store, chat_id):
+    edit = partial(edit_title, bot)
+    refreshed = await topic_titles.refresh_status(store, chat_id, edit)
+    changed = await topic_titles.sync_one(store.engine, chat_id, edit)
+    return changed or refreshed
+
+
+async def edit_icon(bot, store, chat_id, thread_id, group):
+    try:
+        if not store.forum_icons:
+            stickers = await bot.get_forum_topic_icon_stickers()
+            store.forum_icons = {sticker.emoji.replace("\ufe0f", ""): sticker.custom_emoji_id
+                                 for sticker in stickers if sticker.emoji and sticker.custom_emoji_id}
+        if not store.forum_icons:
+            return 30
+        icons = store.forum_icons
+        choices = [next((icons[emoji] for emoji in preferred if emoji in icons), None)
+                   for preferred in topic_titles.ICON_CHOICES]
+        available = sorted(set(icons.values()) - set(choices)) or sorted(set(icons.values()))
+        for index, choice in enumerate(choices):
+            if choice is None:
+                choices[index] = available[0]
+                available = available[1:] or sorted(set(icons.values()))
+        await bot.edit_forum_topic(chat_id=chat_id, message_thread_id=thread_id, icon_custom_emoji_id=choices[group])
+    except TelegramAPIError as exc:
+        message = exc.message.lower().replace("_", " ")
+        if isinstance(exc, TelegramBadRequest) and any(reason in message for reason in
+                                                       ("topic not modified", "topic is not modified")):
+            return 0
+        store.forum_icons = {}
+        log.warning("Topic %s icon edit will retry after %s", thread_id, type(exc).__name__)
+        return max(1, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 30
+    return 0
+
+
+async def run_topic_sync(settings, suffix, sync):
+    lock_path = settings.database_path.with_suffix(suffix)
     with lock_path.open("a") as lock:
         while True:
             try:
@@ -752,13 +811,11 @@ async def run_title_sync(bot: Bot, store: Store, settings: Settings) -> None:
                 await asyncio.sleep(1)
         while True:
             try:
-                edit = partial(edit_title, bot)
-                refreshed = await topic_titles.refresh_status(store, settings.chat_id, edit)
-                changed = await topic_titles.sync_one(store.engine, settings.chat_id, edit)
+                changed = await sync()
                 status.checkpoint()
-                if not changed and not refreshed:
+                if not changed:
                     await asyncio.sleep(1)
             except OperationalError:
                 status.retrying(3)
-                log.warning("SQLite temporarily unavailable for topic title synchronization")
+                log.warning("SQLite temporarily unavailable for topic presentation synchronization")
                 await asyncio.sleep(3)

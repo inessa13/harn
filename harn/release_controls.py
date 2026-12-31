@@ -7,7 +7,10 @@ from uuid import uuid4
 from aiogram.exceptions import (
     TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter,
 )
-from aiogram.types import InlineKeyboardMarkup
+from aiogram.types import InlineKeyboardMarkup, Message
+
+
+HISTORY_BUSY = object()
 
 
 async def migrate(conn):
@@ -37,6 +40,8 @@ async def migrate(conn):
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_text TEXT")
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_render TEXT")
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_unavailable INTEGER NOT NULL DEFAULT 0")
+    if "loading_control" not in columns:
+        await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN loading_control TEXT")
 
 
 def callbacks(markup):
@@ -106,17 +111,26 @@ async def claim(store, msg, source, data):
                 if action in ("h", "r", "w") or any((d or "").startswith("rel:h:") for d in callbacks(markup)):
                     return None
                 await bind(conn, chat, thread, mid, markup)
-                return (await conn.exec_driver_sql("""
+                saved = (await conn.exec_driver_sql("""
                     SELECT * FROM release_messages WHERE chat_id=? AND message_id=?
                 """, (chat, mid))).first()
             if action != "h":
+                if saved.loading_control:
+                    return HISTORY_BUSY if action == "p" else None
                 if history_control(markup) != history_control(saved.markup):
                     return None
+                if action == "p":
+                    if not await store.save_topic_update(conn, msg):
+                        return None
+                    return (await conn.exec_driver_sql("""
+                        UPDATE release_messages SET loading_control=?,revision=revision+1,edit_at=COALESCE(edit_at,0)
+                        WHERE chat_id=? AND message_id=? RETURNING *
+                    """, (data, chat, mid))).first()
                 return saved
             if not await store.save_topic_update(conn, msg):
                 return None
             await conn.exec_driver_sql("""
-                UPDATE release_messages SET close_update=?,edit_at=COALESCE(edit_at,0),revision=revision+1
+                UPDATE release_messages SET close_update=?,loading_control=NULL,edit_at=COALESCE(edit_at,0),revision=revision+1
                 WHERE chat_id=? AND message_id=?
             """, (msg.update_id, chat, mid))
             return saved
@@ -215,11 +229,18 @@ async def refuse(conn, click, reason, stage=None):
 
 
 async def recover(store):
+    from .releases import watch_keyboard
+
     # A committed attempt or preview always clears pending in its own transaction.
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         for click in (await conn.exec_driver_sql("SELECT * FROM release_clicks WHERE pending=1")).all():
             await refuse(conn, click, "The bot restarted before completing this request.")
+        for row in (await conn.exec_driver_sql("SELECT * FROM release_messages WHERE loading_control IS NOT NULL")).all():
+            await conn.exec_driver_sql("""
+                UPDATE release_messages SET loading_control=NULL,revision=revision+1,edit_at=COALESCE(edit_at,0),markup=?
+                WHERE chat_id=? AND message_id=?
+            """, (watch_keyboard(row.markup, False), row.chat_id, row.message_id))
 
 
 async def dismiss(bot, target):
@@ -228,6 +249,36 @@ async def dismiss(bot, target):
     except (TelegramBadRequest, TelegramForbiddenError) as exc:
         if "message to delete not found" not in exc.message.lower():
             await bot.edit_message_text(**target, text="Release list closed.", reply_markup=None)
+
+
+def loading_keyboard(rows, selected, icon=None):
+    decorated = []
+    for row in rows:
+        buttons = []
+        for button in row:
+            if button.get("callback_data") == selected:
+                if icon:
+                    button = dict(button, icon_custom_emoji_id=icon)
+                else:
+                    buttons.append({"text": "⏳", "callback_data": selected})
+            buttons.append(button)
+        decorated.append(buttons)
+    return InlineKeyboardMarkup(inline_keyboard=decorated)
+
+
+async def show_loading(bot, target, rows, selected, icon):
+    if icon:
+        try:
+            result = await bot.edit_message_reply_markup(**target, reply_markup=loading_keyboard(rows, selected, icon))
+        except TelegramBadRequest:
+            pass
+        else:
+            if not isinstance(result, Message) or (result.reply_markup and any(
+                button.callback_data == selected and button.icon_custom_emoji_id == icon
+                for row in result.reply_markup.inline_keyboard for button in row
+            )):
+                return
+    await bot.edit_message_reply_markup(**target, reply_markup=loading_keyboard(rows, selected))
 
 
 async def edit(bot, store, chat=None, mid=None):
@@ -255,7 +306,10 @@ async def edit(bot, store, chat=None, mid=None):
                         for line in json.loads(row.markup)["inline_keyboard"]]
                 rows = [line for line in rows if line]
                 keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
-                if row.history_text is not None:
+                if row.loading_control:
+                    icon = store.forum_icons.get("⏳") or store.forum_icons.get("⌛")
+                    await show_loading(bot, target, rows, row.loading_control, icon)
+                elif row.history_text is not None:
                     await bot.edit_message_text(**target, text=row.history_text, reply_markup=keyboard)
                 else:
                     await bot.edit_message_reply_markup(**target, reply_markup=keyboard)
@@ -273,7 +327,8 @@ async def edit(bot, store, chat=None, mid=None):
         async with store.engine.begin() as conn:
             result = await conn.exec_driver_sql("""
                 UPDATE release_messages SET edit_at=?,restore_update=CASE WHEN ? IS NOT NULL THEN restore_update END,
-                    history_unavailable=CASE WHEN history_text IS NOT NULL AND ? THEN 1 ELSE history_unavailable END,
+                    history_unavailable=CASE WHEN history_text IS NOT NULL AND loading_control IS NULL AND ?
+                                             THEN 1 ELSE history_unavailable END,
                     restore_markup=CASE WHEN ? IS NOT NULL THEN restore_markup END
                 WHERE chat_id=? AND message_id=? AND revision=?
             """, (retry, retry, error, retry, row.chat_id, row.message_id, row.revision))

@@ -24,7 +24,9 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
 | `/auto` | Registered task's original topic | Toggle automation for this task only. `/details` shows whether it is on. |
 
-**Previous** and **Next** edit the original history message. Each new `/rel <project> [page]` opens a separate view with **Watch: Off**. Turn Watch on to check the displayed page every 10 seconds, subject to backoff. The bot edits that message only when the results change. Watch follows paging and stops on toggle-off, **Cancel**, loss of access or restart. It never starts a release or rollback.
+**Previous**, **Next**, and the environment buttons on `/rel` load into the original message. A loading icon appears on or next to the selected button without changing its label. The previous page or environment picker stays visible until the load succeeds. Additional navigation taps in that view are ignored while loading, but **Cancel** still closes it. Failure, timeout or restart removes the loading icon and restores the controls.
+
+Each new `/rel <project> [page]` opens a separate view with **Watch: Off**. Turn Watch on to check the displayed page every 10 seconds, subject to backoff. The bot edits that message only when the results change. Watch follows paging and stops on toggle-off, **Cancel**, loss of access or restart. It never starts a release or rollback.
 
 On `/rel harn` or `/rel harn 2`, select **Rollback** when offered to reveal eligible targets on that page. Choosing a target opens a separate confirmation. **Cancel** stops Watch and closes just that view, without affecting other views or rollback prompts. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback. Links and URL buttons in bot messages remain usable without Telegram link previews.
 
@@ -32,7 +34,9 @@ Before confirming a rollback, review the project, environment and target. Only t
 
 ## Start a task
 
-To register a task, send a project alias and description in its empty dedicated topic. Find valid aliases with `/repos`.
+To register a task, use an empty dedicated topic in task mode. Find valid aliases with `/repos`. Name the topic `api, web: Fix checkout` (substitute your aliases), then send the opening details. After three quiet seconds, harn registers one task using the title description followed by the messages in order. Allowlisted members can contribute ordinary or forwarded text. Commands, non-text messages, and messages sent on behalf of chats do not extend the window. Turning on `/notes` discards any pending opening batch.
+
+If the bot has not seen a title with a recognized alias header, send the aliases and description in a single message instead:
 
 ```text
 api: Verify the API response
@@ -41,6 +45,8 @@ api: Verify the API response
 You can also put comma-separated aliases on the first line and start the description on the next. The case-insensitive `repos:` prefix is optional for registration and can still be used to check a registration in an existing task topic.
 
 Registration matches aliases without regard to case, keeps the spelling from `projects.toml`, and selects repeated aliases only once. If several catalog keys match, even an exact spelling is ambiguous. Ask a catalog maintainer to rename the conflicting keys so they no longer match case-insensitively, or choose a different alias.
+
+Use the standalone selector `all` in either form (for example, `all: Coordinate checkout fixes`). Harn saves the usable projects from the catalog at registration and names aliases it skipped. Later additions do not enlarge the task. Explore and Ask can read its prepared checkouts; approved implementation can write them under the normal review and verification rules.
 
 The task stays in `NEW` until an allowlisted member selects one of two buttons:
 
@@ -75,7 +81,7 @@ The report counts requests without a task separately. Only General includes thei
 
 ## Read task titles and forum status
 
-After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. Queued draft preparation, draft preparation, drafting and recording share the title and status label `Spec`; waiting for clarification or approval remains separate. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed.
+After registration, harn prefixes the dedicated topic title with a short state label and task number, for example `[Appr] #14 · Fix checkout`. Draft preparation, drafting and recording share `Spec`; clarification uses `Clar` and failures use `Fail`. The full state wording in `/status` and `/details` is unchanged. The bot keeps the latest member-authored title as the suffix, or uses `Task` if unknown. With permission to manage topics, it sets the icon at registration and replaces it on state changes. Existing topics adopt the new labels and icons at their next state change. An unavailable icon or a failed edit does not stop the task. General and unregistered topics are never renamed or given managed icons.
 
 In General, `/status` counts in-progress tasks, including tasks awaiting a start choice, clarification or approval. The breakdown includes `EXPLORE`, `PRE_DRAFT_ASK` and `LEAVING_CONVERSATION`. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
 
@@ -347,6 +353,13 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
    ```
 
 4. Restart the process with the same database. With Compose, run `docker compose restart harn`. Send the same message in the same topic and confirm that the reply contains the original ID. Repeat the query from step 3 and verify that the task still has one row.
+5. In a new task-mode topic titled `all: Verify catalog-wide intake`, send two opening texts less than three seconds apart, one forwarded from a different allowlisted member. Check that registration follows three seconds of silence, that `/details` shows one task with the text in order, and that any skipped aliases appear in its confirmation. Turn `/notes` on during collection in another test topic and verify that nothing registers.
+
+## Verify release history navigation
+
+1. Open two history views for a project with more than five releases. On the first, tap **Next** and check that its label stays unchanged beside a loading icon. Tap it again or tap **Previous** during a slow load; only one page change should occur, and the other view should not change.
+2. Repeat with `/rel ws2` and an environment button. Simulate a provider failure or restart while loading and verify that the environment picker or last page retains its controls without the icon. Retry from the same message.
+3. Enable **Watch** on one history, start a slow navigation, and tap **Cancel** before it returns. Verify that neither a late provider result nor Watch restores the dismissed message and that the other view still works.
 
 ## Verify the upgrade in the test forum
 
@@ -356,5 +369,6 @@ Check that both registrations and base SHAs match step 1. Once the task reaches 
 4. From an allowlisted ordinary account, send `/clearchat` in that disposable topic and confirm the prompt. Check that the result replaces the confirmation text, then send `/status` to verify the original ID and state.
 5. From a personal account outside the allowlist, send `/help` and confirm the bot stays silent.
 6. Send `/model` in General and select a model. Check that the same message confirms the selected model ID and no longer has buttons. Send `/model` again in General to reopen the picker, and in a dedicated topic to check that it shows the choice without buttons.
+7. Check that an existing task's title and icon do not change at upgrade. Rename its suffix and advance it to a new state; verify the short label, member suffix and replacement icon. Confirm that General and unregistered topics remain unchanged.
 
 After each Explore, Ask, drafting or implementation turn, the task topic receives the occupied context-window percentage when reliable measurements are available, or an explicit unavailable notice.

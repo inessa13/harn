@@ -10,6 +10,7 @@ from secrets import token_hex
 
 from aiogram.types import InlineKeyboardButton as Button
 from aiogram.types import InlineKeyboardMarkup
+from sqlalchemy.exc import OperationalError
 
 from . import rebases, release_controls, release_progress, release_versioning, rollback_runs
 from .catalog import CatalogUnavailable, load_catalog, project_url
@@ -314,7 +315,7 @@ async def current_view(conn, chat_id, message_id):
 
 async def update_view(conn, row, text, markup, rendered):
     await conn.exec_driver_sql("""
-        UPDATE release_messages SET history_text=?,markup=?,history_render=?,revision=revision+1,
+        UPDATE release_messages SET history_text=?,markup=?,history_render=?,revision=revision+1,loading_control=NULL,
             edit_at=CASE WHEN edit_at>0 THEN edit_at ELSE 0 END WHERE chat_id=? AND message_id=?
     """, (text, markup, rendered, row.chat_id, row.message_id))
 
@@ -337,7 +338,7 @@ def stop_watch(store, chat, mid):
 
 async def stop_watches(store):
     store.history_watches.clear()
-    tasks = list(store.history_watch_tasks)
+    tasks = list(store.history_watch_tasks | store.history_load_tasks)
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -351,7 +352,7 @@ async def reconcile_watch(bot, store, source):
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
         row = await current_view(conn, *coordinates)
-        if not row or row.revision != source.revision or coordinates in store.history_watches:
+        if not row or row.loading_control or row.revision != source.revision or coordinates in store.history_watches:
             return None
         await update_view(conn, row, row.history_text, watch_keyboard(row.markup, False), row.history_render)
         row = await current_view(conn, *coordinates)
@@ -359,30 +360,88 @@ async def reconcile_watch(bot, store, source):
     return row
 
 
+NAVIGATION_TIMEOUT = 30
+
+
+def start_navigation(bot, settings, store, message, source, data):
+    task = asyncio.create_task(navigate(bot, settings, store, message, source, data))
+    store.history_load_tasks.add(task)
+    task.add_done_callback(store.history_load_tasks.discard)
+
+
+async def navigate(bot, settings, store, message, source, data):
+    coordinates = source.chat_id, source.message_id
+    _, _, key, *args = data.split(":")
+    error = None
+    try:
+        async with asyncio.timeout(NAVIGATION_TIMEOUT):
+            await release_controls.edit(bot, store, *coordinates)
+            async with store.engine.connect() as conn:
+                row = await current_view(conn, *coordinates)
+                if not row or row.revision != source.revision:
+                    return
+            if not args or not re.fullmatch(r"[1-9][0-9]{0,6}", args[0]):
+                raise ValueError
+            number = int(args[0])
+            project = await history_project(settings, store, message, key)
+            if not project:
+                error = RESTRICTED
+            else:
+                text, rendered_markup = await history_page(settings, store, message, *project, number)
+    except CatalogUnavailable:
+        error = "The project catalog is temporarily unavailable."
+    except (ProviderError, Blocked) as exc:
+        error = str(exc)
+    except ValueError:
+        error = UNCONFIGURED
+    except TimeoutError:
+        error = "Release history took too long to load. Try again."
+    except Exception:
+        log.exception("Project history navigation failed")
+        error = "Release history could not be loaded. Try again."
+    while True:
+        try:
+            if error is not None:
+                changed = await finish_navigation(store, message, source, data, error=error)
+            else:
+                changed = await finish_navigation(store, message, source, data, page=(key, number, text, rendered_markup))
+            break
+        except OperationalError:
+            log.warning("SQLite temporarily unavailable while completing history navigation")
+            await asyncio.sleep(1)
+    if changed:
+        await release_controls.edit(bot, store, *coordinates)
+
+
+async def finish_navigation(store, message, source, data, *, error=None, page=None):
+    coordinates = source.chat_id, source.message_id
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        row = await current_view(conn, *coordinates)
+        if not row or row.revision != source.revision or row.loading_control != data:
+            return False
+        if error is not None:
+            if error == RESTRICTED:
+                stop_watch(store, *coordinates)
+            markup = watch_keyboard(row.markup, coordinates in store.history_watches)
+            await update_view(conn, row, row.history_text, markup, row.history_render)
+            await conn.exec_driver_sql("UPDATE processed_updates SET reply=?,next_attempt_at=0 WHERE update_id=?",
+                                       (error, message.update_id))
+        else:
+            key, number, text, rendered_markup = page
+            cancel = next((value for value in release_controls.callbacks(row.markup)
+                           if (value or "").startswith("rel:h:")), None)
+            markup = history_keyboard(rendered_markup, key, number, watching=coordinates in store.history_watches,
+                                      cancel=cancel)
+            await update_view(conn, row, text, markup, release_controls.history_render(text, markup))
+    return True
+
+
 async def history_click(bot, settings, store, message, source, data):
     _, action, key, *args = data.split(":")
     coordinates = (source.chat_id, source.message_id)
     try:
-        if action == "p" and args and re.fullmatch(r"[1-9][0-9]{0,6}", args[0]):
-            number = int(args[0])
-            project = await history_project(settings, store, message, key)
-            if not project:
-                stop_watch(store, *coordinates)
-                return RESTRICTED
-            text, rendered_markup = await history_page(settings, store, message, *project, number)
-            async with store.engine.begin() as conn:
-                await conn.exec_driver_sql("BEGIN IMMEDIATE")
-                row = await current_view(conn, *coordinates)
-                if not row or data not in release_controls.callbacks(row.markup):
-                    return None
-                if not await store.save_topic_update(conn, message):
-                    return None
-                cancel = next((value for value in release_controls.callbacks(row.markup)
-                               if (value or "").startswith("rel:h:")), None)
-                markup = history_keyboard(rendered_markup, key, number, watching=coordinates in store.history_watches,
-                                          cancel=cancel)
-                await update_view(conn, row, text, markup, release_controls.history_render(text, markup))
-        elif action == "w" and len(args) == 3:
+        if action == "w" and len(args) == 3:
             enabling = args[1] == "0" and coordinates not in store.history_watches
             if enabling and not await history_project(settings, store, message, key):
                 return RESTRICTED
@@ -390,7 +449,7 @@ async def history_click(bot, settings, store, message, source, data):
             async with store.engine.begin() as conn:
                 await conn.exec_driver_sql("BEGIN IMMEDIATE")
                 row = await current_view(conn, *coordinates)
-                if not row or data not in release_controls.callbacks(row.markup):
+                if not row or row.loading_control or row.revision != source.revision or data not in release_controls.callbacks(row.markup):
                     return None
                 if not await store.save_topic_update(conn, message):
                     return None
@@ -450,7 +509,7 @@ async def watch(bot, settings, store, message, coordinates, session, previous=No
             control = release_controls.history_control(row.markup) if row else None
             if not control:
                 break
-            if row.edit_at is not None:
+            if row.edit_at is not None or row.loading_control:
                 continue
             _, _, key, number, _, view = control.split(":")
             try:

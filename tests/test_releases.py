@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
-from harn import releases
+from harn import release_controls, releases
 from harn.deployments import Deployments, Release, Run
 from harn.git_urls import Host
 from harn.git_providers import GitHub
@@ -83,6 +83,7 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     assert [button.text for button in rows[0]] == ["Rollback", "Next"]
     assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
     await handle_update(release_event(3, rows[0][1].callback_data, rows, topic=10), settings, store, bot)
+    await wait_for_navigation(store)
     text, page = edited(bot)
     assert "Page 2" in text and [button.text for button in page[0]] == ["Rollback", "Previous", "Next"]
     await handle_update(release_event(4, page[0][0].callback_data, page, topic=10), settings, store, bot)
@@ -221,6 +222,7 @@ async def test_scope_before_api(settings, store, bot, api, catalog):
     for n, data in enumerate((f"rel:p:{key}:2", f"rel:t:{key}:{B}"), 43):
         legacy = [[dict(text="Old action", callback_data=data)]]
         await handle_update(release_event(n, data, legacy, message_id=n, topic=10), settings, store, bot)
+        await wait_for_navigation(store)
         assert "registered" in (await reply(bot, store))[0]
     catalog.return_value = {"api": {"url": "https://github.com/other/app"}, "ui": CATALOG["ui"]}
     await handle_update(event(45, "/rel"), settings, store, bot)
@@ -328,6 +330,7 @@ async def test_tag_pages_and_policy_change_stop_rollback(settings, store, bot, a
     assert [row[0].text for row in buttons[-2:]] == ["Next", "Watch: Off"]
     assert all(b.text != "Rollback" for row in buttons for b in row)
     await handle_update(release_event(604, buttons[-2][0].callback_data, buttons, topic=10, message_id=803), settings, store, bot)
+    await wait_for_navigation(store)
     text, second = edited(bot, 803)
     assert "Page 2" in text and "Latest" not in text and "v1.3.0" in text
     assert [row[0].text for row in second[-2:]] == ["Previous", "Watch: Off"]
@@ -365,9 +368,123 @@ async def watch_ticks(store, monkeypatch):
     await releases.stop_watches(store)
 
 
-async def history_action(bot, settings, store, update, keyboard, name, **where):
+async def wait_for_navigation(store):
+    await asyncio.wait_for(asyncio.gather(*store.history_load_tasks), 3)
+
+
+async def history_action(bot, settings, store, update, keyboard, name, *, wait=True, **where):
     data = button_named(keyboard, name).callback_data
     await handle_update(release_event(update, data, keyboard, **{"topic": 10, **where}), settings, store, bot)
+    if wait and data.startswith("rel:p:"):
+        await wait_for_navigation(store)
+
+
+@pytest.mark.parametrize("outcome", ["success", "provider failure", "timeout", "restart", "cancel"])
+async def test_navigation_loading_lifecycle(outcome, settings, store, open_store, bot, api, monkeypatch):
+    entries = api.history.return_value + [release(index, C) for index in range(5, 15)]
+    api.history.return_value = entries
+    await handle_update(event(1, "/rel api 2"), settings, store, bot)
+    before, first = await reply(bot, store)
+    assert "Page 2" in before
+    bot.send_message.return_value = event(802).message
+    await handle_update(event(2, "/rel api 2"), settings, store, bot)
+    _, second = await reply(bot, store)
+
+    started, resume = asyncio.Event(), asyncio.Event()
+    api.history.reset_mock()
+
+    async def load(**kwargs):
+        if kwargs["limit"] == 6:
+            started.set()
+            await resume.wait()
+            if outcome == "provider failure":
+                raise ProviderError(Host.GITHUB, "deployments", Failure.DENIED, 403)
+            if outcome == "timeout":
+                raise TimeoutError
+        return entries
+
+    api.history.side_effect = load
+    await history_action(bot, settings, store, 3, first, "Previous", wait=False)
+    await asyncio.wait_for(started.wait(), 3)
+    edit = bot.edit_message_reply_markup.await_args.kwargs
+    loading = edit["reply_markup"].inline_keyboard
+    assert edit["message_id"] == 800
+    assert button_named(loading, "⏳").callback_data == button_named(loading, "Previous").callback_data
+    bot.edit_message_text.assert_not_awaited()
+
+    await history_action(bot, settings, store, 4, loading, "⏳", wait=False)
+    await history_action(bot, settings, store, 5, first, "Next", wait=False)
+    assert api.history.await_count == 1
+    assert bot.answer_callback_query.await_args.kwargs == {} and bot.answer_callback_query.await_args.args == ("5",)
+
+    await history_action(bot, settings, store, 6, second, "Next", message_id=802, wait=False)
+    async with asyncio.timeout(3):
+        while not bot.edit_message_text.await_count:
+            await asyncio.sleep(0.01)
+    assert "Page 3" in edited(bot, 802)[0]
+    assert api.history.await_count == 2
+
+    if outcome == "cancel":
+        await history_action(bot, settings, store, 7, loading, "Cancel")
+        bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=800)
+    if outcome == "restart":
+        restarted = await open_store()
+        await release_controls.recover(restarted)
+        assert await release_controls.edit(bot, restarted, -42, 800)
+    resume.set()
+    await wait_for_navigation(store)
+    if outcome == "cancel":
+        assert "Page 3" in edited(bot, 802)[0]
+        return
+    current, controls = edited(bot)
+    assert all(button.text != "⏳" for row in controls for button in row)
+    if outcome == "success":
+        assert "Page 1" in current
+        return
+    assert current == before
+    if outcome != "restart":
+        text, _ = await reply(bot, store)
+        assert ("too long" if outcome == "timeout" else "access denied") in text
+    api.history.side_effect = None
+    await history_action(bot, settings, store, 8, controls, "Previous")
+    assert "Page 1" in edited(bot)[0]
+
+
+async def test_navigation_tries_custom_icon_then_uses_icon_only_fallback(settings, store, bot, api):
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import EditMessageReplyMarkup
+
+    api.history.return_value += [release(index, C) for index in range(5, 9)]
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    store.forum_icons = {"⏳": "123"}
+    method = EditMessageReplyMarkup(chat_id=-42, message_id=800)
+    bot.edit_message_reply_markup.side_effect = [TelegramBadRequest(method=method, message="Invalid custom emoji"), None]
+    await history_action(bot, settings, store, 2, keyboard, "Next")
+    custom, fallback = [call.kwargs["reply_markup"].inline_keyboard for call in bot.edit_message_reply_markup.await_args_list]
+    assert button_named(custom, "Next").icon_custom_emoji_id == "123"
+    assert button_named(fallback, "⏳").callback_data == button_named(fallback, "Next").callback_data
+    assert "Page 2" in edited(bot)[0]
+
+
+async def test_navigation_enforces_a_deadline(settings, store, bot, api, monkeypatch):
+    api.history.return_value += [release(index, C) for index in range(5, 9)]
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    before, keyboard = await reply(bot, store)
+    monkeypatch.setattr(releases, "NAVIGATION_TIMEOUT", 0.2)
+    cancelled = asyncio.Event()
+
+    async def hang(**kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    api.history.side_effect = hang
+    await history_action(bot, settings, store, 2, keyboard, "Next")
+    assert cancelled.is_set()
+    assert edited(bot)[0] == before
+    assert "took too long" in (await reply(bot, store))[0]
 
 
 async def test_watch_updates_only_its_page_and_backs_off(settings, store, bot, api, watch_ticks):
