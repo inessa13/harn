@@ -247,7 +247,9 @@ async def test_rebase_and_release_use_snapshot(settings, store, tmp_path, monkey
         text = progress.render(details=True)
         assert "✅ Verification image · Cached" in text and "Run tests · 00:04" in text
     else:
-        assert progress is None
+        assert progress.headline == "pending" and not progress.admitted
+        async with store.engine.connect() as conn:
+            assert not (await conn.exec_driver_sql("SELECT 1 FROM release_tracks WHERE token=?", (token,))).first()
 
 
 @pytest.mark.asyncio

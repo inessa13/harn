@@ -1,4 +1,5 @@
 import re
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 from . import start_modes
@@ -17,6 +18,7 @@ COMMANDS = [
     Command(command="help", description="List available commands"),
     Command(command="repos", description="List repository names, URLs and branches"),
     Command(command="status", description="Show task and release progress or orchestrator status in General"),
+    Command(command="actions", description="Show task status with available actions and links"),
     Command(command="details", description="Show task details, release timings, checks and recovery actions"),
     Command(command="retry", description="Retry preparation, exploration, drafting, recording, implementation, verification or publication"),
     Command(command="model", description="Show the forum model or choose it in General"),
@@ -118,10 +120,23 @@ def task_progress(task: Task) -> list[str]:
     return lines
 
 
+def utc_timestamp(value: datetime | str | None) -> str:
+    if not value:
+        return "unknown"
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return "unknown"
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def task_details(task: Task) -> str:
     fields = [
         f"Task #{task.id} · {display(task.state, task.start_mode)}",
-        f"Created: {task.created_at or 'unknown'}",
+        f"Created: {utc_timestamp(task.created_at)}",
         f"Automation: {'on' if task.auto_enabled else 'off'}",
         f"Repositories: {', '.join(task.projects)}",
         f"Description:\n{task.description}",

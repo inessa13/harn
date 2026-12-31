@@ -5,7 +5,7 @@ from time import time
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import status, task_topics
+from . import release_progress, status, task_topics
 from .display_state import display_sql
 
 
@@ -19,6 +19,8 @@ TITLE_STATES = {
     "WAITING_APPROVAL": "Appr", "IMPLEMENTING": "Impl", "VERIFYING": "Verif",
     "PUBLISHING": "Publ", "IMPLEMENTED": "Ready", "MERGED": "Merge", "RELEASED": "Rel",
     "CLEANING_UP": "Clean", "DONE": "DONE", "DECLINED": "Decl", "FAILED": "Fail",
+    **{f"release:{stage}": label for stage, (label, _) in release_progress.HEADLINES.items()
+       if stage not in {"pending", "complete", "cleanup"}},
 }
 MANAGED_PREFIX = "|".join(map(re.escape, TITLE_STATES.values()))
 WAITING = {"NEW", "WAITING_CLARIFICATION", "WAITING_APPROVAL", "PRE_DRAFT_ASK"}
@@ -98,25 +100,37 @@ async def sync_one(engine: AsyncEngine, chat_id: int,
     """A targeted check also probes a title already applied in this task state."""
     async with engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
-        row = (await conn.exec_driver_sql(f"""
-            SELECT t.id, t.thread_id, {display_sql('t.state', 'task.start_mode')} AS display_state,
+        rows = (await conn.exec_driver_sql(f"""
+            SELECT t.id, t.thread_id, t.state, {display_sql('t.state', 'task.start_mode')} AS display_state,
                    p.base_title, p.applied_state, p.short_label, coalesce(p.generation,0) AS generation,
-                   coalesce(p.message_id, 0) AS message_id
+                   p.title_dirty, coalesce(p.message_id, 0) AS message_id
             FROM task_topics t JOIN tasks task ON task.id=t.id
             LEFT JOIN topic_titles p ON p.chat_id=t.chat_id AND p.thread_id=t.thread_id
             WHERE t.chat_id=? AND t.thread_id>1 AND NOT t.missing
-              AND ((? IS NULL AND (p.applied_state IS NOT display_state OR p.title_dirty) AND coalesce(p.next_attempt_at, 0)<=?)
+              AND ((? IS NULL AND (p.applied_state IS NOT display_state OR p.title_dirty
+                                   OR t.state IN ('IMPLEMENTED','RELEASED','CLEANING_UP'))
+                    AND coalesce(p.next_attempt_at, 0)<=?)
                    OR (t.id=? AND NOT t.complete))
-            ORDER BY coalesce(p.next_attempt_at, 0), t.id LIMIT 1
-        """, (chat_id, task_id, int(time()), task_id))).one_or_none()
-        if row is None:
+            ORDER BY coalesce(p.next_attempt_at, 0), t.id
+        """, (chat_id, task_id, int(time()), task_id))).all()
+        for row in rows:
+            state = row.display_state
+            if row.state in {"IMPLEMENTED", "RELEASED", "CLEANING_UP"}:
+                progress = await release_progress.load(conn, row.id)
+                if progress and progress.headline == "cleanup":
+                    state = "CLEANING_UP"
+                elif progress and progress.headline not in {"complete", "pending"}:
+                    state = f"release:{progress.headline}"
+            if task_id is not None or row.title_dirty or row.applied_state != state:
+                break
+        else:
             return False
         await conn.exec_driver_sql("""
             INSERT OR IGNORE INTO topic_titles(chat_id, thread_id) VALUES (?, ?)
         """, (chat_id, row.thread_id))
 
-    legacy = not row.short_label and row.applied_state == row.display_state
-    delay = await edit_title(chat_id, row.thread_id, render(row.display_state, row.id, row.base_title, legacy=legacy))
+    legacy = not row.short_label and row.applied_state == state
+    delay = await edit_title(chat_id, row.thread_id, render(state, row.id, row.base_title, legacy=legacy))
     async with engine.begin() as conn:
         if delay is None:
             await task_topics.mark_missing(conn, chat_id, row.thread_id)
@@ -126,7 +140,7 @@ async def sync_one(engine: AsyncEngine, chat_id: int,
                     title_dirty=?,short_label=?
                 WHERE chat_id=? AND thread_id=? AND message_id=? AND generation=?
                   AND NOT EXISTS (SELECT 1 FROM missing_topics WHERE chat_id=? AND thread_id=?)
-            """, (None if delay else row.display_state, bool(delay), int(time()) + delay if delay else 0, int(time()),
+            """, (None if delay else state, bool(delay), int(time()) + delay if delay else 0, int(time()),
                   bool(delay), not legacy, chat_id, row.thread_id, row.message_id, row.generation, chat_id, row.thread_id))
     return True
 

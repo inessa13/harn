@@ -239,7 +239,7 @@ async def proxy_scenario(store, settings, tmp_path, monkeypatch, open_store, bot
     text, markup = await releases.propose(store, actor, alias, PROXY, history, "", settings)
     assert "Confirm rollback" in text
     token = json.loads(markup)["inline_keyboard"][0][0]["callback_data"].split(":")[-1]
-    await releases.decide(settings, store, actor, token, True)
+    await releases.decide(settings, store, actor, token)
     await store.engine.dispose()
     store = await open_store()
     await rollback_runs.check_rollbacks(settings, store)

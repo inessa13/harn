@@ -92,9 +92,12 @@ class LoopHealth:
 
 
 async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
+    from . import release_progress
+
     issues = []
     try:
         async with engine.connect() as conn:
+            await conn.exec_driver_sql("BEGIN")
             rows = (await conn.exec_driver_sql("""
                 SELECT t.id, t.state, task.start_mode, t.missing, t.complete, coalesce(p.failed,0) AS title_failed,
                        CASE WHEN t.state='FAILED' AND json_valid(t.latest_failure)
@@ -102,6 +105,12 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
                 FROM task_topics t JOIN tasks task ON task.id=t.id LEFT JOIN topic_titles p ON p.chat_id=t.chat_id AND p.thread_id=t.thread_id
                 WHERE t.chat_id=? ORDER BY t.id
             """, (chat_id,))).all()
+            stages = Counter()
+            for row in rows:
+                if row.state in {"IMPLEMENTED", "RELEASED", "CLEANING_UP"} and not row.missing and not row.complete:
+                    progress = await release_progress.load(conn, row.id)
+                    if progress:
+                        stages[release_progress.HEADLINES[progress.headline][1]] += 1
     except OperationalError:
         lines = ["In-progress tasks: unavailable"]
         issues.append("Task and topic-title problem data unavailable")
@@ -109,9 +118,10 @@ async def forum_status(engine, health: LoopHealth, chat_id: int) -> str:
     else:
         available = True
         active = Counter(display(row.state, row.start_mode) for row in rows if row.state in ACTIVE_STATES)
-        lines = [f"In-progress tasks: {sum(active.values())}"]
+        lines = [f"In-progress tasks: {sum(active.values()) + sum(stages.values())}"]
         states = dict.fromkeys(("NEW", "Spec", *PREPARATION.values(), *ACTIVE_STATES))
         lines.extend(f"{state}: {active[state]}" for state in states if state in active)
+        lines.extend(f"{stage}: {count}" for stage, count in sorted(stages.items()))
         failed = Counter()
         lost = []
         title_failures = 0

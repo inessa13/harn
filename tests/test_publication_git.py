@@ -220,6 +220,9 @@ async def test_mixed_repair_and_publication(settings, store, tmp_path, db_path, 
     assert posts == ["api", "ui"] and (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
     while await deliver_one(bot, store):
         pass
-    result = bot.send_message.await_args.kwargs["text"]
-    assert "Task #3 · IMPLEMENTED" in result and result.count("passed (exit 0)") == 2
+    result = next(call.kwargs["text"] for call in bot.send_message.await_args_list
+                  if call.kwargs["text"].startswith("Task #3 · IMPLEMENTED"))
+    assert result.count("passed (exit 0)") == 2
     assert "github.com/example/api/pull/5" in result and "bitbucket.org/example/ui/pull-requests/5" in result
+    progress = bot.send_message.await_args.kwargs["text"]
+    assert "Awaiting release" in progress and "Release progress: 0/2" in progress

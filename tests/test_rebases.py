@@ -114,6 +114,7 @@ async def setup(store, settings, tmp_path, monkeypatch, alias="api", conflict=Tr
             (row.head, row.head, alias),
         )
         db.execute("UPDATE publication_events SET next_attempt_at=NULL")
+        db.execute("DELETE FROM release_progress WHERE task_id=?", (task_id,))
         db.execute("UPDATE draft_events SET next_attempt_at=NULL")
         db.execute("UPDATE processed_updates SET next_attempt_at=NULL")
         db.execute("UPDATE preparation_events SET next_attempt_at=NULL")

@@ -1,6 +1,7 @@
 """Project release timelines and the task's editable Telegram message."""
 
 import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from time import time
 
@@ -12,6 +13,7 @@ from .revision_labels import short
 
 TICK = 15
 STAGES = {
+    "plan": ("Check release inputs", "Checking release inputs"),
     "fix": ("Fix with Codex", "Fixing CI with Codex"),
     "retry": ("Retry failed jobs", "Retrying failed jobs"),
     "prepare": ("Prepare version", "Preparing version"),
@@ -28,6 +30,17 @@ STAGES = {
     "pending": ("Awaiting release", "Awaiting release"),
     "done": ("Released", "Released"),
 }
+HEADLINES = {
+    "plan": ("Plan", "Checking release inputs"), "fix": ("FixCI", "CI repair"),
+    "retry": ("Retry", "Retrying failed jobs"), "prepare": ("Vers", "Preparing version"),
+    "rebase": ("Rebas", "Rebasing changes"), "wait": ("VWait", "Waiting for verification"),
+    "image": ("Image", "Building verification image"), "test": ("Test", "Running tests"),
+    "push": ("Push", "Updating pull request"), "ci": ("ChkCI", "Waiting for CI"),
+    "merge": ("MrgPR", "Merging into master"), "tag": ("Tag", "Waiting for release tag"),
+    "deploy": ("Depl", "Deploying"), "parallel": ("Rlses", "Releasing"),
+    "action": ("Act", "Action required"), "cleanup": ("Clean", "Cleaning up"),
+    "complete": ("DONE", "Done"), "pending": ("Ready", "Awaiting release"),
+}
 
 
 def duration(seconds):
@@ -38,12 +51,20 @@ def duration(seconds):
 
 async def migrate(conn):
     await conn.exec_driver_sql("""
+        CREATE TABLE IF NOT EXISTS automatic_release_preflights (
+            task_id INTEGER NOT NULL REFERENCES tasks(id), alias TEXT NOT NULL, started INTEGER NOT NULL,
+            PRIMARY KEY(task_id,alias)
+        )
+    """)
+    await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS release_progress (
             task_id INTEGER PRIMARY KEY REFERENCES tasks(id), message_id INTEGER,
             generation INTEGER NOT NULL DEFAULT 1, next_attempt_at INTEGER DEFAULT 0,
-            retry_at INTEGER NOT NULL DEFAULT 0, last_render TEXT
+            retry_at INTEGER NOT NULL DEFAULT 0, last_render TEXT, published_here INTEGER NOT NULL DEFAULT 0
         )
     """)
+    if "published_here" not in {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_progress)")}:
+        await conn.exec_driver_sql("ALTER TABLE release_progress ADD COLUMN published_here INTEGER NOT NULL DEFAULT 0")
     await conn.exec_driver_sql("""
         CREATE TABLE IF NOT EXISTS release_tracks (
             token TEXT PRIMARY KEY REFERENCES release_previews(token),
@@ -53,6 +74,9 @@ async def migrate(conn):
         )
     """)
     await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS tracked_projects ON release_tracks(task_id,alias)")
+    interrupted = await conn.exec_driver_sql("DELETE FROM automatic_release_preflights RETURNING task_id")
+    for task_id in set(interrupted.scalars()):
+        await end_preflight(conn, task_id)
     # Recover every project in a partially released task, including already
     # confirmed siblings. Historical outcomes alone must not queue a message.
     for row in await conn.exec_driver_sql("""
@@ -93,9 +117,7 @@ def stage(row, data):
     if row.phase == "PREPARING":
         if not data.get("current"):
             return "rebase"
-        if data.get("versioning"):
-            return "prepare"
-        return "wait" if data.get("external_head") else "push"
+        return "wait" if data.get("external_head") else "plan"
     if row.phase in ("ANSWERED", "RESOLVING", "RESOLVED"):
         return "rebase"
     if row.phase in ("VERIFIED", "PUSHING", "CREATING_PR"):
@@ -145,10 +167,45 @@ async def refresh(conn, token, *, preparing=False, recover=False):
         await conn.exec_driver_sql("""
             UPDATE release_tracks SET stage=?,since=?,durations=? WHERE token=?
         """, (current, now, json.dumps(times), token))
+    await schedule(conn, row.task_id)
+
+
+async def schedule(conn, task_id, *, published=False):
     await conn.exec_driver_sql("""
-        INSERT INTO release_progress(task_id) VALUES(?)
-        ON CONFLICT(task_id) DO UPDATE SET generation=generation+1, next_attempt_at=0
-    """, (row.task_id,))
+        INSERT INTO release_progress(task_id,published_here) VALUES(?,?)
+        ON CONFLICT(task_id) DO UPDATE SET generation=generation+1, next_attempt_at=0,
+            published_here=max(published_here,excluded.published_here)
+    """, (task_id, published))
+
+
+async def end_preflight(conn, task_id):
+    await conn.exec_driver_sql("""
+        UPDATE release_progress AS p SET generation=generation+1,next_attempt_at=CASE
+            WHEN NOT published_here AND message_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM release_tracks WHERE task_id=p.task_id)
+                 AND NOT EXISTS (SELECT 1 FROM release_clicks WHERE task_id=p.task_id AND pending AND started IS NOT NULL)
+                 AND NOT EXISTS (SELECT 1 FROM automatic_release_preflights WHERE task_id=p.task_id)
+                 AND NOT EXISTS (SELECT 1 FROM release_events WHERE task_id=p.task_id AND event_key LIKE 'auto-blocked:%')
+            THEN NULL ELSE 0 END WHERE task_id=?
+    """, (task_id,))
+
+
+@asynccontextmanager
+async def automatic_preflight(store, task_id, alias):
+    async with store.engine.begin() as conn:
+        started = await conn.exec_driver_sql("""
+            INSERT OR IGNORE INTO automatic_release_preflights(task_id,alias,started) VALUES(?,?,?)
+        """, (task_id, alias, int(time())))
+        if started.rowcount:
+            await schedule(conn, task_id)
+    try:
+        yield bool(started.rowcount)
+    finally:
+        if started.rowcount:
+            async with store.engine.begin() as conn:
+                await conn.exec_driver_sql("DELETE FROM automatic_release_preflights WHERE task_id=? AND alias=?",
+                                           (task_id, alias))
+                await end_preflight(conn, task_id)
 
 
 @dataclass
@@ -169,6 +226,8 @@ class Project:
     announce_plan: bool = False
     original_url: str | None = None
     environments: str = ""
+    queued: bool = False
+    preflight: bool = False
 
     @property
     def active(self):
@@ -188,6 +247,8 @@ class Project:
             return "⬜ Awaiting release · Open /details"
         if self.stage == "deploy" and self.environments:
             return self.environments
+        if self.queued:
+            return f"⬜ CI repair requested · {duration(self.elapsed)}"
         return f"🔄 {STAGES[self.stage][1]} · {duration(self.elapsed)}"
 
     def buttons(self, multi):
@@ -213,6 +274,8 @@ def checklist(row, data, project):
     if row.test_seconds is not None:
         times["test"] = row.test_seconds
     steps = []
+    if row.stage == "plan" or "plan" in times:
+        steps.append("plan")
     recovery = data["action"] in ("ci_fix", "ci_retry")
     if data["action"] == "ci_retry":
         steps.extend(("retry", "ci"))
@@ -249,7 +312,7 @@ def checklist(row, data, project):
         if key == "image" and row.cache == "HIT":
             lines.append("✅ Verification image · Cached")
         elif key == row.stage:
-            lines.append(f"🔄 {text} · {duration(project.elapsed)}")
+            lines.append(project.summary if project.queued else f"🔄 {text} · {duration(project.elapsed)}")
         elif row.phase == "WAITING" and key in ("rebase", "fix"):
             lines.append(f"⏸ {text} · Answer the question in this topic")
         elif key in times:
@@ -275,6 +338,10 @@ class Progress:
         return any(p.active for p in self.projects)
 
     @property
+    def admitted(self):
+        return any(p.active and not p.preflight for p in self.projects)
+
+    @property
     def count(self):
         return f"Release progress: {sum(p.stage == 'done' for p in self.projects)}/{len(self.projects)}"
 
@@ -288,17 +355,25 @@ class Progress:
             return "Open /details to release remaining projects."
         return "No action required."
 
-    def status(self, enabled):
-        state = "Releasing"
+    @property
+    def headline(self):
         if self.cleanup == "complete":
-            state = "Done"
-        elif self.cleanup == "blocked" or any(p.stage == "action" for p in self.projects):
-            state = "Action required"
-        elif all(p.stage == "done" for p in self.projects):
-            state = "Cleaning up"
-        elif not self.active:
-            state = "Awaiting release"
-        lines = [f"Task #{self.task_id} · {state}", f"Automation: {'ON' if enabled else 'OFF'}"]
+            return "complete"
+        if self.cleanup == "blocked" or any(p.stage == "action" for p in self.projects):
+            return "action"
+        if self.cleanup or all(p.stage == "done" for p in self.projects):
+            return "cleanup"
+        stages = {p.stage for p in self.projects if p.active}
+        if len(stages) == 1:
+            return next(iter(stages))
+        return "parallel" if stages else "pending"
+
+    @property
+    def heading(self):
+        return f"Task #{self.task_id} · {HEADLINES[self.headline][1]}"
+
+    def status(self, enabled):
+        lines = [self.heading, f"Automation: {'ON' if enabled else 'OFF'}"]
         for p in self.projects:
             lines.extend(("", p.title, p.summary))
         return "\n".join([*lines, "", self.count, self.action])
@@ -309,6 +384,7 @@ class Progress:
     def render(self, *, details=False):
         mode = "Automatic release" if any(p.automatic for p in self.projects) else "Release"
         lines = [f"🚀 Task #{self.task_id} · {mode}", "", self.count, f"Elapsed: {duration(self.elapsed)}"]
+        lines.insert(1, HEADLINES[self.headline][1])
         multi = len(self.projects) > 1
         for p in self.projects:
             title = f"{p.alias} · {p.previous} → {p.version}" if p.previous else p.title
@@ -320,7 +396,7 @@ class Progress:
                 lines.extend(("", "📦 " + (p.title if multi and not details else title)))
             if p.steps and (details or not multi):
                 lines.extend(("", p.steps))
-            if (multi or not p.active) and not (details and p.stage == "deploy" and p.environments):
+            if (multi or not p.active or not p.steps) and not (details and p.stage == "deploy" and p.environments):
                 lines.append(p.summary)
             if details and p.sha:
                 lines.append(f"Current commit: {short(p.sha)}")
@@ -332,21 +408,41 @@ async def load(conn, task_id, now=None):
     now = int(time()) if now is None else now
     rows = (await conn.exec_driver_sql(f"""
         WITH evidence AS ({EVIDENCE} WHERE p.task_id=?)
-        SELECT pub.alias AS name,pub.repository,pub.pr_url,b.verification_image,
+        SELECT pub.alias AS name,pub.repository,pub.pr_url,b.verification_image,task.state AS task_state,
                t.stage,t.since,t.durations,t.plan_sent,e.*
-        FROM publications pub LEFT JOIN project_bases b ON b.task_id=pub.task_id AND b.alias=pub.alias
+        FROM publications pub JOIN tasks task ON task.id=pub.task_id
+        JOIN publication_batches batch ON batch.task_id=task.id AND batch.state='done'
+        LEFT JOIN project_bases b ON b.task_id=pub.task_id AND b.alias=pub.alias
         LEFT JOIN release_tracks t ON t.rowid=(SELECT MAX(rowid) FROM release_tracks
             WHERE task_id=pub.task_id AND alias=pub.alias)
         LEFT JOIN evidence e ON e.token=t.token
-        WHERE pub.task_id=? ORDER BY pub.rowid
+        WHERE pub.task_id=? AND pub.phase='confirmed' ORDER BY pub.rowid
     """, (task_id, task_id))).all()
-    if not any(r.stage for r in rows):
-        return None
+    preflight = dict((await conn.exec_driver_sql("""
+        SELECT alias,min(started) FROM (
+            SELECT alias,started FROM release_clicks WHERE task_id=? AND pending AND started IS NOT NULL
+            UNION ALL SELECT alias,started FROM automatic_release_preflights WHERE task_id=?
+        ) GROUP BY alias
+    """, (task_id, task_id))).all())
+    blockers = {row.event_key.removeprefix(f"auto-blocked:{task_id}:"): row.reply.split("\n", 1)[-1]
+                for row in await conn.exec_driver_sql("""
+                    SELECT event_key,reply FROM release_events WHERE task_id=? AND event_key LIKE 'auto-blocked:%'
+                """, (task_id,))}
+    if not any(r.stage for r in rows) and not preflight and not blockers:
+        if not rows or rows[0].task_state != "IMPLEMENTED":
+            return None
     projects = []
     for row in rows:
         p = Project(row.name, row.repository, row.pr_url)
         projects.append(p)
+        if row.name in preflight and row.stage in (None, "action", "pending"):
+            p.stage = "plan"
+            p.preflight = True
+            p.elapsed = now - preflight[row.name]
+            continue
         if not row.stage:
+            if row.name in blockers:
+                p.stage, p.reason = "action", blockers[row.name]
             continue
         data = json.loads(row.snapshot)
         plan = data.get("versioning") or {}
@@ -357,6 +453,7 @@ async def load(conn, task_id, now=None):
         elif data.get("original_pr"):
             p.original_url = data["original_pr"]["url"]
         p.stage = row.stage
+        p.queued = p.stage == "fix" and row.phase == "PREPARING"
         p.version = plan.get("version")
         p.previous = plan.get("previous")
         p.tag = plan.get("tag")
@@ -384,8 +481,13 @@ async def load(conn, task_id, now=None):
                     WHEN min(state='done') AND sum(step='workspace') THEN 'complete' ELSE 'pending' END
         FROM finalization_steps WHERE task_id=? HAVING count(*)>0
     """, (task_id,))).scalar_one_or_none()
-    end = now if any(p.active for p in projects) else max(r.since for r in rows if r.stage)
-    return Progress(task_id, projects, end - started, cleanup)
+    if rows and rows[0].task_state == "DONE":
+        cleanup = "complete"
+    elif rows and rows[0].task_state == "CLEANING_UP" and not cleanup:
+        cleanup = "pending"
+    end = now if any(p.active for p in projects) else max((r.since for r in rows if r.stage), default=now)
+    starts = [*preflight.values(), *([started] if started is not None else [])]
+    return Progress(task_id, projects, end - min(starts, default=end), cleanup)
 
 
 async def operations(store, message):
@@ -395,33 +497,40 @@ async def operations(store, message):
         task_id = (await conn.exec_driver_sql(
             "SELECT id FROM tasks WHERE chat_id=? AND thread_id=?",
             (message.chat_id, message.thread_id))).scalar_one_or_none()
+        if message.thread_id != 1 and task_id is None:
+            return {}
         rows = await conn.exec_driver_sql("""
-            SELECT t.id,r.alias FROM task_topics t JOIN release_tracks r ON r.task_id=t.id
-            JOIN service_claims c ON c.owner=r.token
-            WHERE t.chat_id=? AND t.state='IMPLEMENTED' AND NOT t.missing AND (? IS NULL OR t.id=?)
-            ORDER BY t.id
+            SELECT t.id FROM task_topics t
+            WHERE t.chat_id=? AND NOT t.missing AND
+                ((? IS NULL AND t.state IN ('IMPLEMENTED','RELEASED','CLEANING_UP')) OR
+                 (t.id=? AND t.state IN ('IMPLEMENTED','RELEASED','CLEANING_UP','DONE')))
+            ORDER BY t.id DESC
         """, (message.chat_id, task_id, task_id))
         result = {}
-        owners = {}
+        active = set()
         for row in rows:
-            owners.setdefault(row.id, set()).add(row.alias)
-        for owner, aliases in owners.items():
-            progress = await load(conn, owner)
+            progress = await load(conn, row.id)
             if not progress:
                 continue
             for p in progress.projects:
-                if p.alias not in aliases or p.stage in ("done", "pending"):
+                if (task_id is None and p.stage in ("done", "pending")
+                        and progress.headline not in ("action", "cleanup")):
                     continue
                 key = (p.alias, Repository.parse(p.repository))
+                if key in result and (not p.active or key in active):
+                    continue
+                if p.active:
+                    active.add(key)
                 version = f" · v{p.version}" if p.version else ""
-                result[key] = f"Task #{owner}{version}\n   {p.summary}"
-        if task_id is None:
-            for row in await conn.exec_driver_sql("""
-                SELECT b.alias,b.url,b.state,b.environment,unixepoch(b.created_at) AS started FROM rollbacks b
-                JOIN service_claims c ON c.owner=b.token WHERE b.chat_id=?
-            """, (message.chat_id,)):
-                elapsed = f" · {duration(time() - row.started)}" if row.started else ""
-                result[(row.alias, Repository.parse(row.url))] = (
-                    "⚠️ Rollback outcome unknown · Contact an operator" if row.state == "unknown"
-                    else f"🔄 Rolling back {row.environment}{elapsed}")
+                headline = HEADLINES[progress.headline][1]
+                detail = p.summary if p.stage != "done" else progress.action
+                result[key] = f"Task #{row.id}{version} · {headline}\n   {detail}"
+        for row in await conn.exec_driver_sql("""
+            SELECT b.alias,b.url,b.state,b.environment,unixepoch(b.created_at) AS started FROM rollbacks b
+            JOIN service_claims c ON c.owner=b.token WHERE b.chat_id=? AND (?=1 OR b.thread_id=?)
+        """, (message.chat_id, message.thread_id, message.thread_id)):
+            elapsed = f" · {duration(time() - row.started)}" if row.started else ""
+            result[(row.alias, Repository.parse(row.url))] = (
+                "⚠️ Rollback outcome unknown · Contact an operator" if row.state == "unknown"
+                else f"🔄 Rolling back {row.environment}{elapsed}")
         return result
