@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from harn import ci_recovery, github_actions as actions, rebases, release_controls, release_runs, task_releases
+from harn import ci_recovery, github_actions as actions, rebases, release_controls, release_progress, release_runs, task_releases
+from harn.git_urls import Host
 from harn.interfaces import Blocked, Failure, ProviderError
 from harn.telegram import deliver_one, handle_update
 from tests.fixtures import event, release_event
@@ -46,6 +47,45 @@ async def buttons(settings, store, update=9000):
         "🔧 Fix with Codex", "🔄 Retry CI", "View CI", "View PR"]
     assert controls[1][0]["url"].endswith("/actions/runs/42")
     return controls
+
+
+async def test_actions_and_durable_fix_acknowledgement(store, settings, tmp_path, monkeypatch, open_store, bot):
+    host = await scenario(store, settings, tmp_path, monkeypatch)
+    offline = AsyncMock(side_effect=ProviderError(Host.GITHUB, "checks", Failure.TRANSPORT))
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(actions, "current", offline)
+        await handle_update(event(8199, "/actions", thread_id=TOPIC), settings, store)
+    for update, command in enumerate(("/status", "/actions", "/details"), 8200):
+        await handle_update(event(update, command, thread_id=TOPIC), settings, store)
+    async with store.engine.begin() as conn:
+        plain, compact, details = (await conn.exec_driver_sql("""
+            SELECT reply,markup FROM processed_updates WHERE update_id BETWEEN 8200 AND 8202 ORDER BY update_id
+        """)).all()
+        assert compact.reply == plain.reply and "GitHub Actions failed" in details.reply
+        offline_reply = (await conn.exec_driver_sql("SELECT reply,markup FROM processed_updates WHERE update_id=8199")).one()
+        assert offline_reply.reply == plain.reply and "ci:fix:" not in offline_reply.markup
+        keyboard = json.loads(compact.markup)["inline_keyboard"]
+        assert [[button["text"] for button in line] for line in keyboard] == [
+            [button["text"] for button in line] for line in json.loads(details.markup)["inline_keyboard"]]
+        await release_controls.bind(conn, actor.chat_id, TOPIC, 800, compact.markup)
+    fix = keyboard[0][0]["callback_data"]
+    host.runs[9] = actions.Run(9, 42, 2, "failure")
+    assert await ci_recovery.callback(settings, store, actor, fix, 800) == ci_recovery.STALE
+    host.runs[9] = actions.Run(9, 42, 1, "failure")
+    assert "requested" in await ci_recovery.callback(settings, store, actor, fix, 800)
+    await store.engine.dispose()
+    store = await open_store()
+    assert await ci_recovery.callback(settings, store, actor, fix, 800) == ci_recovery.STALE
+    assert await release_controls.edit(bot, store, actor.chat_id, 800)
+    edited = bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard
+    assert not any(button.callback_data == fix for row in edited for button in row)
+    assert any(button.text == "View CI" for row in edited for button in row)
+    async with store.engine.connect() as conn:
+        progress = await release_progress.load(conn, host.p.task_id)
+        assert progress.headline == "fix" and "CI repair requested" in progress.render()
+    while await deliver_one(bot, store):
+        pass
+    assert sum("Fix with Codex requested" in call.kwargs["text"] for call in bot.send_message.await_args_list) == 1
 
 
 async def last(store):

@@ -267,9 +267,8 @@ async def prepare(settings, store, row):
     if context:
         await asyncio.to_thread(rebase_git.prepare_context, settings.workspace_root, row.token, context, files)
     elif plan:
-        if not data["current"]:
-            async with store.engine.begin() as conn:
-                await release_progress.refresh(conn, row.token, preparing=True)
+        async with store.engine.begin() as conn:
+            await release_progress.refresh(conn, row.token, preparing=True)
         path = rebase_git.directory(settings.workspace_root, row.token) / "checkout"
         candidate = await asyncio.to_thread(versioning.prepare, path, Repository.parse(p.repository), plan, candidate)
     await queue_candidate(store, row, context, settings, candidate, saved)

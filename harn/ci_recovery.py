@@ -147,12 +147,29 @@ async def callback(settings, store, message, data, message_id):
         return "Could not verify current Actions checks. Open /details to retry."
     async with store.engine.begin() as conn:
         await conn.exec_driver_sql("BEGIN IMMEDIATE")
+        current = (await conn.exec_driver_sql("""
+            SELECT m.markup FROM ci_failures f JOIN release_messages m ON m.chat_id=? AND m.message_id=?
+            WHERE f.id=? AND f.operation IS NULL AND m.thread_id=? AND m.close_update IS NULL
+        """, (message.chat_id, message_id, key, message.thread_id))).first()
+        if not current or data not in callbacks(current.markup):
+            return STALE
         if await release_runs.generation(conn, release_runs.service(p.repository)) != version:
             return STALE
         token = await release_runs.save_preview(conn, message, p, version, snapshot, origin_update=message.update_id)
         if not await release_runs.consume_locked(conn, message, token, True):
             return STALE
         await conn.exec_driver_sql("UPDATE ci_failures SET operation=? WHERE id=?", (token, key))
+        if mode == "fix":
+            rows = [[button for button in line if button.get("callback_data") not in
+                     {f"ci:fix:{key}", f"ci:retry:{key}"}] for line in json.loads(current.markup)["inline_keyboard"]]
+            await conn.exec_driver_sql("""
+                UPDATE release_messages SET markup=?,revision=revision+1,edit_at=COALESCE(edit_at,0)
+                WHERE chat_id=? AND message_id=?
+            """, (json.dumps(dict(inline_keyboard=[line for line in rows if line])), message.chat_id, message_id))
+            await conn.exec_driver_sql("""
+                INSERT INTO release_events(event_key,task_id,reply) VALUES(?,?,?)
+            """, (f"ci-fix-requested:{key}", p.task_id,
+                  f"{p.alias} · Fix with Codex requested. Follow progress in /status."))
     return ACTIONS[mode] + " requested. Follow progress in /status."
 
 

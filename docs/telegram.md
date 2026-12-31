@@ -16,6 +16,7 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/retry` | Task's dedicated topic | Resume failed preparation, exploration, drafting, specification recording, implementation, verification or publication. It does not bypass the start chooser. Start drafting, recording, implementation or verification for a task that reached its current stage before the upgrade. Any allowlisted member can issue the command without arguments. |
 | `/model` | Any topic, including General | Show the effective forum model. In General, selecting a model replaces the picker with a confirmation showing the selected model ID and removes the buttons. Send `/model` again to reopen the picker. The next Codex reservation uses the new choice, including Explore and Ask turns. |
 | `/usage` | Registered task topic or General | Show lifetime totals and Codex sessions for a task, or lifetime, month and day totals in General. |
+| `/actions` | Registered task topic | Show the same summary as `/status`, with the eligible actions and links from `/details`. |
 | `/clearchat` | Any topic, including General | Confirm or cancel permanent deletion of eligible tracked messages through the command; only the requester may decide within ten minutes. The bot needs deletion rights. |
 | `/notes` | Dedicated topic | Toggle notes mode; ordinary messages and prompt replies are ignored until task mode is restored. Commands and ongoing work remain available. |
 | `/ask` | Dedicated task topic | Leave pre-draft Explore or Ask and show the start choices again. During draft review, toggle questions about the saved revision instead. |
@@ -24,11 +25,13 @@ Members listed in `HARN_ALLOWED_USER_IDS` can use these commands from their pers
 | `/decline` | Task's dedicated topic | Stop unfinished pre-release work without rolling back or deleting anything. |
 | `/auto` | Registered task's original topic | Toggle automation for this task only. `/details` shows whether it is on. |
 
-**Previous** and **Next** edit the original history message. Each new `/rel <project> [page]` opens a separate view with **Watch: Off**. Turn Watch on to check the displayed page every 10 seconds, subject to backoff. The bot edits that message only when the results change. Watch follows paging and stops on toggle-off, **Cancel**, loss of access or restart. It never starts a release or rollback.
+Bare `/rel` lists verified versions or `Untagged deployment`, without commit hashes. Each environment is listed separately, with its project name and numeric UTC deployment time when available.
+
+**Previous** and **Next** edit the original history message. Each new `/rel <project> [page]` opens a separate view with **Watch: Off**. Turn Watch on to check the displayed page every 10 seconds, subject to backoff. Watch uses the same history as a fresh view, even if optional deployment tag labels are unavailable. Watch follows paging and stops on toggle-off, **Cancel**, loss of access or restart. It never starts a release or rollback.
 
 On `/rel harn` or `/rel harn 2`, select **Rollback** when offered to reveal eligible targets on that page. Choosing a target opens a separate confirmation. **Cancel** stops Watch and closes just that view, without affecting other views or rollback prompts. Any allowed member can close it in its original topic, including General. If Telegram prevents deletion, the bot tries to replace the list with “Release list closed.” Its controls stay inactive even if editing fails. To cancel a pending `/rollback harn`, the requester must use **Cancel** on that separate confirmation. Closing history cannot interrupt a running rollback. Links and URL buttons in bot messages remain usable without Telegram link previews.
 
-Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
+Before confirming a rollback, review the project, environment and target. Only the requester can confirm or cancel in the original topic. Cancellation deletes the confirmation or removes its controls if deletion is denied; it never dispatches a rollback. **View deployment** opens the CI run. The bot reports its result in that topic. See [deployment history and recovery](releases.md) before retrying an uncertain dispatch.
 
 ## Start a task
 
@@ -67,7 +70,7 @@ For cleanup, grant the bot the **Delete messages** administrator right (`can_del
 
 Send `/usage` in a task topic for that task, or in General for all requests observed by the proxy since accounting began. Explore, pre-draft Ask and review questions all count toward the task. Cached input is included in the input total. The estimated USD amount uses the model and service tier returned for each response. Changes to `/model` leave earlier estimates intact.
 
-Task topics show one all-time total and the number of distinct Codex sessions, with the latest context occupancy for each. Resuming a session does not count twice. Rebase and spec repair count, and active sessions do not have to finish before they appear. An unavailable reading is not zero; some history from before session tracking may be missing. A long session list continues in later messages.
+Task topics show one all-time total and the number of distinct Codex sessions, with the latest context occupancy for each. `In progress` means at least one run is active. `Not running` retains the last trustworthy reading and does not prevent resuming. Resuming does not count twice. Rebase and spec repair count. An unavailable reading is not zero; some history from before session tracking may be missing. A long session list continues in later messages.
 
 In General the all-time heading counts calendar days since service accounting began, including idle days. The month and day use UTC boundaries. Both report scopes show requests, input with cached tokens, output and estimated cost. Token totals use rounded `k` or `M` labels when applicable; USD estimates are rounded to cents after summing.
 
@@ -75,7 +78,7 @@ The report counts requests without a task separately. Only General includes thei
 
 ## Read task titles and forum status
 
-After registration, harn prefixes the dedicated topic title with the current task state and number, for example `[WAITING_APPROVAL] #14 · Fix checkout`. Queued draft preparation, draft preparation, drafting and recording share the title and status label `Spec`; waiting for clarification or approval remains separate. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` as the suffix until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed.
+After registration, harn prefixes the dedicated topic title with a short state label and task number, for example `[Appr] #14 · Fix checkout`. Draft preparation, drafting and recording share `Spec`. Release planning, repair, verification and cleanup can change the title before the task's workflow state changes; parallel stages share `Rel` and blockers use `Act`. `/status` and `/actions` identify the stage for each project. The bot needs permission to manage topics. If harn has not seen the topic's original title, it uses `Task` until a member edits the title. A failed title edit does not stop the task. General and unregistered topics are never renamed.
 
 In General, `/status` counts in-progress tasks, including tasks awaiting a start choice, clarification or approval. The breakdown includes `EXPLORE`, `PRE_DRAFT_ASK` and `LEAVING_CONVERSATION`. It reports failed tasks until their artifacts are fully cleaned up. A task with a missing topic and outstanding cleanup appears once under **Tasks without topics requiring cleanup**, with its ID and execution state. Active work still counts toward the workload. Other unresolved title errors appear under **Topic title synchronization failures**.
 
@@ -212,7 +215,7 @@ Select **🚀 Release** directly to verify and release in one operation. Select 
 
 For a project with a release policy, Release also prepares or reuses the version before testing and updates the task branch if the tested candidate differs. Standalone Rebase does neither.
 
-For [ws2](releases.md#release-ws2-to-selected-environments), wait for the first successful manual deployment to both servers before using Release or /auto. Select public-site, ru1 or both and press **Continue**. Review the current versions and steps before confirming. **/auto** updates public-site followed by ru1. **/details** shows individual outcomes and offers a retry of the failed target on the same commit. An uncertain dispatch needs operator reconciliation.
+For [ws2](releases.md#release-ws2-to-selected-environments), wait for the first successful manual deployment to both servers before using Release or /auto. Toggle public-site or ru1 on the same picker, then press **Continue**. Review the selected environments and steps before confirming. **/auto** updates public-site followed by ru1. **/details** shows individual outcomes and offers a retry of the failed target on the same commit. An uncertain dispatch needs operator reconciliation.
 
 For [davo-tools](releases.md#release-davo-tools-by-tag), the exact tag completes Release. Check the old and new version and expected tag before confirming. The success message includes **Pull request** and **View tag**. Both `/status` and `/details` show the version, tag and short merge SHA. If the wait expires, choose **Retry tag verification** in `/details` to recheck the saved SHA. Use `/rel davo-tools` to browse all stable GitHub tags including manual tags. Pages show up to five releases, sorted by numeric version, with the latest first. Dates refer to the commit in UTC. Use **Previous**, **Next** and **Cancel** to navigate or close the page. Git tag projects have no staging rollback.
 

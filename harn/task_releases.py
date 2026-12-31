@@ -14,6 +14,7 @@ from uuid import uuid4
 from sqlalchemy.exc import OperationalError
 
 from . import automation, draft_runs, github_actions, rebase_git, release_controls as controls
+from . import release_progress
 from . import release_runs as journal
 from . import release_targets as targets
 from . import release_versioning as versioning
@@ -558,6 +559,13 @@ async def callback(settings, store, message, action, key, *, click=None):
                 token = await journal.save_preview(conn, message, project, version, data, origin_update=origin)
                 if "selected" in data:
                     markup = targets.picker(token, data)
+                    if previous and click:
+                        await conn.exec_driver_sql("""
+                            UPDATE release_messages SET markup=?,revision=revision+1,edit_at=COALESCE(edit_at,0)
+                            WHERE chat_id=? AND message_id=?
+                        """, (markup, click.chat_id, click.message_id))
+                        await controls.finish(conn, click, text, notify=False)
+                        return None
                 elif data.get("supplement"):
                     if not await journal.consume_locked(conn, message, token, True):
                         raise Blocked(STALE)
@@ -866,9 +874,11 @@ def auto_plan(data):
 
 
 async def auto_event(conn, task_id, key, text):
-    await conn.exec_driver_sql("""
+    created = await conn.exec_driver_sql("""
         INSERT OR IGNORE INTO release_events(event_key,task_id,reply) VALUES (?,?,?)
     """, (key, task_id, f"Task #{task_id} · Automatic release\n{text}"))
+    if created.rowcount and key.startswith("auto-blocked:"):
+        await release_progress.schedule(conn, task_id)
 
 
 async def awaiting_answer(conn, task_id):

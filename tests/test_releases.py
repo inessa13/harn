@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import DeleteMessage
 
 from harn import releases
 from harn.deployments import Deployments, Release, Run
@@ -74,12 +76,12 @@ async def test_overview_pages_and_select(settings, store, bot, api):
     api.history.side_effect = [[], ProviderError(Host.BITBUCKET, "deployments", Failure.DENIED, 403)]
     await handle_update(event(1, "/rel", thread_id=None, is_topic=False), settings, store, bot)
     text, _ = await reply(bot, store)
-    assert "api · Deployment is not configured" in text and "ui · bitbucket.org" in text and "access denied" in text
+    assert "api · staging · No deployments yet." in text and "ui · staging · bitbucket.org" in text and "access denied" in text
     api.history.side_effect = None
     api.history.return_value += [release(i, C) for i in range(5, 12)]
     await handle_update(event(2, "/rel api"), settings, store, bot)
     text, rows = await reply(bot, store)
-    assert "Deployment failed" in text and text.count("Current") == 1 and text.count("Dec 20") == 5
+    assert "Deployment failed" in text and text.count("Current") == 1 and text.count("2026-12-20 00:00:00") == 5
     assert [button.text for button in rows[0]] == ["Rollback", "Next"]
     assert all(len(b.callback_data.encode()) <= 64 for row in rows for b in row)
     await handle_update(release_event(3, rows[0][1].callback_data, rows, topic=10), settings, store, bot)
@@ -172,8 +174,10 @@ async def test_confirm_once_and_resume_after_restart(settings, store, open_store
 async def test_no_replay(action, settings, store, bot, api, catalog):
     yes, no = await request(settings, store, bot, "/rollback api bbbbbbb")
     if action == "cancel":
-        await handle_update(approval_event(2, no, topic=10), settings, store, bot)
+        keyboard = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+        await handle_update(release_event(2, no, keyboard, topic=10), settings, store, bot)
         assert bot.answer_callback_query.await_args.kwargs["text"] == "Rollback cancelled."
+        bot.delete_message.assert_awaited_once_with(chat_id=-42, message_id=800)
     elif action == "new release":
         api.history.return_value.insert(0, release(5, A))
     elif action == "removed target":
@@ -194,6 +198,19 @@ async def test_no_replay(action, settings, store, bot, api, catalog):
     if action in ("lost response", "crash"):
         assert "outcome unknown" in (await reply(bot, store))[0]
     assert not await deliver_one(bot, store)
+
+
+async def test_rollback_cancel_clears_controls_when_deletion_is_denied(settings, store, bot, api):
+    yes, no = await request(settings, store, bot)
+    keyboard = bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+    bot.delete_message.side_effect = TelegramForbiddenError(DeleteMessage(chat_id=-42, message_id=800), "denied")
+    await handle_update(release_event(2, no, keyboard, topic=10, message_id=803), settings, store, bot)
+    bot.delete_message.assert_not_awaited()
+    await handle_update(release_event(3, no, keyboard, topic=10), settings, store, bot)
+    bot.edit_message_reply_markup.assert_awaited_once_with(chat_id=-42, message_id=800, reply_markup=None)
+    await handle_update(release_event(4, yes, keyboard, topic=10), settings, store, bot)
+    api.dispatch.assert_not_awaited()
+    bot.send_message.assert_awaited_once()
 
 
 async def test_failed_current_or_ambiguous_sha(settings, store, bot, api):
@@ -319,11 +336,11 @@ async def test_tag_pages_and_policy_change_stop_rollback(settings, store, bot, a
     history = AsyncMock(side_effect=lambda offset=0, limit=5: (items[offset:offset + limit], len(items)))
     monkeypatch.setattr(GitHub, "tag_history", history)
     await handle_update(event(602, "/rel", thread_id=None, is_topic=False), settings, store, bot)
-    assert "davo-tools · Git tags\n🟢 v1.8.0 · aaaaaaa" in (await reply(bot, store))[0]
+    assert "davo-tools · Git tags · v1.8.0 · 2026-12-26 19:22:00" in (await reply(bot, store))[0]
     bot.send_message.return_value = event(803).message
     await handle_update(event(603, "/rel davo-tools"), settings, store, bot)
     text, buttons = await reply(bot, store)
-    assert "v1.8.0 · aaaaaaa · Latest" in text and text.count("Dec 26, 19:22") == 5
+    assert "v1.8.0 · aaaaaaa · Latest" in text and text.count("2026-12-26 19:22:00") == 5
     assert buttons[0][0].url.endswith("/tree/v1.8.0")
     assert [row[0].text for row in buttons[-2:]] == ["Next", "Watch: Off"]
     assert all(b.text != "Rollback" for row in buttons for b in row)
@@ -368,6 +385,50 @@ async def watch_ticks(store, monkeypatch):
 async def history_action(bot, settings, store, update, keyboard, name, **where):
     data = button_named(keyboard, name).callback_data
     await handle_update(release_event(update, data, keyboard, **{"topic": 10, **where}), settings, store, bot)
+
+
+async def test_watch_matches_fresh_deployments_without_optional_tag_labels(settings, store, bot, api,
+                                                                           monkeypatch, watch_ticks):
+    lookup = AsyncMock(return_value={A: "v1.0.0"})
+    monkeypatch.setattr(GitHub, "version_tags", lookup)
+    await handle_update(event(1, "/rel api"), settings, store, bot)
+    previous, keyboard = await reply(bot, store)
+    assert "v1.0.0" in previous
+    await history_action(bot, settings, store, 2, keyboard, "Watch: Off")
+    tick = await watch_ticks()
+    lookup.side_effect = ProviderError(Host.GITHUB, "version tags", Failure.THROTTLED, 429, 45)
+    api.history.return_value.insert(0, release(12, C))
+    bot.send_message.return_value = event(802).message
+    await handle_update(event(3, "/rel api"), settings, store, bot)
+    fresh, fresh_buttons = await reply(bot, store)
+    tick.set()
+    tick = await watch_ticks()
+    watched, watched_buttons = edited(bot)
+    assert watched == fresh and "ccccccc · 2026-12-20 00:00:00 · Current" in watched
+    assert [button.text for row in watched_buttons for button in row if not button.text.startswith("Watch")] == [
+        button.text for row in fresh_buttons for button in row if not button.text.startswith("Watch")]
+    tick.set()
+    await watch_ticks()
+    assert bot.edit_message_text.await_count == 2
+
+
+async def test_tag_watch_updates_existing_message(settings, store, bot, api, catalog, monkeypatch, watch_ticks):
+    from harn.git_providers import TagRelease
+    from harn.release_versioning import DAVO_TOOLS
+
+    catalog.return_value = {"davo-tools": {"url": DAVO_TOOLS.url, "release_versioning": "davo-tools-v1"}}
+    items = [TagRelease("v1.0.0", A, datetime(2026, 12, 26, tzinfo=UTC))]
+    monkeypatch.setattr(GitHub, "tag_history", AsyncMock(side_effect=lambda *args, **kwargs: (items, len(items))))
+    await handle_update(event(1, "/rel davo-tools"), settings, store, bot)
+    _, keyboard = await reply(bot, store)
+    await history_action(bot, settings, store, 2, keyboard, "Watch: Off")
+    tick = await watch_ticks()
+    items.insert(0, TagRelease("v1.1.0", B, datetime(2026, 12, 27, tzinfo=UTC)))
+    tick.set()
+    await watch_ticks()
+    text, _ = edited(bot)
+    assert "v1.1.0 · bbbbbbb · Latest" in text and "2026-12-27 00:00:00" in text
+    bot.send_message.assert_awaited_once()
 
 
 async def test_watch_updates_only_its_page_and_backs_off(settings, store, bot, api, watch_ticks):

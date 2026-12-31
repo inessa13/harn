@@ -192,7 +192,7 @@ async def test_legacy_publication_is_implemented_and_status_shows_progress(setti
     await handle_update(event(400, "/status", thread_id=TOPIC), settings, store)
     assert await deliver_one(bot, store)
     text = bot.send_message.await_args.kwargs["text"]
-    assert text == "Task #3 · IMPLEMENTED\nRelease progress: 0/1\napi: waiting for release."
+    assert text == "Task #3 · IMPLEMENTED\nRelease progress: 0/1\nAutomation: OFF\napi: waiting for release."
 
 
 @pytest.mark.parametrize("alias", ["api", "ui"])

@@ -39,7 +39,7 @@ async def test_spec_title_and_forum_count_share_one_display_state(store, setting
     for _ in range(5):
         assert await sync_title(bot, store, settings)
     assert [call.kwargs["name"].split("]")[0] for call in bot.edit_forum_topic.await_args_list] == [
-        "[Spec", "[Spec", "[Spec", "[Explore preparation", "[WAITING_APPROVAL",
+        "[Spec", "[Spec", "[Spec", "[Expl", "[Appr",
     ]
     await update_state(store, 10, "PREPARING")
     assert not await sync_title(bot, store, settings)
@@ -78,7 +78,7 @@ async def test_titles_follow_latest_task_state_and_member_name(settings, store, 
     await handle_update(event(16, None, forum_topic_edited={"name": "Bot rename"}, is_bot=True), settings, store)
     await handle_update(event(14, None, forum_topic_edited={"name": "Older manual edit"}), settings, store)
     assert await sync_title(bot, store, settings)
-    assert bot.edit_forum_topic.await_args.kwargs["name"] == f"[WAITING_APPROVAL] #{task.id} · Checkout follow-up"
+    assert bot.edit_forum_topic.await_args.kwargs["name"] == f"[Appr] #{task.id} · Checkout follow-up"
     assert not await sync_title(bot, store, settings)
 
 

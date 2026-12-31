@@ -185,11 +185,12 @@ async def handle_command(
             return
         reply = "Usage: /decline"
     else:
-        task = await store.task(incoming.chat_id, incoming.thread_id,
-                                settings=settings if command == "details" else None)
+        compact = command in {"status", "actions"}
+        with_actions = command in {"details", "actions"}
+        task = await store.task(incoming.chat_id, incoming.thread_id, settings=settings if command == "details" else None)
         if task is None:
             reply = f"Register a task in this topic with a message like this:\n{EXAMPLE}"
-        elif command == "status":
+        elif compact:
             reply = f"Task #{task.id} · {display(task.state, task.start_mode)}"
             if task.state == "NEW" and task.start_mode == start_modes.CHOICE:
                 reply += " · waiting for start selection"
@@ -197,6 +198,7 @@ async def handle_command(
                 reply += "\n" + line
         else:
             reply = task_details(task)
+        if task and with_actions:
             markup = release_runs.markup([], spec_url=task.spec_url, artifact_links=task.artifact_links or ())
         if task and task.state == "DECLINED":
             async with store.engine.connect() as conn:
@@ -210,17 +212,19 @@ async def handle_command(
                 progress = await release_progress.load(conn, task.id)
             if services:
                 links = []
-                if progress:
-                    if command == "status":
+                if progress and progress.headline != "pending":
+                    if compact:
                         reply = progress.status(task.auto_enabled)
                         if task.progress:
                             reply += "\n" + task.progress
                     else:
-                        reply += "\n\n" + progress.render(details=True)
-                        links = [(b["text"], b["url"]) for row in progress.buttons() for b in row]
+                        _, separator, details = reply.partition("\n")
+                        reply = progress.heading + separator + details + "\n\n" + progress.render(details=True)
+                    links = [(b["text"], b["url"]) for row in progress.buttons() for b in row]
                 else:
                     reply += "\n" + release_runs.progress(services)
-                    if command == "status":
+                    if compact:
+                        reply += f"\nAutomation: {'ON' if task.auto_enabled else 'OFF'}"
                         for project in services:
                             if project.rebase and project.rebase.phase not in {"DONE", "CANCELLED", "FAILED"}:
                                 current = ("Answer the rebase question" if project.rebase.phase == "WAITING"
@@ -229,14 +233,20 @@ async def handle_command(
                                 current = {"PENDING": "waiting for release", "RELEASED": "released",
                                            "FAILED": "release failed. See /details"}.get(project.state, "See /details")
                             reply += f"\n{project.alias}: {current}."
-                if command == "details":
-                    revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
+                if with_actions:
                     ci_buttons = []
                     if task.state == "IMPLEMENTED":
                         for text, buttons in await asyncio.gather(*(ci_recovery.details(settings, store, p) for p in services)):
-                            if text:
+                            if text and not compact:
                                 reply += "\n\n" + text
-                                ci_buttons.extend(buttons)
+                            ci_buttons.extend(buttons)
+                    markup = release_runs.markup(services if task.state == "IMPLEMENTED" else [],
+                                                 spec_url=task.spec_url, artifact_links=[*(task.artifact_links or ()), *links])
+                    if ci_buttons:
+                        rows = json.loads(markup)["inline_keyboard"] if markup else []
+                        markup = json.dumps(dict(inline_keyboard=ci_buttons + rows))
+                if command == "details":
+                    revisions = await asyncio.gather(*(service_labels(settings, p) for p in services))
                     for p, revision in zip(services, revisions):
                         reply += f"\n{p.alias} · {p.state} · PR #{p.pr_number} {p.pr_url}\nVerified commit: {revision[p.sha]}"
                         if p.original_pr:
@@ -276,16 +286,11 @@ async def handle_command(
                             reply += f"\n{p.run_url}"
                         if p.reason:
                             reply += f"\n{p.reason}"
-                    markup = release_runs.markup(services if task.state == "IMPLEMENTED" else [],
-                                                 spec_url=task.spec_url, artifact_links=[*(task.artifact_links or ()), *links])
-                    if ci_buttons:
-                        rows = json.loads(markup)["inline_keyboard"] if markup else []
-                        markup = json.dumps(dict(inline_keyboard=ci_buttons + rows))
-            if command == "details":
-                async with store.engine.connect() as conn:
-                    _, controls = await spec_repair_runs.describe(conn, task.id, markup)
-                if controls:
-                    markup = controls
+        if task and with_actions:
+            async with store.engine.connect() as conn:
+                _, controls = await spec_repair_runs.describe(conn, task.id, markup)
+            if controls:
+                markup = controls
     await store.queue_reply(incoming, reply, markup=markup, literal=command == "repos")
 
 
@@ -352,9 +357,12 @@ async def handle_release_click(client, settings, store, incoming, query):
     else:
         if action == "h":
             releases.stop_watch(store, incoming.chat_id, message.message_id)
-        await release_controls.edit(client, store, incoming.chat_id, message.message_id)
+        if action not in ("e0", "e1"):
+            await release_controls.edit(client, store, incoming.chat_id, message.message_id)
         if action != "h":
             await task_releases.callback(settings, store, incoming, action, key, click=click)
+        if action in ("e0", "e1"):
+            await release_controls.edit(client, store, incoming.chat_id, message.message_id)
     return True
 
 
@@ -433,6 +441,8 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                 incoming = IncomingMessage(update.update_id, message.chat.id, message.message_thread_id,
                                            query.from_user.id, "")
                 response = await ci_recovery.callback(settings, store, incoming, data, message.message_id)
+                if data.startswith("ci:fix:") and response.startswith("Fix with Codex requested"):
+                    await release_controls.edit(client, store, incoming.chat_id, message.message_id)
             elif data.startswith("rel:"):
                 incoming = IncomingMessage(update.update_id, message.chat.id,
                                            message.message_thread_id if dedicated else 1, query.from_user.id, "")
@@ -440,6 +450,13 @@ async def handle_update(update: Update, settings: Settings, store: Store, bot: B
                                     "rel:q:", "rel:h:", "rel:p:", "rel:r:", "rel:t:", "rel:w:")):
                     if await handle_release_click(client, settings, store, incoming, query):
                         return
+                elif data.startswith("rel:n:"):
+                    if (client and message.from_user and message.from_user.is_bot and message.from_user.id == client.id
+                            and not message.forward_origin and message.reply_markup
+                            and data in release_controls.callbacks(message.reply_markup.model_dump_json(exclude_none=True))):
+                        if await releases.cancel_rollback(store, incoming, data, message.message_id):
+                            response = "Rollback cancelled."
+                            await release_controls.edit(client, store, incoming.chat_id, message.message_id)
                 else:
                     response = await releases.callback(settings, store, incoming, data)
             elif (dedicated and client and data.startswith(spec_repair_runs.PREFIX) and message.from_user

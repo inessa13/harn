@@ -9,6 +9,8 @@ from aiogram.exceptions import (
 )
 from aiogram.types import InlineKeyboardMarkup
 
+from . import release_progress
+
 
 async def migrate(conn):
     await conn.exec_driver_sql("""
@@ -37,6 +39,8 @@ async def migrate(conn):
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_text TEXT")
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_render TEXT")
         await conn.exec_driver_sql("ALTER TABLE release_messages ADD COLUMN history_unavailable INTEGER NOT NULL DEFAULT 0")
+    if "started" not in {row.name for row in await conn.exec_driver_sql("PRAGMA table_info(release_clicks)")}:
+        await conn.exec_driver_sql("ALTER TABLE release_clicks ADD COLUMN started INTEGER")
 
 
 def callbacks(markup):
@@ -156,15 +160,18 @@ async def claim(store, msg, source, data):
         if (await conn.exec_driver_sql("SELECT 1 FROM processed_updates WHERE update_id=?", (msg.update_id,))).first():
             return None
         click = (await conn.exec_driver_sql("""
-            INSERT OR IGNORE INTO release_clicks(update_id,chat_id,message_id,control,operation,task_id,alias,pr_number,token)
-            VALUES(?,?,?,?,?,?,?,?,?) RETURNING *
-        """, (msg.update_id, chat, mid, control, "Rebase" if standalone else "Release", task, alias, number, token))).first()
+            INSERT OR IGNORE INTO release_clicks(update_id,chat_id,message_id,control,operation,task_id,alias,pr_number,token,started)
+            VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *
+        """, (msg.update_id, chat, mid, control, "Rebase" if standalone else "Release", task, alias, number, token,
+              int(time()) if action in ("s", "b", "go", "c", "v", "x") else None))).first()
         if click:
             await store.save_topic_update(conn, msg)
             await bind(conn, chat, thread, mid, markup)
             await conn.exec_driver_sql("""
                 UPDATE release_messages SET revision=revision+1,edit_at=0 WHERE chat_id=? AND message_id=?
             """, (chat, mid))
+            if click.started is not None:
+                await release_progress.schedule(conn, task)
         return click
 
 
@@ -201,6 +208,13 @@ async def finish(conn, click, text, markup=None, *, notify=True):
         await conn.exec_driver_sql("""
             UPDATE processed_updates SET reply=?,markup=?,next_attempt_at=? WHERE update_id=?
         """, (text, markup, 0 if notify else None, click.update_id))
+        if click.started is not None:
+            await conn.exec_driver_sql("""
+                UPDATE release_progress SET generation=generation+1,next_attempt_at=
+                    CASE WHEN message_id IS NULL AND NOT EXISTS (SELECT 1 FROM release_tracks WHERE task_id=?)
+                         AND NOT EXISTS (SELECT 1 FROM release_clicks WHERE task_id=? AND pending AND started IS NOT NULL)
+                    THEN NULL ELSE 0 END WHERE task_id=?
+            """, (click.task_id, click.task_id, click.task_id))
 
 
 async def refuse(conn, click, reason, stage=None):
@@ -222,12 +236,15 @@ async def recover(store):
             await refuse(conn, click, "The bot restarted before completing this request.")
 
 
-async def dismiss(bot, target):
+async def dismiss(bot, target, *, rollback=False):
     try:
         await bot.delete_message(**target)
-    except (TelegramBadRequest, TelegramForbiddenError) as exc:
+    except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound) as exc:
         if "message to delete not found" not in exc.message.lower():
-            await bot.edit_message_text(**target, text="Release list closed.", reply_markup=None)
+            if rollback:
+                await bot.edit_message_reply_markup(**target, reply_markup=None)
+            else:
+                await bot.edit_message_text(**target, text="Release list closed.", reply_markup=None)
 
 
 async def edit(bot, store, chat=None, mid=None):
@@ -249,7 +266,7 @@ async def edit(bot, store, chat=None, mid=None):
         retry, error = None, False
         try:
             if row.close_update is not None:
-                await dismiss(bot, target)
+                await dismiss(bot, target, rollback=any((data or "").startswith("rel:n:") for data in callbacks(row.markup)))
             else:
                 rows = [[b for b in line if group(b.get("callback_data")) not in retired]
                         for line in json.loads(row.markup)["inline_keyboard"]]
