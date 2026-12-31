@@ -85,7 +85,7 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
     assert first == second
     menu = first.kwargs["commands"]
     assert first.kwargs["scope"].model_dump() == {"type": "chat", "chat_id": -42}
-    assert [item.command for item in menu] == ["help", "repos", "status", "details", "retry", "model", "usage", "clearchat",
+    assert [item.command for item in menu] == ["help", "repos", "status", "actions", "details", "retry", "model", "usage", "clearchat",
                                                "notes", "ask", "delete", "decline", "auto", "rel", "rollback"]
     assert next(item.description for item in menu if item.command == "repos") == "List repository names, URLs and branches"
     assert next(item.description for item in menu if item.command == "help") == "List available commands"
@@ -94,6 +94,20 @@ async def test_scoped_menu_retries_and_matches_help(settings, store, bot):
         await deliver_one(bot, store)
         help_text = bot.send_message.await_args.kwargs["text"]
         assert help_text == "\n".join(f"/{item.command} — {item.description}" for item in menu)
+
+
+async def test_actions_scope_and_empty_keyboard(settings, store, bot):
+    for number, thread, expected in [(1, None, "Open the task's dedicated topic"), (2, 11, "Register a task")]:
+        await handle_update(event(number, "/actions", thread_id=thread), settings, store, bot)
+        assert await deliver_one(bot, store)
+        assert bot.send_message.await_args.kwargs["text"].startswith(expected)
+    await handle_update(event(3), settings, store, bot)
+    await deliver_one(bot, store)
+    for number, command in [(4, "/status"), (5, "/actions")]:
+        await handle_update(event(number, command), settings, store, bot)
+        assert await deliver_one(bot, store)
+    assert bot.send_message.await_args_list[-1] == bot.send_message.await_args_list[-2]
+    assert "reply_markup" not in bot.send_message.await_args.kwargs
 
 
 async def test_catalog_pages_and_errors(settings, store, bot, catalog):
@@ -149,10 +163,11 @@ async def test_topic_routing_and_inspection(settings, store, bot, catalog, open_
     store = await open_store()
     await handle_update(event(3, "тест", thread_id=None, is_topic=False), settings, store)
     assert not await deliver_one(bot, store)
+    created = original.created_at[:19].replace("T", " ")
     for number, (command, thread, expected) in enumerate([
         ("тест", 10, "Choose Explore or Ask."), ("тест", 11, "Enter project aliases"),
         ("repos: api", 10, "Add a task description"), ("Repos:\nTest", 10, "Enter a project alias"),
-        ("/status", 10, "Task #1 · NEW · waiting for start selection"), ("/details", 10, f"Task #1 · NEW\nCreated: {original.created_at}"),
+        ("/status", 10, "Task #1 · NEW · waiting for start selection"), ("/details", 10, f"Task #1 · NEW\nCreated: {created}"),
         ("/status", 11, EXAMPLE), ("/details", 11, EXAMPLE),
         ("/status", None, "In-progress tasks: 1"), ("/details", None, "dedicated topic"),
     ], 4):

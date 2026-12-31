@@ -184,7 +184,9 @@ async def services(store, settings, tmp_path, db_path, monkeypatch):
             db.execute(f"UPDATE {table} SET task_id=8 WHERE task_id=3")
         db.execute("UPDATE publications SET source='ai/task-8',target='develop' WHERE alias='api'")
         db.execute("UPDATE publications SET source='ai/task-8'")
-        db.execute("UPDATE publication_events SET markup=NULL")
+        db.execute("UPDATE publication_events SET markup=NULL,next_attempt_at=NULL")
+        db.execute("UPDATE draft_events SET next_attempt_at=NULL")
+        db.execute("DELETE FROM release_progress WHERE task_id=3")
     async with store.engine.connect() as conn:
         hosts = {p.alias: Service(p) for p in await release_runs.published(conn, 8)}
     async def tip(api, source):

@@ -10,16 +10,63 @@ import pytest
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import EditMessageText
 
-from harn import finalization, rebases, release_progress, release_versioning, releases, task_releases, telegram
+from harn import finalization, rebases, release_controls, release_progress, release_runs, release_versioning, releases, status as forum, task_releases, telegram, topic_titles
 from harn.git_providers import GitHub
 from harn.verification_runs import Result, VerificationQueue
-from tests.fixtures import event
+from tests.fixtures import event, release_event
 from tests.test_rebases import actor, begin, git, setup, status
 from tests.test_release_versioning import davo_metadata
 from tests.test_recording import TOPIC
 
 pytestmark = pytest.mark.asyncio
 EDIT = EditMessageText(chat_id=-42, message_id=800, text="Progress")
+
+
+async def test_saved_release_headline_preflight_parallel_blocked_and_cleanup(store, settings, tmp_path, monkeypatch,
+                                                                            open_store):
+    host = await setup(store, settings, tmp_path, monkeypatch)
+    task_id = host.p.task_id
+    edit = AsyncMock(side_effect=[0, 0, 20, 0, 0, 0])
+    now = int(time())
+    monkeypatch.setattr(topic_titles, "time", lambda: now)
+    await topic_titles.observe(store.engine, -42, TOPIC, 700, "Member title")
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    assert edit.await_args.args[-1] == f"[Ready] #{task_id} · Member title"
+    assert "Awaiting release: 1" in await forum.forum_status(store.engine, store.health, -42)
+    async with store.engine.connect() as conn:
+        projects = await release_runs.published(conn, task_id)
+    keyboard = json.loads(release_runs.markup(projects))["inline_keyboard"]
+    data = next(b["callback_data"] for row in keyboard for b in row if b["text"] == "🚀 Release ui")
+    source = release_event(8200, data, keyboard, topic=TOPIC).callback_query.message
+    click = await release_controls.claim(store, replace(actor, update_id=8200), source, data)
+    assert click
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    assert edit.await_args.args[-1] == f"[Plan] #{task_id} · Member title"
+    token = await begin(store, settings, host, mode="s", update=8201)
+    async with store.engine.connect() as conn:
+        progress = await release_progress.load(conn, task_id)
+    assert progress.headline == "parallel"
+    assert "Rebasing changes" in progress.status(False) and "Checking release inputs" in progress.render()
+    workload = await forum.forum_status(store.engine, store.health, -42)
+    assert "In-progress tasks: 1" in workload and "Releasing: 1" in workload
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    assert edit.await_args.args[-1] == f"[Rlses] #{task_id} · Member title"
+    await store.engine.dispose()
+    store = await open_store()
+    assert not await topic_titles.sync_one(store.engine, -42, edit)
+    now += 20
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE release_tracks SET stage='action' WHERE token=?", (token,))
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    assert edit.await_args.args[-1] == f"[Act] #{task_id} · Member title"
+    async with store.engine.begin() as conn:
+        await conn.exec_driver_sql("UPDATE release_tracks SET stage='done' WHERE token=?", (token,))
+        await conn.exec_driver_sql("INSERT INTO finalization_steps(task_id,step,kind,binding) VALUES(?,'workspace','workspace','{}')",
+                                   (task_id,))
+    assert await topic_titles.sync_one(store.engine, -42, edit)
+    assert edit.await_args.args[-1] == f"[Clean] #{task_id} · Member title"
+    assert (await store.task(-42, TOPIC)).state == "IMPLEMENTED"
 
 
 async def test_task_28_automatic_release(store, settings, tmp_path, monkeypatch, bot, open_store):
@@ -43,7 +90,18 @@ async def test_task_28_automatic_release(store, settings, tmp_path, monkeypatch,
     monkeypatch.setattr(release_progress, "time", lambda: now)
     monkeypatch.setattr(telegram, "time", lambda: now)
     await store.toggle_auto(replace(actor, update_id=8000), settings)
-    await task_releases.check_automation(settings, store)
+    propose = task_releases.proposal
+
+    async def observe_preflight(*args, **kwargs):
+        async with store.engine.connect() as conn:
+            progress = await release_progress.load(conn, 28)
+            assert progress.headline == "plan" and not progress.admitted
+            assert not (await conn.exec_driver_sql("SELECT token FROM release_tracks")).first()
+        return await propose(*args, **kwargs)
+
+    with monkeypatch.context() as preflight:
+        preflight.setattr(task_releases, "proposal", observe_preflight)
+        await task_releases.check_automation(settings, store)
     await task_releases.check_automation(settings, store)
     async with store.engine.connect() as conn:
         token = (await conn.exec_driver_sql("SELECT token FROM release_tracks")).scalar_one()
@@ -101,7 +159,7 @@ async def test_task_28_automatic_release(store, settings, tmp_path, monkeypatch,
         assert await telegram.deliver_one(bot, store)
         text = bot.send_message.await_args.kwargs["text"]
         if command == "/status":
-            assert "Releasing" in text and "Automation: ON" in text and "Waiting for CI · 00:31" in text
+            assert "Waiting for CI" in text.splitlines()[0] and "Automation: ON" in text and "Waiting for CI · 00:31" in text
             assert "UPDATED" not in text and "No action required" in text
         else:
             assert "Cache: MISS" in text and "04:02" in text and "exit 0" in text and check.sha[:7] in text

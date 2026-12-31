@@ -24,6 +24,12 @@ async def migrate(conn):
     await conn.exec_driver_sql("CREATE INDEX IF NOT EXISTS session_usage_task ON codex_session_runs(task_id)")
     await conn.exec_driver_sql("CREATE TABLE IF NOT EXISTS legacy_session_tasks (task_id INTEGER PRIMARY KEY)")
     if existed:
+        for table, scope in (("draft_runs", "task"), ("rebase_turns", "rebase"), ("spec_repair_turns", "spec repair")):
+            await conn.exec_driver_sql(f"""
+                UPDATE codex_session_runs AS s SET live=0 WHERE s.live AND s.scope=? AND NOT EXISTS (
+                    SELECT 1 FROM {table} r WHERE r.run_id=s.run_id AND r.state IN ('reserved','launched') AND NOT r.cleaned
+                )
+            """, (scope,))
         return
     await conn.exec_driver_sql("INSERT INTO legacy_session_tasks SELECT id FROM tasks")
     await conn.exec_driver_sql("""
@@ -184,20 +190,20 @@ async def report(engine, workspace, task_id):
     sessions = {}
     for row in rows:
         key = thread_id(row.thread) or row.run_id
-        first_kind, value = sessions.get(key, (row.kind, None))
+        first_kind, value, live = sessions.get(key, (row.kind, None, False))
         if row.percent is not None:
             value = row.percent
         if row.live or (legacy and value is None):
             current = await asyncio.to_thread(rollout_sample, workspace, task_id, row.scope, row.token, row.thread)
             if current is not None:
                 value = current
-        sessions[key] = first_kind, value
+        sessions[key] = first_kind, value, live or row.live
     lines = [f"Codex sessions: {len(sessions)}"]
     if legacy:
         lines.append("Session tracking predates some task history; older sessions may be missing.")
-    for index, (kind, value) in enumerate(sessions.values(), 1):
+    for index, (kind, value, live) in enumerate(sessions.values(), 1):
         occupancy = f"{value}% context occupied" if value is not None else "context occupancy unavailable"
-        lines.append(f"Session {index} ({kind}): {occupancy}")
+        lines.append(f"Session {index} ({kind}): {occupancy} · {'In progress' if live else 'Completed'}")
     return lines
 
 

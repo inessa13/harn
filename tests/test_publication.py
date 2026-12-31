@@ -192,7 +192,8 @@ async def test_legacy_publication_is_implemented_and_status_shows_progress(setti
     await handle_update(event(400, "/status", thread_id=TOPIC), settings, store)
     assert await deliver_one(bot, store)
     text = bot.send_message.await_args.kwargs["text"]
-    assert text == "Task #3 · IMPLEMENTED\nRelease progress: 0/1\napi: waiting for release."
+    assert text.startswith("Task #3 · Awaiting release\nAutomation: OFF")
+    assert "api\n⬜ Awaiting release" in text and "Release progress: 0/1" in text
 
 
 @pytest.mark.parametrize("alias", ["api", "ui"])
@@ -239,6 +240,9 @@ async def test_replay_adapters(alias, settings, store, tmp_path, open_store):
     notifier.deliver.return_value = Delivery(701, 110)
     assert await dispatch(store, notifier, 110)
     assert remote.prs[repo].url in notifier.deliver.await_args.args[0].text
+    assert await dispatch(store, notifier, 110)
+    assert notifier.deliver.await_args.args[0].source == "release_progress"
+    assert "Awaiting release" in notifier.deliver.await_args.args[0].text
     assert not await dispatch(store, notifier, 110)
     assert not await remote.run(store)
 
@@ -481,12 +485,14 @@ async def test_atomic_summary_and_delivery(settings, store, tmp_path, db_path, o
     monkeypatch.setattr("harn.telegram.time", lambda: 130)
     bot.send_message.side_effect = None
     assert await deliver_one(bot, store)
-    assert not await deliver_one(bot, store)
     assert bot.send_message.await_args_list[-2] == bot.send_message.await_args
     reply = bot.send_message.await_args.kwargs
     assert reply["message_thread_id"] == TOPIC
     assert "Task #3 · IMPLEMENTED" in reply["text"] and task.verification in reply["text"]
     assert reply["text"].count("https://") == 1 and next(iter(remote.prs.values())).url in reply["text"]
+    assert await deliver_one(bot, store)
+    assert "Awaiting release" in bot.send_message.await_args.kwargs["text"]
+    assert not await deliver_one(bot, store)
     assert not await remote.run(store)
     assert remote.pushes == ["api"] and len(remote.posts) == 1
     with sqlite3.connect(db_path) as db:

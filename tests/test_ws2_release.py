@@ -184,7 +184,7 @@ async def test_environment_history(store, settings, monkeypatch):
         return Run("uuid", "https://example.org/run")
 
     monkeypatch.setattr(Deployments, "dispatch", dispatch)
-    await releases.decide(settings, store, actor, token, True)
+    await releases.decide(settings, store, actor, token)
     assert calls == [("deploy-ru1", B, "master")]
 
 
@@ -243,12 +243,46 @@ async def test_picker_through_telegram(store, settings, tmp_path, monkeypatch, b
     from aiogram.types import InlineKeyboardButton
     rows = [[InlineKeyboardButton(**b) for b in line] for line in rows]
     bot.send_message.return_value = event(801, thread_id=TOPIC).message
-    for i, text in enumerate(("Release ui", "✓ public-site", "Continue")):
-        button = next(b for line in rows for b in line if text in b.text)
-        await handle_update(release_event(9000 + i, button.callback_data, rows, topic=TOPIC, message_id=800 + i),
+    button = next(b for line in rows for b in line if "Release ui" in b.text)
+    await handle_update(release_event(9000, button.callback_data, rows, topic=TOPIC), settings, store, bot)
+    _, rows = await reply(bot, store)
+    button = next(b for line in rows for b in line if "✓ public-site" in b.text)
+    toggle = release_event(9001, button.callback_data, rows, topic=TOPIC, message_id=801)
+    second = next(b for line in rows for b in line if "✓ ru1" in b.text)
+    stale = release_event(9002, second.callback_data, rows, topic=TOPIC, message_id=801)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def delay(**kwargs):
+        entered.set()
+        await resume.wait()
+
+    bot.edit_message_reply_markup.side_effect = delay
+    updating = asyncio.create_task(handle_update(toggle, settings, store, bot))
+    await asyncio.wait_for(entered.wait(), 3)
+    await handle_update(stale, settings, store, bot)
+    resume.set()
+    await updating
+    bot.edit_message_reply_markup.side_effect = None
+    edit = bot.edit_message_reply_markup.await_args.kwargs
+    assert edit["message_id"] == 801 and bot.send_message.await_count == 1
+    old_continue = next(b for line in rows for b in line if b.text == "Continue")
+    await handle_update(release_event(9003, old_continue.callback_data, rows, topic=TOPIC, message_id=801),
+                        settings, store, bot)
+    assert bot.edit_message_reply_markup.await_args.kwargs == edit
+    rows = edit["reply_markup"].inline_keyboard
+    for update, label, selected in [(9010, "✓ ru1", [False, True]), (9011, "public-site", [True, True]),
+                                    (9012, "✓ public-site", [False, True])]:
+        button = next(b for line in rows for b in line if b.text == label)
+        await handle_update(release_event(update, button.callback_data, rows, topic=TOPIC, message_id=801),
                             settings, store, bot)
-        bot.send_message.return_value = event(801 + i, thread_id=TOPIC).message
-        body, rows = await reply(bot, store)
+        edit = bot.edit_message_reply_markup.await_args.kwargs
+        assert edit["message_id"] == 801 and bot.send_message.await_count == 1
+        rows = edit["reply_markup"].inline_keyboard
+        assert [row[0].text.startswith("✓") for row in rows[:2]] == selected
+    button = next(b for line in rows for b in line if b.text == "Continue")
+    await handle_update(release_event(9013, button.callback_data, rows, topic=TOPIC, message_id=801), settings, store, bot)
+    bot.send_message.return_value = event(802, thread_id=TOPIC).message
+    body, rows = await reply(bot, store)
     assert "Current ru1" in body and "Deploy public-site" not in body
     assert rows[0][0].text == "Confirm release" and not site.deployed
 
@@ -315,6 +349,11 @@ async def test_bootstrap_histories(store, settings, monkeypatch, available):
         return [release(1, A)] if self.environment == available else []
 
     monkeypatch.setattr(Deployments, "history", history)
+    overview, _ = await releases.browse(settings, store, actor, catalog, "rel", [])
+    assert all(f"ws2 · {name} · " in overview for name in ACTIVE)
+    assert ("Untagged deployment" in overview) == bool(available)
+    assert ("2026-12-20 00:00:00" in overview) == bool(available)
+    assert "Current" not in overview and A[:7] not in overview
     text, buttons = await releases.browse(settings, store, actor, catalog, "rel", ["ws2"])
     assert all(name in buttons for name in ACTIVE)
     assert text.count("No deployments yet.") == (1 if available else 2)

@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from . import release_runs, verification_runs
+from . import release_progress, release_runs, verification_runs
 from .git_urls import Repository
 from .interfaces import GitProvider, full_sha
 from .publication import Batch, Project, PublicationError
@@ -158,6 +158,7 @@ async def outcome(conn, task_id, attempt, error=None, verification_summary=None)
     services = await release_runs.published(conn, task_id)
     if services:
         links += "\n\n" + release_runs.progress(services)
+        await release_progress.schedule(conn, task_id, published=True)
     await conn.exec_driver_sql("INSERT INTO publication_events(task_id,attempt,reply,markup) VALUES (?,?,?,?)",
                                (task_id, attempt, f"Task #{task_id} · {state}\n{summary}{links}",
                                 release_runs.markup(services)))

@@ -958,6 +958,8 @@ class Store:
                     SELECT e.task_id,t.chat_id,t.thread_id,'','release_progress',e.next_attempt_at,NULL,e.message_id
                     FROM release_progress e JOIN tasks t ON t.id=e.task_id
                     WHERE e.next_attempt_at <= ? AND e.retry_at <= ? AND t.state!='DECLINED'
+                      AND NOT EXISTS (SELECT 1 FROM publication_events p WHERE p.task_id=e.task_id
+                                      AND p.next_attempt_at IS NOT NULL)
                     UNION ALL
                     SELECT e.task_id,t.chat_id,t.thread_id,'','release_cleanup',e.next_attempt_at,NULL,e.message_id
                     FROM cleanup_announcements e JOIN tasks t ON t.id=e.task_id WHERE e.next_attempt_at <= ?
@@ -1015,7 +1017,7 @@ class Store:
                     "SELECT generation FROM release_progress WHERE task_id=?", (reply.id,))).scalar_one()
                 markup = json.dumps(dict(inline_keyboard=progress.buttons()))
                 return replace(reply, generation=generation, text=progress.render(), markup=markup,
-                               refresh_at=now + release_progress.TICK if progress.active else None)
+                               refresh_at=now + release_progress.TICK if progress.admitted else None)
             if reply and reply.source == "release_cleanup":
                 generation, text, markup = await finalization_runs.announcement(conn, reply.id)
                 return replace(reply, generation=generation, text=text, markup=markup)
